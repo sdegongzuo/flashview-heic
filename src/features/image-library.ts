@@ -25,6 +25,54 @@ export function canTrashImage(
     if (!indexReady || referenceCount > 0) return 'skip-referenced';
     return 'trash';
 }
+
+export interface TrashUnreferencedDeps {
+    /** Re-checks whether the link index is resolved; called before every file. */
+    refreshIndex: () => boolean;
+    /** Re-reads the live reference count for one path (never a cached map). */
+    countReferences: (path: string) => number;
+    /** Returns the current vault file only when it is still the same object. */
+    getExisting: (path: string) => TFile | null;
+    trash: (file: TFile) => Promise<void>;
+}
+
+export interface TrashUnreferencedResult {
+    trashed: TFile[];
+    failedPaths: string[];
+    skippedPaths: string[];
+}
+
+/**
+ * Trashes selected images one by one. Index readiness and the live reference
+ * count are re-read before every delete, because awaiting one trashFile() may
+ * let a note reference another selected image meanwhile.
+ */
+export async function trashUnreferencedImages(
+    files: TFile[],
+    deps: TrashUnreferencedDeps
+): Promise<TrashUnreferencedResult> {
+    const result: TrashUnreferencedResult = { trashed: [], failedPaths: [], skippedPaths: [] };
+    for (const file of files) {
+        const indexReady = deps.refreshIndex();
+        const existing = deps.getExisting(file.path);
+        const decision = canTrashImage(indexReady, existing !== null, deps.countReferences(file.path));
+        if (decision === 'missing') {
+            result.failedPaths.push(file.path);
+            continue;
+        }
+        if (decision === 'skip-referenced' || !existing) {
+            result.skippedPaths.push(file.path);
+            continue;
+        }
+        try {
+            await deps.trash(existing);
+            result.trashed.push(file);
+        } catch {
+            result.failedPaths.push(file.path);
+        }
+    }
+    return result;
+}
 type LibrarySort = 'newest' | 'oldest' | 'largest' | 'name';
 
 export interface ImageLibraryHost {
@@ -506,9 +554,13 @@ export class ImageLibraryView extends ItemView {
             void this.host.resolveThumb(job.file)
                 .then(url => {
                     if (!url) return;
+                    // Check render token and file identity BEFORE writing to the cache,
+                    // so a task finishing after onClose() cannot repopulate it.
+                    if (job.token !== this.renderToken) return;
                     if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) return;
+                    if (this.host.app.vault.getAbstractFileByPath(job.file.path) !== job.file) return;
                     this.setCachedThumb(job.file, url);
-                    if (job.token === this.renderToken && job.imgBox.isConnected) {
+                    if (job.imgBox.isConnected) {
                         this.mountThumb(job.imgBox, url, job.file.name);
                     }
                 })
@@ -596,37 +648,37 @@ export class ImageLibraryView extends ItemView {
         });
         if (!confirmed) return;
 
-        // References are re-checked right before trashing: the link index must be
-        // ready and a reference may have been added while the dialog was open.
-        this.detectIndexReady();
-        const counts = this.buildBacklinkCounts();
-        let trashed = 0;
-        let failed = 0;
-        let skippedReferenced = 0;
-        for (const file of files) {
-            const fresh = this.host.app.vault.getAbstractFileByPath(file.path);
-            const existing = fresh instanceof TFile && fresh === file ? fresh : null;
-            const decision = canTrashImage(this.indexReady, existing !== null, counts.get(file.path) ?? 0);
-            if (decision === 'missing') {
-                failed++;
-                this.selected.delete(file.path);
-                continue;
+        // References are re-checked right before each trash: the link index must
+        // be ready and a reference may be added while an earlier delete awaits.
+        const byPath = new Map(files.map(f => [f.path, f]));
+        let counts = new Map<string, number>();
+        const outcome = await trashUnreferencedImages(files, {
+            refreshIndex: () => {
+                this.detectIndexReady();
+                counts = this.buildBacklinkCounts();
+                return this.indexReady;
+            },
+            countReferences: path => counts.get(path) ?? 0,
+            getExisting: path => {
+                const fresh = this.host.app.vault.getAbstractFileByPath(path);
+                const original = byPath.get(path);
+                return original && fresh instanceof TFile && fresh === original ? fresh : null;
+            },
+            trash: async file => {
+                await this.host.app.fileManager.trashFile(file);
             }
-            if (decision === 'skip-referenced') {
-                skippedReferenced++;
-                this.selected.delete(file.path);
-                continue;
-            }
-            if (!existing) continue;
-            try {
-                await this.host.app.fileManager.trashFile(existing);
-                trashed++;
-                this.selected.delete(file.path);
-                this.invalidateThumbs(file.path);
-            } catch {
-                failed++;
-            }
+        });
+        for (const file of outcome.trashed) {
+            this.selected.delete(file.path);
+            this.invalidateThumbs(file.path);
         }
+        for (const path of outcome.skippedPaths) this.selected.delete(path);
+        for (const path of outcome.failedPaths) {
+            if (!this.host.app.vault.getAbstractFileByPath(path)) this.selected.delete(path);
+        }
+        const trashed = outcome.trashed.length;
+        const skippedReferenced = outcome.skippedPaths.length;
+        const failed = outcome.failedPaths.length;
         if (trashed > 0) new Notice(msg.libraryMovedToTrash(trashed), 4000);
         if (skippedReferenced > 0) new Notice(msg.librarySkipReferenced(skippedReferenced), 6000);
         if (failed > 0) new Notice(msg.libraryTrashFailed(failed), 5000);

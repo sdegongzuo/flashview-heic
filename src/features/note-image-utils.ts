@@ -2,10 +2,9 @@ import { extensionFromMime, normalizeImageExt, padSequence, formatTemplateDate }
 
 export interface ImageTargetOccurrence {
     target: string;
-    /** UTF-16 range of the destination / src value in the original content. */
+    /** UTF-16 range of the destination value in the original content. */
     start: number;
     end: number;
-    kind: 'markdown' | 'html';
 }
 
 export interface ExternalImageTargets {
@@ -105,15 +104,18 @@ function parseMarkdownImage(content: string, start: number): { occurrence: Image
     let destStart: number;
     let rawEnd: number;
     let after: number;
-    if (content[k] === '<') {
-        destStart = k + 1;
-        let m = destStart;
+    const angleWrapped = content[k] === '<';
+    if (angleWrapped) {
+        destStart = k;
+        let m = k + 1;
         while (m < len && content[m] !== '>' && content[m] !== '\n' && content[m] !== '\r') {
             if (content[m] === '\\') m++;
             m++;
         }
         if (m >= len || content[m] !== '>') return null;
-        rawEnd = m;
+        // Include the angle brackets in the replaced range so the replacement
+        // is formatted exactly once and can drop unnecessary brackets.
+        rawEnd = m + 1;
         after = m + 1;
     } else {
         destStart = k;
@@ -157,53 +159,91 @@ function parseMarkdownImage(content: string, start: number): { occurrence: Image
     let e = rawEnd;
     while (s < e && /\s/.test(content[s])) s++;
     while (e > s && /\s/.test(content[e - 1])) e--;
-    const target = content.slice(s, e);
+    let target = content.slice(s, e);
+    if (angleWrapped && target.startsWith('<') && target.endsWith('>')) {
+        target = target.slice(1, -1);
+    }
     const occurrence: ImageTargetOccurrence | null = isExternalImageTarget(target)
-        ? { target, start: s, end: e, kind: 'markdown' }
+        ? { target, start: s, end: e }
         : null;
     return { occurrence, end: t + 1 };
 }
 
-function parseHtmlImg(content: string, start: number): { occurrence: ImageTargetOccurrence | null; end: number } | null {
-    let i = start + 4;
-    let quote: string | null = null;
+function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
+    const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+    const out: Array<[number, number]> = [];
+    for (const r of sorted) {
+        const last = out[out.length - 1];
+        if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+        else out.push([r[0], r[1]]);
+    }
+    return out;
+}
+
+/** Four-space / tab indented code blocks are not rendered as markdown. */
+function computeIndentedCodeRanges(content: string): Array<[number, number]> {
+    const ranges: Array<[number, number]> = [];
+    let pos = 0;
+    let openStart = -1;
+    while (pos <= content.length) {
+        let nl = content.indexOf('\n', pos);
+        if (nl < 0) nl = content.length;
+        let textEnd = nl;
+        if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
+        const text = content.slice(pos, textEnd);
+        const indented = /^(?: {4}|\t)/.test(text);
+        if (indented && openStart < 0) openStart = pos;
+        if (!indented && openStart >= 0) {
+            ranges.push([openStart, pos - 1]);
+            openStart = -1;
+        }
+        if (nl === content.length) break;
+        pos = nl + 1;
+    }
+    if (openStart >= 0) ranges.push([openStart, content.length]);
+    return ranges;
+}
+
+/** HTML comments and Obsidian %% comments are not rendered as images. */
+function computeCommentRanges(content: string): Array<[number, number]> {
+    const ranges: Array<[number, number]> = [];
+    let i = 0;
     while (i < content.length) {
-        const c = content[i];
-        if (quote) {
-            if (c === quote) quote = null;
-            i++;
+        if (content.startsWith('<!--', i)) {
+            const end = content.indexOf('-->', i + 4);
+            const stop = end < 0 ? content.length : end + 3;
+            ranges.push([i, stop]);
+            i = stop;
             continue;
         }
-        if (c === '"' || c === "'") { quote = c; i++; continue; }
-        if (c === '>') {
-            const tag = content.slice(start, i + 1);
-            const m = /\bsrc\s*=\s*(["'])([\s\S]*?)\1/i.exec(tag);
-            if (!m) return { occurrence: null, end: i + 1 };
-            const value = m[2];
-            let s = start + m.index + m[0].indexOf(m[1]) + 1;
-            let e = s + value.length;
-            while (s < e && /\s/.test(content[s])) s++;
-            while (e > s && /\s/.test(content[e - 1])) e--;
-            const target = content.slice(s, e);
-            const occurrence: ImageTargetOccurrence | null = isExternalImageTarget(target)
-                ? { target, start: s, end: e, kind: 'html' }
-                : null;
-            return { occurrence, end: i + 1 };
+        if (content.startsWith('%%', i)) {
+            const end = content.indexOf('%%', i + 2);
+            const stop = end < 0 ? content.length : end + 2;
+            ranges.push([i, stop]);
+            i = stop;
+            continue;
         }
         i++;
     }
-    return null;
+    return ranges;
 }
 
 /**
- * Scans real Markdown image syntax and HTML <img> tags, skipping fenced code
- * blocks, inline code spans and escaped `\!` sequences. Only destination/src
- * ranges are reported so replacements can preserve alt text, sizes and titles.
+ * Scans real Markdown image syntax, skipping fenced code blocks, inline code
+ * spans, indented code blocks, HTML / %% comments and escaped `\!` sequences.
+ * HTML <img> tags are deliberately ignored: replacing their src would require
+ * a device-specific URI or an unverified relative path, so they are left as-is.
+ * Only destination ranges are reported so alt text, sizes and titles survive.
  */
 function scanImageTargets(content: string): ImageTargetOccurrence[] {
     const fenced = computeFencedRanges(content);
     const inline = computeInlineCodeRanges(content, fenced);
-    const codeRanges = [...fenced, ...inline].sort((a, b) => a[0] - b[0]);
+    const codeRanges = mergeRanges([
+        ...fenced,
+        ...inline,
+        ...computeIndentedCodeRanges(content),
+        ...computeCommentRanges(content)
+    ]);
     let rangeIdx = 0;
     const codeRangeEnd = (pos: number): number => {
         while (rangeIdx < codeRanges.length && codeRanges[rangeIdx][1] < pos) rangeIdx++;
@@ -229,14 +269,6 @@ function scanImageTargets(content: string): ImageTargetOccurrence[] {
             i++;
             continue;
         }
-        if (ch === '<' && /^<img(?=[\s/>])/i.test(content.slice(i, i + 5))) {
-            const parsed = parseHtmlImg(content, i);
-            if (parsed) {
-                if (parsed.occurrence) occurrences.push(parsed.occurrence);
-                i = parsed.end;
-                continue;
-            }
-        }
         i++;
     }
     return occurrences;
@@ -244,7 +276,7 @@ function scanImageTargets(content: string): ImageTargetOccurrence[] {
 
 /**
  * Lists external (http/https) and Base64 (data:image/...) targets referenced by
- * real Markdown image syntax or raw HTML <img> tags outside code regions.
+ * real Markdown image syntax outside code, comment and indented-code regions.
  */
 export function collectExternalImageTargets(content: string): ExternalImageTargets {
     const occurrences = scanImageTargets(content);
@@ -261,29 +293,22 @@ export function collectExternalImageTargets(content: string): ExternalImageTarge
 export interface ImageLinkReplacement {
     /** Destination to place inside ![alt](...). */
     markdown: string;
-    /** Value to place inside <img src="...">. */
-    html: string;
 }
 
+/** Formats a Markdown destination with exactly one layer of angle brackets. */
 function formatMarkdownDest(dest: string): string {
-    if (dest.startsWith('<')) return dest;
-    if (/[\s()<>]/.test(dest)) return `<${dest.replace(/[<>\r\n]/g, '')}>`;
-    return dest;
-}
-
-function escapeHtmlAttr(value: string): string {
-    return value
-        .replace(/&/g, '&amp;')
-        .replace(/"/g, '&quot;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+    let clean = dest.trim();
+    if (clean.startsWith('<') && clean.endsWith('>')) clean = clean.slice(1, -1).trim();
+    if (/[\s()<>]/.test(clean)) return `<${clean.replace(/[<>\r\n]/g, '')}>`;
+    return clean;
 }
 
 /**
- * Replaces only the destination/src range of real image references so alt
+ * Replaces only the destination range of Markdown image references so alt
  * text, width markers and titles are preserved. Content inside code blocks,
- * inline code and escaped syntax is left untouched. Reports links that no
- * longer had any matching occurrence (references removed while downloading).
+ * inline code, indented code, comments and escaped syntax is left untouched.
+ * Reports links that no longer had any matching occurrence (references removed
+ * while downloading).
  */
 export function replaceExternalImageTargets(
     content: string,
@@ -299,7 +324,7 @@ export function replaceExternalImageTargets(
         const link = links.get(occ.target);
         if (!link) continue;
         out += content.slice(cursor, occ.start);
-        out += occ.kind === 'markdown' ? formatMarkdownDest(link.markdown) : escapeHtmlAttr(link.html);
+        out += formatMarkdownDest(link.markdown);
         cursor = occ.end;
         replaced++;
         replacedTargets.add(occ.target);

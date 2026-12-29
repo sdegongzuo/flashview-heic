@@ -28,7 +28,7 @@ import {
 } from './features/vault-actions';
 import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { BatchProcessModal, BatchScope } from './features/batch-process';
-import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrences, readEmbedWidth, updateEmbedWidthInEditor } from './features/embed-width';
+import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrenceAtCursor, findEmbedOccurrences, readEmbedWidthAt, updateEmbedWidthInEditor } from './features/embed-width';
 import {
     ImageLibraryHost,
     ImageLibraryPreset,
@@ -3941,17 +3941,34 @@ export default class FlashViewHeicPlugin extends Plugin {
 
         if (file && this.isAnyImagePath(file.path)) {
             const imageFile = file;
-            const cursorLine = editor.getCursor().line;
+            const cursor = editor.getCursor();
+            const cursorLine = cursor.line;
             let widthTarget: EmbedWidthTarget | 'ambiguous' | null = null;
             if (embed) {
                 const embedView = this.findMarkdownViewForElement(embed);
                 if (embedView) widthTarget = this.resolveEmbedWidthTarget(embed, embedView, imageFile);
+            } else {
+                // No rendered DOM (Source mode / Live Preview fallback): use the
+                // cursor's character range; refuse when it cannot pick one embed.
+                const occ = findEmbedOccurrenceAtCursor(
+                    editor.getValue(),
+                    { path: imageFile.path, name: imageFile.name },
+                    cursorLine,
+                    cursor.ch
+                );
+                widthTarget = occ === 'ambiguous'
+                    ? 'ambiguous'
+                    : occ
+                        ? { line: occ.line, occurrenceIndex: occ.indexOnLine }
+                        : null;
             }
             const targetLine = typeof widthTarget === 'object' && widthTarget !== null ? widthTarget.line : cursorLine;
             const lineText = editor.getLine(targetLine) ?? '';
             const current = widthTarget === 'ambiguous'
                 ? { matched: false, width: null as number | null }
-                : readEmbedWidth(lineText, { path: imageFile.path, name: imageFile.name });
+                : typeof widthTarget === 'object' && widthTarget !== null
+                    ? readEmbedWidthAt(lineText, { path: imageFile.path, name: imageFile.name }, widthTarget.occurrenceIndex)
+                    : { matched: false, width: null as number | null };
             const naturalWidth = embed ? this.getEmbedNaturalWidth(embed) : 0;
             const applyWidth = (value: number | null) => {
                 if (widthTarget === 'ambiguous') {

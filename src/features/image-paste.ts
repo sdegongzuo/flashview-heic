@@ -2,7 +2,7 @@ import type { App, Editor, MarkdownFileInfo, MarkdownView } from 'obsidian';
 import { Notice } from 'obsidian';
 import { getMessages } from '../i18n';
 import type { FlashViewSettings } from '../settings';
-import { exceedsCanvasLimit, imageBytesMatchExt, isAnimatedImageBytes } from './batch-utils';
+import { exceedsCanvasLimit, imageBytesMatchExt, mustPreserveImageBytes } from './batch-utils';
 import { buildPastedBaseNames, extensionFromMime, normalizeImageExt, resolvePasteTarget } from './paste-utils';
 
 export type PasteTargetInfo = MarkdownView | MarkdownFileInfo;
@@ -226,10 +226,11 @@ export class ImagePasteHandler {
                 let outExt = sourceExt;
 
                 const sourceBytes = await file.arrayBuffer();
-                // Animated images are never re-encoded (would drop frames silently).
-                const animated = isAnimatedImageBytes(sourceBytes, sourceExt);
+                // Protect HEIC/HEIF originals and animated / multi-frame images
+                // based on their actual bytes, never on the extension alone.
+                const preserve = mustPreserveImageBytes(sourceBytes);
                 try {
-                    if (plan.mime && !animated) {
+                    if (plan.mime && !preserve) {
                         const converted = await reencodeImage(file, {
                             mime: plan.mime,
                             quality: settings.pasteConvertQuality / 100,
@@ -240,7 +241,7 @@ export class ImagePasteHandler {
                             outBlob = converted;
                             outExt = plan.ext;
                         }
-                    } else if (settings.pasteMaxLongEdge > 0 && !SKIP_RESIZE_EXTS.has(sourceExt) && !animated) {
+                    } else if (settings.pasteMaxLongEdge > 0 && !SKIP_RESIZE_EXTS.has(sourceExt) && !preserve) {
                         const mime: ReencodeOptions['mime'] =
                             sourceExt === 'jpg' ? 'image/jpeg' :
                             sourceExt === 'webp' ? 'image/webp' : 'image/png';

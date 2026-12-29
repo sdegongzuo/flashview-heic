@@ -153,7 +153,10 @@ async function processImageBytes(
 ): Promise<{ bytes: ArrayBuffer; newExt: string } | null> {
     const plan = planBatchOutput(ext, options.op);
     if (!plan) return null;
-    if (isAnimatedImageBytes(bytes, ext)) return null;
+    // Trust the bytes, not the extension: a mislabeled file (for example an
+    // animated WebP saved as .png) must never be re-encoded as a single frame.
+    if (!imageBytesMatchExt(bytes, ext)) return null;
+    if (isAnimatedImageBytes(bytes)) return null;
 
     const drawable = await loadDrawable(new Blob([bytes]));
     if (!drawable) return null;
@@ -248,12 +251,25 @@ async function sameFileContent(app: App, file: TFile, expected: ArrayBuffer): Pr
 
 export type BatchCommitResult = 'ok' | 'skipped' | 'rollback-failed';
 
+/** Restores the original bytes after a failed write, if they were changed. */
+async function restoreOriginalBytes(app: App, file: TFile, input: ArrayBuffer): Promise<boolean> {
+    try {
+        const current = await app.vault.readBinary(file);
+        if (bytesEqual(current, input)) return true;
+        await app.vault.modifyBinary(file, input);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Writes one processed result back to the vault. The original bytes are
  * re-read and compared right before writing, so concurrent edits are skipped
- * instead of overwritten. Same-extension results overwrite in place; format
- * changes rename first (extension and links) and rename back plus restore the
- * original bytes when the write fails.
+ * instead of overwritten. Same-extension results overwrite in place and restore
+ * the original bytes if the write fails; format changes rename first, re-check
+ * identity and bytes after the rename await (external changes abort the write
+ * and rename back), and roll back path plus bytes when the write fails.
  */
 export async function commitProcessedImage(
     app: App,
@@ -264,8 +280,14 @@ export async function commitProcessedImage(
     const sameExt = normalizeExt(file.extension) === out.newExt;
     if (sameExt) {
         if (!(await sameFileContent(app, file, input))) return 'skipped';
-        await app.vault.modifyBinary(file, out.bytes);
-        return 'ok';
+        try {
+            await app.vault.modifyBinary(file, out.bytes);
+            return 'ok';
+        } catch (err) {
+            // A failed write may have truncated or partly replaced the file.
+            if (!(await restoreOriginalBytes(app, file, input))) return 'rollback-failed';
+            throw err;
+        }
     }
     const dir = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : '';
     const newPath = `${dir}${file.basename}.${out.newExt}`;
@@ -273,6 +295,19 @@ export async function commitProcessedImage(
     if ((existing && existing !== file) || !(await sameFileContent(app, file, input))) return 'skipped';
     const oldPath = file.path;
     await app.fileManager.renameFile(file, newPath);
+    // The rename itself is asynchronous; a sync plugin or the user may have
+    // written new bytes meanwhile. Abort without touching the external content.
+    const stillOurs = file.path === newPath
+        && app.vault.getAbstractFileByPath(newPath) === file
+        && await sameFileContent(app, file, input);
+    if (!stillOurs) {
+        try {
+            if (file.path !== oldPath) await app.fileManager.renameFile(file, oldPath);
+        } catch {
+            return 'rollback-failed';
+        }
+        return 'skipped';
+    }
     try {
         await app.vault.modifyBinary(file, out.bytes);
         return 'ok';
@@ -285,14 +320,7 @@ export async function commitProcessedImage(
         } catch {
             restored = false;
         }
-        try {
-            const current = await app.vault.readBinary(file);
-            if (!bytesEqual(current, input)) {
-                await app.vault.modifyBinary(file, input);
-            }
-        } catch {
-            restored = false;
-        }
+        if (restored) restored = await restoreOriginalBytes(app, file, input);
         if (!restored) return 'rollback-failed';
         throw err;
     }

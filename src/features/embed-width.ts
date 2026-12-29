@@ -10,6 +10,54 @@ export interface EmbedWidthInfo {
     width: number | null;
 }
 
+interface LineEmbed {
+    /** Inclusive UTF-16 range of the whole embed syntax on the line. */
+    startCh: number;
+    endCh: number;
+    width: number | null;
+}
+
+function scanLineEmbeds(line: string, file: EmbedFileRef): LineEmbed[] {
+    const out: LineEmbed[] = [];
+    const re = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+        let matched = false;
+        let width: number | null = null;
+        if (m[1] !== undefined) {
+            const pipe = m[1].indexOf('|');
+            const targetPart = (pipe >= 0 ? m[1].slice(0, pipe) : m[1]).trim();
+            if (targetMatches(targetPart, file)) {
+                matched = true;
+                if (pipe >= 0) {
+                    const alias = m[1].slice(pipe + 1).trim();
+                    if (SIZE_ALIAS_RE.test(alias)) {
+                        const w = /^(\d+)/.exec(alias);
+                        if (w) width = Number(w[1]);
+                    }
+                }
+            }
+        } else if (targetMatches(extractMarkdownDest(m[3] ?? ''), file)) {
+            matched = true;
+            const alt = m[2] ?? '';
+            if (ALT_SIZE_SUFFIX_RE.test(alt)) {
+                const w = /(\d+)(?:\s*[x×]\s*\d+)?\s*$/.exec(alt);
+                if (w) width = Number(w[1]);
+            }
+        }
+        if (matched) out.push({ startCh: m.index, endCh: m.index + m[0].length - 1, width });
+        if (m[0].length === 0) re.lastIndex++;
+    }
+    return out;
+}
+
+/** Reads the explicit display width of the embed at `occurrenceIndex` on the line. */
+export function readEmbedWidthAt(line: string, file: EmbedFileRef, occurrenceIndex = 0): EmbedWidthInfo {
+    const embeds = scanLineEmbeds(line, file);
+    const hit = embeds[occurrenceIndex];
+    return hit ? { matched: true, width: hit.width } : { matched: false, width: null };
+}
+
 /** Reads the explicit display width (px) of the first embed for `file` on a line. */
 export function readEmbedWidth(line: string, file: EmbedFileRef): EmbedWidthInfo {
     let matched = false;
@@ -187,22 +235,14 @@ export interface EmbedOccurrence {
     line: number;
     /** 0-based index of this embed among embeds targeting the same file on that line. */
     indexOnLine: number;
+    /** Inclusive UTF-16 range of the whole embed syntax on its line. */
+    startCh: number;
+    endCh: number;
 }
 
 /** Counts embeds targeting `file` on a single line. */
 export function countEmbedsOnLine(line: string, file: EmbedFileRef): number {
-    let count = 0;
-    line.replace(EMBED_RE, (full, wikiInner: string | undefined, _alt: string | undefined, dest: string | undefined) => {
-        if (wikiInner !== undefined) {
-            const pipe = wikiInner.indexOf('|');
-            const targetPart = (pipe >= 0 ? wikiInner.slice(0, pipe) : wikiInner).trim();
-            if (targetMatches(targetPart, file)) count++;
-            return full;
-        }
-        if (targetMatches(extractMarkdownDest(dest ?? ''), file)) count++;
-        return full;
-    });
-    return count;
+    return scanLineEmbeds(line, file).length;
 }
 
 /** Lists every embed targeting `file` in document order. */
@@ -210,10 +250,34 @@ export function findEmbedOccurrences(content: string, file: EmbedFileRef): Embed
     const lines = content.split(/\r?\n/);
     const out: EmbedOccurrence[] = [];
     for (let line = 0; line < lines.length; line++) {
-        const count = countEmbedsOnLine(lines[line], file);
-        for (let i = 0; i < count; i++) out.push({ line, indexOnLine: i });
+        const embeds = scanLineEmbeds(lines[line], file);
+        for (let i = 0; i < embeds.length; i++) {
+            out.push({ line, indexOnLine: i, startCh: embeds[i].startCh, endCh: embeds[i].endCh });
+        }
     }
     return out;
+}
+
+/**
+ * Resolves which embed the editor cursor is on without rendered DOM (Live
+ * Preview / Source mode). A single occurrence in the note is unambiguous; with
+ * several occurrences the cursor must be on an embed line, and either the only
+ * occurrence on that line or the one whose character range contains the cursor.
+ * Otherwise the result is 'ambiguous' and callers must not write anything.
+ */
+export function findEmbedOccurrenceAtCursor(
+    content: string,
+    file: EmbedFileRef,
+    cursorLine: number,
+    cursorCh: number
+): EmbedOccurrence | 'ambiguous' | null {
+    const occurrences = findEmbedOccurrences(content, file);
+    if (occurrences.length === 0) return null;
+    if (occurrences.length === 1) return occurrences[0];
+    const onLine = occurrences.filter(o => o.line === cursorLine);
+    if (onLine.length === 1) return onLine[0];
+    const atCursor = onLine.filter(o => cursorCh >= o.startCh && cursorCh <= o.endCh);
+    return atCursor.length === 1 ? atCursor[0] : 'ambiguous';
 }
 
 /** True when the line contains an embed pointing at `file` (any alias). */

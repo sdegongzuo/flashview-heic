@@ -122,18 +122,58 @@ function isAnimatedAvif(view: Uint8Array): boolean {
     return false;
 }
 
-/** Detects animated PNG (APNG), animated WebP and animated AVIF from raw bytes. */
-export function isAnimatedImageBytes(bytes: ArrayBuffer, ext: string): boolean {
-    const view = new Uint8Array(bytes);
-    const lower = ext.replace(/^\.+/, '').toLowerCase();
-    if (lower === 'png') return ascii(view, 0, '\x89PNG') && isAnimatedPng(view);
-    if (lower === 'webp') return ascii(view, 0, 'RIFF') && ascii(view, 8, 'WEBP') && isAnimatedWebp(view);
-    if (lower === 'avif') return isAnimatedAvif(view);
-    if (lower === 'gif') {
-        // Multiple-image GIFs are animated; all GIFs are ineligible for batch anyway.
-        return true;
+function ftypBrands(view: Uint8Array): string[] {
+    if (!ascii(view, 4, 'ftyp') || view.length < 12) return [];
+    const size = Math.min(u32be(view, 0), view.length);
+    const brands: string[] = [String.fromCharCode(view[8], view[9], view[10], view[11])];
+    for (let off = 16; off + 4 <= size; off += 4) {
+        brands.push(String.fromCharCode(view[off], view[off + 1], view[off + 2], view[off + 3]));
     }
+    return brands;
+}
+
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1']);
+const AVIF_BRANDS = new Set(['avif', 'avis', 'avio']);
+
+/**
+ * Detects the real container format from magic bytes, independent of the file
+ * extension. Returns an empty string when the format is unknown.
+ */
+export function detectImageFormatFromBytes(bytes: ArrayBuffer): string {
+    const view = new Uint8Array(bytes);
+    if (view.length >= 8 && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e && view[3] === 0x47) return 'png';
+    if (view.length >= 3 && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff) return 'jpg';
+    if (ascii(view, 0, 'GIF87a') || ascii(view, 0, 'GIF89a')) return 'gif';
+    if (ascii(view, 0, 'RIFF') && ascii(view, 8, 'WEBP')) return 'webp';
+    if (view.length >= 2 && view[0] === 0x42 && view[1] === 0x4d) return 'bmp';
+    const brands = ftypBrands(view);
+    if (brands.some(b => AVIF_BRANDS.has(b))) return 'avif';
+    if (brands.some(b => HEIC_BRANDS.has(b))) return 'heic';
+    return '';
+}
+
+/**
+ * Detects animated PNG (APNG), animated WebP, animated AVIF/HEIF sequences and
+ * GIFs from the actual bytes; the declared extension is never trusted.
+ */
+export function isAnimatedImageBytes(bytes: ArrayBuffer): boolean {
+    const view = new Uint8Array(bytes);
+    if (view.length >= 8 && view[0] === 0x89 && view[1] === 0x50 && view[2] === 0x4e && view[3] === 0x47) {
+        return isAnimatedPng(view);
+    }
+    if (ascii(view, 0, 'RIFF') && ascii(view, 8, 'WEBP')) return isAnimatedWebp(view);
+    if (ascii(view, 0, 'GIF87a') || ascii(view, 0, 'GIF89a')) return true;
+    const brands = ftypBrands(view);
+    if (brands.some(b => AVIF_BRANDS.has(b) || HEIC_BRANDS.has(b))) return isAnimatedAvif(view);
     return false;
+}
+
+/**
+ * True for images the paste pipeline must keep byte-for-byte: HEIC/HEIF
+ * originals and animated / multi-frame images, judged by content not name.
+ */
+export function mustPreserveImageBytes(bytes: ArrayBuffer): boolean {
+    return detectImageFormatFromBytes(bytes) === 'heic' || isAnimatedImageBytes(bytes);
 }
 
 /** Verifies the actual encoded container matches the expected extension. */
@@ -151,7 +191,7 @@ export function imageBytesMatchExt(bytes: ArrayBuffer, ext: string): boolean {
         return ascii(view, 0, 'RIFF') && ascii(view, 8, 'WEBP');
     }
     if (lower === 'avif') {
-        return ascii(view, 4, 'ftyp');
+        return ftypBrands(view).some(b => b === 'avif' || b === 'avis');
     }
     if (lower === 'bmp') {
         return view.length >= 2 && view[0] === 0x42 && view[1] === 0x4d;

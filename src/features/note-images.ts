@@ -123,8 +123,10 @@ export async function importNoteImages(
             const path = await app.fileManager.getAvailablePathForAttachment(`${plan.base}.${plan.ext}`, note.path);
             const created = await app.vault.createBinary(path, bytes);
             const markdownDest = app.metadataCache.fileToLinktext(created, note.path) || created.path;
-            const htmlSrc = app.vault.getResourcePath(created);
-            replacements.set(target, { markdown: markdownDest, html: htmlSrc });
+            // Only Markdown image destinations are rewritten; raw HTML <img>
+            // tags are left untouched (a device-specific resource URI would not
+            // be portable across devices).
+            replacements.set(target, { markdown: markdownDest });
             saved++;
         } catch {
             failed++;

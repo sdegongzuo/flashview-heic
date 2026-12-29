@@ -2,7 +2,7 @@ import type { App, Editor, MarkdownFileInfo } from 'obsidian';
 import { Notice, TFile } from 'obsidian';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { commitProcessedImage } from '../src/features/batch-process';
-import { canTrashImage } from '../src/features/image-library';
+import { canTrashImage, trashUnreferencedImages } from '../src/features/image-library';
 import { ImagePasteHandler } from '../src/features/image-paste';
 import type { FlashViewSettings } from '../src/settings';
 
@@ -30,6 +30,12 @@ describe('batch commit safety (external modify / format rollback)', () => {
         failWrite?: boolean;
         corruptOnFail?: boolean;
         failRenameBack?: boolean;
+        /** Fail the first same-format (.png) write, optionally leaving corrupt bytes. */
+        failSameFirst?: boolean;
+        /** Fail the restore write after a failed same-format write. */
+        failRestore?: boolean;
+        /** Simulate an external write to the new path while renameFile is awaited. */
+        externalDuringRename?: ArrayBuffer;
     }
 
     function makeCommitApp(options: CommitOptions = {}) {
@@ -37,6 +43,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
         const content = new Map<string, ArrayBuffer>();
         const writes: string[] = [];
         const renames: Array<{ from: string; to: string }> = [];
+        let sameFailed = false;
         const app = {
             vault: {
                 readBinary: async (file: TFile) => {
@@ -49,6 +56,14 @@ describe('batch commit safety (external modify / format rollback)', () => {
                     if (options.failWrite && file.path.endsWith('.webp')) {
                         if (options.corruptOnFail) content.set(file.path, bytes(9, 9, 9, 9));
                         throw new Error('write failed');
+                    }
+                    if (options.failSameFirst && !sameFailed && file.path.endsWith('.png')) {
+                        sameFailed = true;
+                        if (options.corruptOnFail) content.set(file.path, bytes(9, 9, 9, 9));
+                        throw new Error('write failed');
+                    }
+                    if (options.failRestore && sameFailed && file.path.endsWith('.png')) {
+                        throw new Error('restore failed');
                     }
                     content.set(file.path, data.slice(0));
                 },
@@ -65,6 +80,11 @@ describe('batch commit safety (external modify / format rollback)', () => {
                     Object.assign(file, renamed);
                     files.set(newPath, file);
                     if (carried) content.set(newPath, carried);
+                    // An external editor / sync plugin writes to the new path
+                    // before the awaited rename resolves.
+                    if (options.externalDuringRename && newPath.endsWith('.webp')) {
+                        content.set(newPath, options.externalDuringRename.slice(0));
+                    }
                 }
             }
         };
@@ -129,6 +149,46 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(writes).toEqual(['pic.webp', 'pic.png']);
     });
 
+    it('restores original bytes when a same-format write fails after truncating', async () => {
+        const { app, files, content, writes } = makeCommitApp({ failSameFirst: true, corruptOnFail: true });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        await expect(
+            commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' })
+        ).rejects.toThrow('write failed');
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([1, 2, 3, 4]);
+        expect(writes).toEqual(['pic.png', 'pic.png']);
+    });
+
+    it('reports rollback-failed when same-format bytes cannot be restored', async () => {
+        const { app, files, content } = makeCommitApp({ failSameFirst: true, corruptOnFail: true, failRestore: true });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' });
+        expect(res).toBe('rollback-failed');
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([9, 9, 9, 9]);
+    });
+
+    it('aborts a format change when the file is modified while the rename is awaited', async () => {
+        const external = bytes(7, 7, 7, 7);
+        const { app, files, content, writes, renames } = makeCommitApp({ externalDuringRename: external });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(0x52, 0x49, 0x46, 0x46), newExt: 'webp' });
+        expect(res).toBe('skipped');
+        expect(writes).toEqual([]);
+        expect(file.path).toBe('pic.png');
+        expect(renames).toEqual([{ from: 'pic.png', to: 'pic.webp' }, { from: 'pic.webp', to: 'pic.png' }]);
+        expect(content.has('pic.webp')).toBe(false);
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([7, 7, 7, 7]);
+    });
+
     it('reports rollback-failed when the original path and bytes cannot be restored', async () => {
         const { app, files, content } = makeCommitApp({ failWrite: true, corruptOnFail: true, failRenameBack: true });
         const file = makeFile('pic.png');
@@ -145,6 +205,51 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(canTrashImage(true, true, 2)).toBe('skip-referenced');
         expect(canTrashImage(false, true, 0)).toBe('skip-referenced');
         expect(canTrashImage(true, false, 0)).toBe('missing');
+    });
+
+    it('re-checks references before each trash while earlier deletes are awaited', async () => {
+        const a = makeFile('a.png');
+        const b = makeFile('b.png');
+        const c = makeFile('c.png');
+        const present = new Map<string, TFile>([['a.png', a], ['b.png', b], ['c.png', c]]);
+        const referenceCounts = new Map<string, number>([['a.png', 0], ['b.png', 0], ['c.png', 0]]);
+        const freshness: string[] = [];
+        const trashed: string[] = [];
+        let indexReady = true;
+
+        const result = await trashUnreferencedImages([a, b, c], {
+            refreshIndex: () => {
+                freshness.push('refresh');
+                return indexReady;
+            },
+            countReferences: path => referenceCounts.get(path) ?? 0,
+            getExisting: path => present.get(path) ?? null,
+            trash: async file => {
+                trashed.push(file.path);
+                // While A's trash is awaiting, a note starts referencing B and
+                // a sync event makes the index temporarily unresolved for C.
+                if (file.path === 'a.png') {
+                    referenceCounts.set('b.png', 1);
+                    indexReady = false;
+                }
+            }
+        });
+
+        expect(freshness).toHaveLength(3);
+        expect(trashed).toEqual(['a.png']);
+        expect(result.trashed.map(f => f.path)).toEqual(['a.png']);
+        expect(result.skippedPaths).toEqual(['b.png', 'c.png']);
+
+        // A missing or replaced file is a failure, not a silent skip.
+        present.delete('b.png');
+        const missing = await trashUnreferencedImages([b], {
+            refreshIndex: () => true,
+            countReferences: () => 0,
+            getExisting: path => present.get(path) ?? null,
+            trash: async () => {}
+        });
+        expect(missing.failedPaths).toEqual(['b.png']);
+        expect(missing.trashed).toEqual([]);
     });
 });
 
