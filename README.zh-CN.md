@@ -2,15 +2,20 @@
 
 [English README](./README.md)
 
-**Obsidian 极速 HEIC/HEIF 与全格式看图插件 —— 支持桌面端与移动端硬件解码，基本秒开，支持 HDR/Display P3 色彩还原，并内置全格式图片灯箱。**
+**Obsidian 极速 HEIC/HEIF 与全格式看图插件 —— 支持桌面端与移动端硬件解码，纯内存秒开，支持 HDR/Display P3 色彩还原，并内置全格式图片灯箱。**
 
 ---
 
 ## 产品定位
 
-由于 Chromium 授权限制，Obsidian 原生不支持显示 `.heic` / `.heif` 图片。过去你往往只能二选一：要么**把手机拍的照片全都转成体积翻倍的 JPG/PNG**（既占空间和同步流量，又丢失原图与 HDR 信息），要么**忍受传统主线程 WASM 插件**动辄数秒甚至十几秒的加载卡顿。
+由于 Chromium 授权限制，Obsidian 原生不支持显示 `.heic` / `.heif` 图片。而当前 Obsidian 插件生态里的 HEIC 方案，几乎都是**体验残缺的妥协版**：
 
-**FlashView HEIC** 就是为了彻底终结这个妥协 —— **保留手机拍的 HEIC 原图，同时享受原生级无感看图体验**：
+- **太慢太卡**：依赖主线程单线程 WASM 软解，打开几张手机原图就要等上数秒甚至十几秒，界面掉帧卡顿、手机发热严重，图文笔记几乎没法顺畅浏览。
+- **不支持移动端**：依赖桌面端系统命令、外部 CLI 工具或 Node 环境，只能在电脑端凑合用，一到最常拍 HEIC 的 iOS / Android 移动端直接失效。
+- **被迫转码或污染图库**：要么干脆把手机原图转成体积翻倍的 JPG/PNG（浪费空间与同步流量，丢失原图与 HDR 信息），要么在本地写入一堆磁盘缓存，污染云同步与 Git 仓库。
+- **功能割裂残缺**：HDR 照片发灰过曝、实时预览反复闪烁、不支持文件列表/Canvas 直接打开，点开看大图还得再叠加其他灯箱插件，始终做不到原生图片般的完整体验。
+
+**FlashView HEIC** 就是为了彻底终结这些妥协，做一个**真正完整、全端可用的原生级 HEIC 看图方案**：
 
 1. **原汁原味保留手机 HEIC 原图**：iPhone / 手机拍完直接拖进或同步到 Obsidian，无需转码成臃肿的 JPG/PNG，大幅节省本地与云同步空间，完整保留原图、广色域与 10-bit HDR 数据。
 2. **原生级秒开体验**：直接写标准语法 `![[photo.heic]]`，桌面端与移动端均支持硬件解码 + 瞬时预览，阅读模式和实时预览下都像原生 JPG/PNG 一样丝滑无感。
@@ -24,7 +29,7 @@
 | 维度 | 传统 HEIC 插件 | **FlashView HEIC** |
 | :--- | :--- | :--- |
 | **解码引擎** | 主线程单线程 WASM 软解 | **WebCodecs HEVC 硬件解码 + WebGL2 GPU Tile 合成** |
-| **移动端表现** | 慢、发热、易卡死 | **支持移动端硬解**（专项攻克 Android MediaCodec 绿块与解码池阻塞） |
+| **移动端表现** | 不支持移动端，或软解极慢、发热、易卡死 | **支持移动端硬解**（专项攻克 Android MediaCodec 绿块与解码池阻塞） |
 | **首屏出图速度** | 长时间“Converting...”占位 | **几十毫秒级瞬时出图**（128KB 头部预读 Exif / `thmb` 渐进预览） |
 | **软解兜底方案** | 主线程阻塞 | **SIMD128 多 Worker `libheif` WASM** + WebGL2 YUV420 着色器 |
 | **色彩与 HDR** | 仅 8-bit sRGB（HDR 照片发灰/过曝） | **Display P3 广色域 + 10-bit HDR（PQ / HLG）色调映射** |
@@ -107,7 +112,7 @@
 ## 当前状态
 
 > [!NOTE]
-> **FlashView HEIC** 正在整理独立 `v1.0.0` 发布包，准备提交至 **Obsidian 官方社区插件市场（Community Plugins）**。
+> **FlashView HEIC** `v1.0.0` 已发布至 **Obsidian 官方社区插件市场（Community Plugins）**。可在 **设置 → 第三方插件 → 浏览** 中搜索安装，或从 [GitHub Release](https://github.com/sdegongzuo/flashview-heic/releases) 手动下载 `main.js`、`manifest.json`、`styles.css`。
 
 ---
 

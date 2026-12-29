@@ -2,15 +2,20 @@
 
 [中文说明](./README.zh-CN.md)
 
-**The fastest HEIC/HEIF & image viewer for Obsidian — with hardware-accelerated decoding on desktop & mobile, instant progressive previews, HDR/Display P3 color accuracy, and a unified fullscreen lightbox for all image formats.**
+**The fastest HEIC/HEIF & image viewer for Obsidian — hardware-accelerated decoding on desktop & mobile, 100% in-memory instant opens, HDR/Display P3 color accuracy, and a unified fullscreen lightbox for all image formats.**
 
 ---
 
 ## Positioning
 
-Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licensing restrictions. That usually leaves you with two bad choices: **batch-converting every iPhone / phone photo into bulky JPGs/PNGs** (wasting storage and losing original HEIC/HDR files), or **using slow single-threaded WASM plugins** that take seconds per photo, freeze the UI, and stall on mobile.
+Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licensing restrictions. Existing HEIC plugins in the Obsidian ecosystem all feel like **incomplete half-measures**:
 
-**FlashView HEIC** eliminates that compromise:
+- **Painfully slow & laggy**: Single-threaded main-thread WASM decoders take seconds per phone photo, freezing the UI, heating up devices, and ruining scrolling in image-heavy notes.
+- **No mobile support**: Plugins relying on desktop OS tools, external CLIs, or Node-only APIs break completely on iOS and Android — the very devices where HEIC photos are captured most.
+- **Forced conversion or vault pollution**: Either you batch-convert HEIC photos into bulky JPGs/PNGs (wasting storage, sync traffic, and HDR data), or plugins leave behind disk caches that pollute cloud sync and Git.
+- **Fragmented & unfinished**: Washed-out HDR colors, flickering Live Preview embeds, missing FileView/Canvas support, and no built-in lightbox — forcing you to stack multiple plugins.
+
+**FlashView HEIC** ends those compromises with a **complete, cross-platform, native-grade HEIC viewing solution**:
 
 1. **Keep your original phone HEIC photos untouched** — drop or sync `.heic` / `.heif` photos straight from your iPhone or camera into Obsidian with zero format conversion, saving storage space and preserving original files, wide-gamut P3, and 10-bit HDR data.
 2. **True native viewing experience** — standard `![[photo.heic]]` embeds open in milliseconds with hardware acceleration on both desktop and mobile, feeling indistinguishable from built-in JPG/PNG images in Reading View and Live Preview.
@@ -24,7 +29,7 @@ Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licen
 | Capability | Typical HEIC Plugins | **FlashView HEIC** |
 | :--- | :--- | :--- |
 | **Decode Engine** | Single-threaded main-thread WASM | **WebCodecs HEVC hardware decode + WebGL2 GPU tile compositor** |
-| **Mobile Experience** | Slow, high memory, frequent stalls | **Mobile hardware decoding** (with dedicated Android MediaCodec stability pipeline) |
+| **Mobile Experience** | Unsupported (desktop-only), or slow, high memory, and prone to stalls | **Mobile hardware decoding** (with dedicated Android MediaCodec stability pipeline) |
 | **Time to First Visual** | Multi-second blank placeholder | **Instant (~tens of ms)** via 128 KB head-peek Exif / `thmb` progressive preview |
 | **Fallback Pipeline** | Main-thread blocking decode | **SIMD128 multi-worker `libheif` WASM** + WebGL2 YUV420 shader |
 | **Color & HDR** | 8-bit sRGB only (HDR looks washed out) | **Display P3 wide gamut + 10-bit HDR (PQ / HLG) tone mapping** |
@@ -107,7 +112,7 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 ## Status
 
 > [!NOTE]
-> **FlashView HEIC** is currently being packaged for its standalone `v1.0.0` release and upcoming **Obsidian Community Plugins** submission.
+> **FlashView HEIC** `v1.0.0` is available on the **Obsidian Community Plugins** directory. Install it from **Settings → Community plugins → Browse**, or grab `main.js`, `manifest.json`, and `styles.css` from the [GitHub release](https://github.com/sdegongzuo/flashview-heic/releases).
 
 ---
 
