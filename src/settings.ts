@@ -10,7 +10,6 @@ export interface FlashViewSettings {
     enableForAllImages: boolean;
     loopNavigation: boolean;
     showFilmstrip: boolean;
-    hideTopBarByDefault: boolean;
 }
 
 export const DEFAULT_SETTINGS: FlashViewSettings = {
@@ -20,7 +19,6 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     enableForAllImages: true,
     loopNavigation: true,
     showFilmstrip: true,
-    hideTopBarByDefault: true,
 };
 
 export interface SettingsHostPlugin extends Plugin {
@@ -55,16 +53,6 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.loopNavigation)
                 .onChange(async value => {
                     this.plugin.settings.loopNavigation = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(msg.settingHideTopBarName)
-            .setDesc(msg.settingHideTopBarDesc)
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.hideTopBarByDefault)
-                .onChange(async value => {
-                    this.plugin.settings.hideTopBarByDefault = value;
                     await this.plugin.saveSettings();
                 }));
 

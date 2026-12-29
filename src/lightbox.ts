@@ -53,7 +53,6 @@ export class ImageLightbox {
     private loaderEl!: HTMLElement;
     private loaderTextEl!: HTMLElement;
     private toastEl!: HTMLElement;
-    private restoreUiBtn!: HTMLButtonElement;
     private prevBtn: HTMLButtonElement | null = null;
     private nextBtn: HTMLButtonElement | null = null;
     private nameEl!: HTMLElement;
@@ -61,11 +60,12 @@ export class ImageLightbox {
     private statusBadgeEl!: HTMLButtonElement;
     private filmstripEl: HTMLElement | null = null;
     private filmstripBtn: HTMLButtonElement | null = null;
-    private toggleTopBarBtn: HTMLButtonElement | null = null;
+    private toggleChromeBtn: HTMLButtonElement | null = null;
     private revealBtn: HTMLButtonElement | null = null;
     private openExtBtn: HTMLButtonElement | null = null;
     private thumbEls: HTMLElement[] = [];
 
+    private isMobile = false;
     private closed = false;
     private usingModal = false;
     private currentIndex: number;
@@ -86,8 +86,8 @@ export class ImageLightbox {
     private background: LightboxBackground = 'default';
     private invert = false;
     private filmstripVisible: boolean;
-    private topBarHidden: boolean;
-    private topBarPeeking = false;
+    private chromeHidden = false;
+    private topBarElevated = false;
 
     private toastTimer: number | null = null;
     private peekHideTimer: number | null = null;
@@ -98,7 +98,7 @@ export class ImageLightbox {
     private pinchStartDistance = 0;
     private pinchStartScale = 1;
     private panStart: { x: number; y: number; tx: number; ty: number } | null = null;
-    private swipeStart: { x: number; y: number; time: number; active: boolean } | null = null;
+    private swipeStart: { x: number; y: number; time: number; axis: null | 'x' | 'y' } | null = null;
     private tapStart: { x: number; y: number; time: number; onImage: boolean } | null = null;
 
     private onKeyDown = (event: KeyboardEvent) => {
@@ -109,6 +109,10 @@ export class ImageLightbox {
         const mod = event.ctrlKey || event.metaKey;
 
         if (mod && lower === 'c') {
+            const selectedText = activeWindow.getSelection()?.toString() ?? '';
+            if (selectedText.length > 0) {
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
             void this.copyCurrentImage();
@@ -218,7 +222,7 @@ export class ImageLightbox {
         } else if (lower === 'h') {
             event.preventDefault();
             event.stopPropagation();
-            this.toggleTopBarHidden();
+            this.toggleChromeHidden(true);
         }
     };
 
@@ -241,7 +245,7 @@ export class ImageLightbox {
         this.currentIndex = Math.max(0, Math.min(items.length - 1, initialIndex));
         this.invert = host.settings.invertColors;
         this.filmstripVisible = items.length > 1 && host.settings.showFilmstrip;
-        this.topBarHidden = host.settings.hideTopBarByDefault;
+        this.isMobile = Platform.isMobile || activeDocument.body.classList.contains('is-mobile');
 
         for (const item of items) {
             if (item.previewUrl && item.previewUrl.startsWith('blob:')) {
@@ -250,17 +254,17 @@ export class ImageLightbox {
         }
 
         const supportsDialog = typeof HTMLDialogElement !== 'undefined';
-        const isMobile = Platform.isMobile || activeDocument.body.classList.contains('is-mobile');
         this.root = activeDocument.createElement(supportsDialog ? 'dialog' : 'div');
         this.root.tabIndex = -1;
         this.root.addClass('heic-lightbox');
-        this.root.toggleClass('is-mobile', isMobile);
+        this.root.toggleClass('is-mobile', this.isMobile);
         this.applyBackground();
 
-        // 1. Dedicated top bar (left: filename + counter + reset pill; right: toolbar buttons)
+        // 1. Compact translucent top bar (behind image by default on desktop; elevates on hover;
+        //    in front on mobile and toggled by single-tapping the photo)
         this.buildTopBar();
 
-        // 2. Dedicated middle image stage (never overlapped by top bar or bottom filmstrip)
+        // 2. Full-viewport image stage with subtle breathing padding
         this.stageEl = this.root.createDiv({ cls: 'heic-lightbox-stage' });
 
         this.imgEl = this.stageEl.createEl('img', { cls: 'heic-lightbox-image' });
@@ -287,7 +291,7 @@ export class ImageLightbox {
         // 3. Dedicated bottom filmstrip dock (collapses to 0 height when hidden or single image)
         this.buildBottomDock();
 
-        // Floating overlays: loader, toast, pure-mode restore button
+        // Floating overlays: loader and toast
         this.loaderEl = this.stageEl.createDiv({ cls: 'heic-lightbox-loader' });
         const msg = getMessages();
         this.loaderEl.createDiv({ cls: 'heic-lightbox-spinner-ring' });
@@ -295,20 +299,8 @@ export class ImageLightbox {
 
         this.toastEl = this.root.createDiv({ cls: 'heic-lightbox-toast' });
 
-        this.restoreUiBtn = this.root.createEl('button', {
-            cls: 'heic-lightbox-button heic-lightbox-restore-ui is-hidden',
-            attr: { type: 'button', title: msg.pinTopBarShortcut, 'aria-label': msg.pinTopBar }
-        });
-        setIcon(this.restoreUiBtn, 'eye');
-        this.restoreUiBtn.addEventListener('pointerdown', event => event.stopPropagation());
-        this.restoreUiBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            this.restoreUiBtn.blur();
-            this.toggleTopBarHidden();
-        });
-
-        this.applyTopBarState();
-        this.bindTopBarHoverPeek();
+        this.applyChromeState();
+        this.bindTopBarHoverElevate();
         this.bindGestures();
     }
 
@@ -657,7 +649,7 @@ export class ImageLightbox {
 
     private syncDockVisibility() {
         if (!this.dockEl) return;
-        const show = this.items.length > 1 && this.filmstripVisible;
+        const show = !this.chromeHidden && this.items.length > 1 && this.filmstripVisible;
         this.dockEl.toggleClass('is-hidden', !show);
     }
 
@@ -680,80 +672,84 @@ export class ImageLightbox {
         }
     }
 
-    private applyTopBarState() {
-        if (!this.topBarHidden) {
-            this.clearPeekHideTimer();
-            this.topBarPeeking = false;
-            this.topBarEl.removeClass('is-floating');
-            this.topBarEl.removeClass('is-peeking');
-            this.restoreUiBtn.addClass('is-hidden');
-            if (this.toggleTopBarBtn) {
-                const msg = getMessages();
-                setIcon(this.toggleTopBarBtn, 'eye-off');
-                this.toggleTopBarBtn.setAttribute('title', msg.hideTopBarShortcut);
-                this.toggleTopBarBtn.setAttribute('aria-label', msg.hideTopBar);
-            }
-            return;
-        }
+    private hasFilenameSelection(): boolean {
+        const sel = activeWindow.getSelection();
+        if (!sel || sel.isCollapsed) return false;
+        const anchor = sel.anchorNode;
+        const focus = sel.focusNode;
+        return Boolean(
+            (anchor && this.nameEl.contains(anchor)) ||
+            (focus && this.nameEl.contains(focus))
+        );
+    }
 
-        // Hidden / auto-hide mode: top bar takes 0px layout space so image fills top edge.
-        this.topBarEl.addClass('is-floating');
-        this.topBarEl.toggleClass('is-peeking', this.topBarPeeking);
-        this.restoreUiBtn.toggleClass('is-hidden', this.topBarPeeking);
-        if (this.toggleTopBarBtn) {
+    private applyChromeState() {
+        this.root.toggleClass('is-chrome-hidden', this.chromeHidden);
+        this.topBarEl.toggleClass('is-elevated', this.isMobile || this.topBarElevated);
+        this.syncDockVisibility();
+        if (this.toggleChromeBtn) {
             const msg = getMessages();
-            setIcon(this.toggleTopBarBtn, 'eye');
-            this.toggleTopBarBtn.setAttribute('title', msg.pinTopBarShortcut);
-            this.toggleTopBarBtn.setAttribute('aria-label', msg.pinTopBar);
+            setIcon(this.toggleChromeBtn, this.chromeHidden ? 'eye' : 'eye-off');
+            const label = this.chromeHidden ? msg.showChromeShortcut : msg.hideChromeShortcut;
+            this.toggleChromeBtn.setAttribute('title', label);
+            this.toggleChromeBtn.setAttribute('aria-label', label);
         }
     }
 
-    private toggleTopBarHidden() {
-        this.topBarHidden = !this.topBarHidden;
-        this.topBarPeeking = false;
-        this.applyTopBarState();
-        window.requestAnimationFrame(() => {
-            if (!this.closed) this.applyTransform(false);
-        });
-        const msg = getMessages();
-        this.showToast(this.topBarHidden ? msg.topBarHiddenToast : msg.topBarPinnedToast);
+    private toggleChromeHidden(showToast = false) {
+        this.chromeHidden = !this.chromeHidden;
+        if (this.chromeHidden) {
+            this.clearPeekHideTimer();
+            this.topBarElevated = false;
+        }
+        this.applyChromeState();
+        if (showToast) {
+            const msg = getMessages();
+            this.showToast(this.chromeHidden ? msg.chromeHiddenToast : msg.chromeShownToast);
+        }
     }
 
-    private bindTopBarHoverPeek() {
+    private bindTopBarHoverElevate() {
         this.root.addEventListener('pointermove', event => {
-            if (!this.topBarHidden || this.closed || event.pointerType === 'touch') return;
-            const rect = this.root.getBoundingClientRect();
-            const y = event.clientY - rect.top;
-            const inTopBar = this.topBarPeeking && this.topBarEl.contains(event.target as Node);
-            if (y <= 56 || inTopBar) {
+            if (this.isMobile || this.chromeHidden || this.closed || event.pointerType === 'touch') return;
+            const barRect = this.topBarEl.getBoundingClientRect();
+            const nearBar =
+                barRect.width > 0 &&
+                event.clientX >= barRect.left - 24 &&
+                event.clientX <= barRect.right + 24 &&
+                event.clientY >= 0 &&
+                event.clientY <= Math.max(56, barRect.bottom + 10);
+            const inTopBar = this.topBarElevated && this.topBarEl.contains(event.target as Node);
+
+            if (nearBar || inTopBar || this.hasFilenameSelection()) {
                 this.clearPeekHideTimer();
-                if (!this.topBarPeeking) {
-                    this.topBarPeeking = true;
-                    this.applyTopBarState();
+                if (!this.topBarElevated) {
+                    this.topBarElevated = true;
+                    this.applyChromeState();
                 }
-            } else if (this.topBarPeeking && y > 88) {
+            } else if (this.topBarElevated && event.buttons === 0) {
                 if (this.peekHideTimer === null) {
                     this.peekHideTimer = window.setTimeout(() => {
                         this.peekHideTimer = null;
-                        if (this.topBarHidden && !this.closed) {
-                            this.topBarPeeking = false;
-                            this.applyTopBarState();
+                        if (!this.closed && !this.hasFilenameSelection()) {
+                            this.topBarElevated = false;
+                            this.applyChromeState();
                         }
-                    }, 220);
+                    }, 180);
                 }
             }
         });
 
         this.root.addEventListener('pointerleave', () => {
-            if (!this.topBarHidden || !this.topBarPeeking || this.closed) return;
+            if (this.isMobile || !this.topBarElevated || this.closed) return;
             this.clearPeekHideTimer();
             this.peekHideTimer = window.setTimeout(() => {
                 this.peekHideTimer = null;
-                if (this.topBarHidden && !this.closed) {
-                    this.topBarPeeking = false;
-                    this.applyTopBarState();
+                if (!this.closed && !this.hasFilenameSelection()) {
+                    this.topBarElevated = false;
+                    this.applyChromeState();
                 }
-            }, 220);
+            }, 180);
         });
     }
 
@@ -805,7 +801,7 @@ export class ImageLightbox {
             this.filmstripBtn.toggleClass('is-active', this.filmstripVisible);
         }
 
-        this.toggleTopBarBtn = this.button(bar, 'eye-off', msg.hideTopBarShortcut, () => this.toggleTopBarHidden());
+        this.toggleChromeBtn = this.button(bar, 'eye-off', msg.hideChromeShortcut, () => this.toggleChromeHidden(!this.isMobile));
         this.button(bar, 'contrast', msg.invertShortcut, () => this.toggleInvert());
         this.button(bar, 'paintbrush', msg.cycleBackgroundShortcut, () => this.cycleBackground());
         this.button(bar, 'zoom-out', msg.zoomOutShortcut, () => this.zoomBy(1 / 1.35));
@@ -1177,12 +1173,9 @@ export class ImageLightbox {
                     this.panStart = { x: event.clientX, y: event.clientY, tx: this.tx, ty: this.ty };
                     this.swipeStart = null;
                     surface.addClass('is-grabbing');
-                } else if (this.items.length > 1) {
-                    this.panStart = null;
-                    this.swipeStart = { x: event.clientX, y: event.clientY, time: Date.now(), active: false };
                 } else {
                     this.panStart = null;
-                    this.swipeStart = null;
+                    this.swipeStart = { x: event.clientX, y: event.clientY, time: Date.now(), axis: null };
                 }
             } else if (this.pointers.size === 2) {
                 this.tapStart = null;
@@ -1212,11 +1205,18 @@ export class ImageLightbox {
             } else if (this.pointers.size === 1 && this.swipeStart) {
                 const dx = event.clientX - this.swipeStart.x;
                 const dy = event.clientY - this.swipeStart.y;
-                if (!this.swipeStart.active && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-                    this.swipeStart.active = true;
+                if (this.swipeStart.axis === null) {
+                    if (this.items.length > 1 && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                        this.swipeStart.axis = 'x';
+                    } else if (this.isMobile && dy > 14 && dy > Math.abs(dx) * 1.2) {
+                        this.swipeStart.axis = 'y';
+                    }
                 }
-                if (this.swipeStart.active) {
+                if (this.swipeStart.axis === 'x') {
                     this.tx = dx * 0.55;
+                    this.applyTransform(false);
+                } else if (this.swipeStart.axis === 'y') {
+                    this.ty = Math.max(0, dy * 0.85);
                     this.applyTransform(false);
                 }
             }
@@ -1234,7 +1234,7 @@ export class ImageLightbox {
                 this.swipeStart = null;
                 surface.removeClass('is-grabbing');
 
-                if (swipe && swipe.active) {
+                if (swipe && swipe.axis === 'x') {
                     const dx = event.clientX - swipe.x;
                     const dt = Date.now() - swipe.time;
                     const threshold = dt < 260 ? 35 : 65;
@@ -1242,6 +1242,19 @@ export class ImageLightbox {
                         this.navigate(dx > 0 ? -1 : 1);
                     } else {
                         this.tx = 0;
+                        this.applyTransform(true);
+                    }
+                    return;
+                }
+
+                if (swipe && swipe.axis === 'y') {
+                    const dy = event.clientY - swipe.y;
+                    const dt = Date.now() - swipe.time;
+                    const threshold = dt < 260 ? 55 : 95;
+                    if (dy >= threshold) {
+                        this.close();
+                    } else {
+                        this.ty = 0;
                         this.applyTransform(true);
                     }
                     return;
@@ -1280,7 +1293,11 @@ export class ImageLightbox {
                             this.singleTapTimer = window.setTimeout(() => {
                                 this.singleTapTimer = null;
                                 if (!this.closed && this.scale <= 1.01) {
-                                    this.close();
+                                    if (this.isMobile) {
+                                        this.toggleChromeHidden(false);
+                                    } else {
+                                        this.close();
+                                    }
                                 }
                             }, 250);
                         }
