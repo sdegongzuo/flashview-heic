@@ -112,7 +112,7 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 ## Status
 
 > [!NOTE]
-> **FlashView HEIC** `v1.0.0` is available on the **Obsidian Community Plugins** directory. Install it from **Settings → Community plugins → Browse**, or grab `main.js`, `manifest.json`, and `styles.css` from the [GitHub release](https://github.com/sdegongzuo/flashview-heic/releases).
+> **FlashView HEIC** `v1.0.0` is published on [GitHub Releases](https://github.com/sdegongzuo/flashview-heic/releases) and being listed in the **Obsidian Community Plugins** directory. Grab `main.js`, `manifest.json`, and `styles.css` from the release, or install it from **Settings → Community plugins → Browse** once the listing is live.
 
 ---
 
