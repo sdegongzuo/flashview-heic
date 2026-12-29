@@ -1,17 +1,20 @@
-import { Platform, Plugin, TFile } from 'obsidian';
+import { FileView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
 import {
     ExifJpegPreview,
     HeicColorSpace,
     HeicHdrTransfer,
     WebCodecsHeicDecoder,
     extractExifJpegThumbnail,
+    extractHeicExifInfo,
     parseHeicForWebCodecs
 } from './decode/webcodecs-heic';
 import { loadLibheifWasmBytes } from './decode/wasm-loader';
 import { getMessages } from './i18n';
 import {
     ImageLightbox,
+    LightboxDecodeEngine,
     LightboxHost,
+    LightboxImageInfo,
     LightboxItem,
     backgroundColorFor,
     setInvert
@@ -271,6 +274,7 @@ interface DecodedEntry {
     inlineBytes: number;
     fullUrl?: string;
     fullBytes?: number;
+    engine?: LightboxDecodeEngine;
 }
 
 class HeicWorkerPool {
@@ -894,6 +898,92 @@ class WebCodecsWorkerClient {
 }
 
 /* ========================================================================== *
+ *  Native FileView for .heic / .heif (file explorer, links, hover, Canvas)   *
+ * ========================================================================== */
+
+const VIEW_TYPE_HEIC = 'flashview-heic-view';
+
+class HeicFileView extends FileView {
+    private renderToken = 0;
+
+    constructor(leaf: WorkspaceLeaf, private readonly plugin: FlashViewHeicPlugin) {
+        super(leaf);
+        this.navigation = true;
+    }
+
+    getViewType(): string {
+        return VIEW_TYPE_HEIC;
+    }
+
+    getDisplayText(): string {
+        return this.file?.name ?? 'HEIC';
+    }
+
+    getIcon(): string {
+        return 'image';
+    }
+
+    canAcceptExtension(extension: string): boolean {
+        const lower = extension.toLowerCase().replace(/^\./, '');
+        return lower === 'heic' || lower === 'heif';
+    }
+
+    async onLoadFile(file: TFile): Promise<void> {
+        await this.renderFile(file);
+    }
+
+    async onUnloadFile(_file: TFile): Promise<void> {
+        this.renderToken++;
+        this.contentEl.empty();
+    }
+
+    private async renderFile(file: TFile): Promise<void> {
+        const token = ++this.renderToken;
+        const msg = getMessages();
+        const content = this.contentEl;
+        content.empty();
+        content.addClass('heic-file-view');
+
+        const loading = content.createDiv({ cls: 'heic-file-view-status is-loading', text: msg.decodingFile(file.name) });
+
+        try {
+            const entry = await this.plugin.decodeHeicForFileView(file);
+            if (this.renderToken !== token || !this.file || this.file.path !== file.path) return;
+            loading.remove();
+            const img = content.createEl('img', {
+                cls: 'heic-file-view-image',
+                attr: { alt: file.basename, decoding: 'async' }
+            });
+            img.draggable = false;
+            img.src = entry.fullUrl || entry.url;
+            img.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                this.plugin.openLightboxForFileView(file, entry);
+            });
+        } catch (err) {
+            if (this.renderToken !== token) return;
+            content.empty();
+            const errorEl = content.createDiv({
+                cls: 'heic-file-view-status heic-error',
+                text: msg.fileViewError(file.name)
+            });
+            const retry = errorEl.createEl('button', {
+                cls: 'heic-file-view-retry',
+                text: msg.fileViewRetry,
+                attr: { type: 'button' }
+            });
+            retry.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                void this.renderFile(file);
+            });
+            console.error('[FlashView HEIC] File view render failed:', err);
+        }
+    }
+}
+
+/* ========================================================================== *
  *  Plugin: instant DOM observation, viewport-prioritized decoding & render   *
  * ========================================================================== */
 
@@ -925,6 +1015,7 @@ interface ActiveDecodeJob {
     fullH: number;
     downscaled: boolean;
     hasAlpha: boolean;
+    engine?: LightboxDecodeEngine;
     promise: Promise<DecodedEntry>;
 }
 
@@ -987,6 +1078,11 @@ export default class FlashViewHeicPlugin extends Plugin {
         this.addSettingTab(new FlashViewSettingTab(this.app, this));
         this.syncBodyClasses();
         this.registerStandardImageLightboxEvents();
+
+        // Register a native FileView so .heic/.heif open everywhere Obsidian handles files:
+        // file explorer clicks, [[links]], hover Page Preview, and Canvas file nodes.
+        this.registerView(VIEW_TYPE_HEIC, leaf => new HeicFileView(leaf, this));
+        this.registerExtensions(['heic', 'heif'], VIEW_TYPE_HEIC);
 
         // 1. Single shared IntersectionObserver with 1-screen-ahead prefetch margin.
         this.intersectionObserver = new IntersectionObserver(
@@ -1875,8 +1971,9 @@ export default class FlashViewHeicPlugin extends Plugin {
                     if (hwCtx) {
                         hwCtx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
+                        job.engine = 'webcodecs';
                         this.broadcastFull(job, hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
-                        return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                        return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false, 'webcodecs');
                     }
                     hwRes.bitmap.close();
                 }
@@ -1923,8 +2020,9 @@ export default class FlashViewHeicPlugin extends Plugin {
                         );
                         if (isCancelled()) throw new JobCancelledError();
                         if (hwOk) {
+                            job.engine = 'webcodecs';
                             this.broadcastFull(job, hwCanvas, targetW, targetH, downscaled, false);
-                            return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
+                            return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false, 'webcodecs');
                         }
                     } catch (err) {
                         if (err instanceof JobCancelledError) throw err;
@@ -2017,6 +2115,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                         hdrTransfer,
                         colorSpace
                     );
+                    job.engine = 'wasm';
                     this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
                     tiledSuccess = true;
                 } catch (err) {
@@ -2044,7 +2143,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                         height: out.height,
                         downscaled,
                         hasAlpha: info.hasAlpha,
-                        inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height)
+                        inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height),
+                        engine: 'wasm'
                     };
                     this.remember(key, entry);
                     for (const t of job.targets.values()) {
@@ -2056,11 +2156,13 @@ export default class FlashViewHeicPlugin extends Plugin {
                     return entry;
                 }
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
+                job.engine = 'wasm';
                 this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
-            return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha);
+            job.engine = 'wasm';
+            return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha, 'wasm');
         })();
 
         job.promise = task;
@@ -2129,7 +2231,8 @@ export default class FlashViewHeicPlugin extends Plugin {
         width: number,
         height: number,
         downscaled: boolean,
-        hasAlpha: boolean
+        hasAlpha: boolean,
+        engine?: LightboxDecodeEngine
     ): Promise<DecodedEntry> {
         return new Promise((resolve, reject) => {
             scheduleIdle(() => {
@@ -2141,7 +2244,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                             height,
                             downscaled,
                             hasAlpha,
-                            inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
+                            inlineBytes: estimateCachedEntryBytes(blob.size, width, height),
+                            engine
                         };
                         this.remember(cacheKey, entry);
                         resolve(entry);
@@ -2180,7 +2284,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                     height: job.fullH,
                     downscaled: job.downscaled,
                     hasAlpha: job.hasAlpha,
-                    inlineBytes: estimateCachedEntryBytes(blob.size, job.fullW, job.fullH)
+                    inlineBytes: estimateCachedEntryBytes(blob.size, job.fullW, job.fullH),
+                    engine: job.engine
                 };
                 this.remember(cacheKey, entry);
                 this.openLightboxForHeic(embed, file, entry);
@@ -2208,7 +2313,8 @@ export default class FlashViewHeicPlugin extends Plugin {
             height,
             downscaled,
             hasAlpha,
-            inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
+            inlineBytes: estimateCachedEntryBytes(blob.size, width, height),
+            engine: this.activeJobs.get(cacheKey)?.engine
         };
         this.remember(cacheKey, entry);
         this.openLightboxForHeic(embed, file, entry);
@@ -2960,7 +3066,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                             height: hwRes.height,
                             downscaled: hwRes.downscaled,
                             hasAlpha: false,
-                            inlineBytes: estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height)
+                            inlineBytes: estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height),
+                            engine: 'webcodecs'
                         };
                         this.remember(key, entry);
                         return entry;
@@ -2987,7 +3094,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                                 height: targetH,
                                 downscaled,
                                 hasAlpha: false,
-                                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH)
+                                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH),
+                                engine: 'webcodecs'
                             };
                             this.remember(key, entry);
                             return entry;
@@ -3080,7 +3188,8 @@ export default class FlashViewHeicPlugin extends Plugin {
                 height: targetH,
                 downscaled,
                 hasAlpha: info.hasAlpha,
-                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH)
+                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH),
+                engine: 'wasm'
             };
             this.remember(key, entry);
             return entry;
@@ -3107,7 +3216,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         let bmp: ImageBitmap | null = null;
         try {
             bmp = await createImageBitmap(new Blob([exif.jpeg], { type: 'image/jpeg' }));
-            const size = 96;
+            const size = Math.min(192, Math.max(96, Math.round((this.settings.filmstripSize || 48) * 2)));
             const canvas = activeDocument.createElement('canvas');
             canvas.width = size;
             canvas.height = size;
@@ -3195,6 +3304,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 return await this.decodeFullResolution(file, entry);
             },
             resolveHeicQuickThumb: file => this.extractQuickHeicThumbDataUrl(file),
+            resolveImageInfo: file => this.resolveImageInfo(file),
             openExternalFile: file => this.openExternalFile(file),
             revealInFolder: file => this.revealInFolder(file)
         };
@@ -3221,6 +3331,57 @@ export default class FlashViewHeicPlugin extends Plugin {
     private openLightboxForStandardImg(img: HTMLImageElement) {
         const { items, initialIndex } = this.collectGalleryForTrigger(img);
         this.launchLightbox(items, initialIndex);
+    }
+
+    async decodeHeicForFileView(file: TFile): Promise<DecodedEntry> {
+        return await this.decodeHeicForLightbox(file, true);
+    }
+
+    openLightboxForFileView(file: TFile, entry: DecodedEntry) {
+        const item = this.buildHeicLightboxItem(file, `view-${file.path}`, entry);
+        this.launchLightbox([item], 0);
+    }
+
+    private async resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null> {
+        const entry = this.cache.get(this.cacheKey(file));
+        if (!this.isHeicPath(file.path)) {
+            return {
+                width: 0,
+                height: 0,
+                fileSize: file.stat.size,
+                engine: 'native',
+                path: file.path
+            };
+        }
+        try {
+            const buffer = await this.readBinaryPrefetched(file);
+            const parsed = parseHeicForWebCodecs(buffer);
+            const exif = extractHeicExifInfo(buffer);
+            return {
+                width: parsed?.displayWidth ?? entry?.width ?? 0,
+                height: parsed?.displayHeight ?? entry?.height ?? 0,
+                fileSize: file.stat.size,
+                bitDepth: parsed?.lumaBits,
+                colorSpace: parsed?.colorSpace,
+                hdrTransfer: parsed?.hdrTransfer,
+                hasAlpha: entry?.hasAlpha,
+                engine: entry?.engine,
+                exif: exif ?? undefined,
+                path: file.path
+            };
+        } catch {
+            if (!entry) {
+                return { width: 0, height: 0, fileSize: file.stat.size, path: file.path };
+            }
+            return {
+                width: entry.width,
+                height: entry.height,
+                fileSize: file.stat.size,
+                hasAlpha: entry.hasAlpha,
+                engine: entry.engine,
+                path: file.path
+            };
+        }
     }
 
     private bindLightboxTrigger(el: HTMLElement, onOpen: () => void | Promise<void>) {

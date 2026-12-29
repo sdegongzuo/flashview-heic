@@ -1,4 +1,5 @@
 import { Platform, TFile, requestUrl, setIcon } from 'obsidian';
+import type { HeicExifInfo } from './decode/webcodecs-heic';
 import { getMessages } from './i18n';
 import { BackgroundMode, FlashViewSettings } from './settings';
 
@@ -33,13 +34,55 @@ export interface LightboxItem {
     externalUrl?: string;
 }
 
+export type LightboxDecodeEngine = 'webcodecs' | 'wasm' | 'native';
+
+export interface LightboxImageInfo {
+    width: number;
+    height: number;
+    fileSize: number;
+    bitDepth?: number;
+    colorSpace?: 'srgb' | 'display-p3';
+    hdrTransfer?: 'none' | 'pq' | 'hlg';
+    hasAlpha?: boolean;
+    engine?: LightboxDecodeEngine;
+    exif?: HeicExifInfo;
+    path?: string;
+}
+
 export interface LightboxHost {
     settings: HeicViewerSettings;
     resolveHeicInline(file: TFile, highPriority: boolean): Promise<{ url: string; fullUrl?: string; downscaled: boolean }>;
     resolveHeicFull(file: TFile): Promise<string | null>;
     resolveHeicQuickThumb(file: TFile): Promise<string | null>;
+    resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null>;
     openExternalFile(file: TFile): void;
     revealInFolder(file: TFile): void;
+}
+
+function formatFileSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb >= 100 ? kb.toFixed(0) : kb.toFixed(1)} KB`;
+    const mb = kb / 1024;
+    return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`;
+}
+
+function formatExposure(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    if (seconds >= 1) return `${Number(seconds.toFixed(2))} s`;
+    return `1/${Math.max(1, Math.round(1 / seconds))} s`;
+}
+
+function formatNumber(value: number, digits = 1): string {
+    const rounded = Number(value.toFixed(digits));
+    return String(rounded);
+}
+
+function formatExifDate(raw: string): string {
+    const match = /^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(raw);
+    if (match) return `${match[1]}-${match[2]}-${match[3]} ${match[4]}`;
+    return raw;
 }
 
 type LightboxBackground = 'default' | 'black' | 'white';
@@ -65,7 +108,17 @@ export class ImageLightbox {
     private toggleChromeBtn: HTMLButtonElement | null = null;
     private revealBtn: HTMLButtonElement | null = null;
     private openExtBtn: HTMLButtonElement | null = null;
+    private infoBtn: HTMLButtonElement | null = null;
+    private exportBtn: HTMLButtonElement | null = null;
+    private infoPanelEl: HTMLElement | null = null;
+    private infoBodyEl: HTMLElement | null = null;
+    private exportMenuEl: HTMLElement | null = null;
     private thumbEls: HTMLElement[] = [];
+
+    private infoOpen = false;
+    private infoToken = 0;
+    private exportOpen = false;
+    private shareReady: { itemId: string; blob: Blob; fileName: string } | null = null;
 
     private isMobile = false;
     private closed = false;
@@ -141,7 +194,13 @@ export class ImageLightbox {
             case 'Escape':
                 event.preventDefault();
                 event.stopPropagation();
-                this.close();
+                if (this.exportOpen) {
+                    this.closeExportMenu();
+                } else if (this.infoOpen) {
+                    this.toggleInfo(false);
+                } else {
+                    this.close();
+                }
                 return;
             case 'ArrowLeft':
             case 'PageUp':
@@ -213,6 +272,10 @@ export class ImageLightbox {
             event.preventDefault();
             event.stopPropagation();
             this.toggleInvert();
+        } else if (lower === 'e') {
+            event.preventDefault();
+            event.stopPropagation();
+            this.toggleInfo();
         } else if (lower === 'b') {
             event.preventDefault();
             event.stopPropagation();
@@ -235,6 +298,9 @@ export class ImageLightbox {
 
     private onResize = () => {
         if (!this.closed) {
+            if (this.scale > 1.001) {
+                this.clampPan();
+            }
             this.applyTransform(false);
         }
     };
@@ -256,10 +322,14 @@ export class ImageLightbox {
         }
 
         const supportsDialog = typeof HTMLDialogElement !== 'undefined';
+        const stripPos = host.settings.filmstripPosition || 'bottom';
+        const thumbSize = Math.min(96, Math.max(36, Math.round(host.settings.filmstripSize || 48)));
         this.root = activeDocument.createElement(supportsDialog ? 'dialog' : 'div');
         this.root.tabIndex = -1;
         this.root.addClass('heic-lightbox');
+        this.root.addClass(`heic-filmstrip-${stripPos}`);
         this.root.toggleClass('is-mobile', this.isMobile);
+        this.root.setCssProps({ '--heic-thumb-size': `${thumbSize}px` });
         this.applyBackground();
 
         // 1. Compact translucent top bar (behind image by default on desktop; elevates on hover;
@@ -274,6 +344,9 @@ export class ImageLightbox {
         setInvert(this.imgEl, this.invert);
         this.imgEl.addEventListener('load', () => {
             if (!this.closed) {
+                if (this.scale > 1.001) {
+                    this.clampPan();
+                }
                 this.applyTransform(false);
             }
         });
@@ -300,6 +373,16 @@ export class ImageLightbox {
         this.loaderTextEl = this.loaderEl.createDiv({ cls: 'heic-lightbox-loader-text', text: msg.decodingHeic });
 
         this.toastEl = this.root.createDiv({ cls: 'heic-lightbox-toast' });
+
+        // Floating photo info card and export/share popover
+        this.buildInfoPanel();
+        this.root.addEventListener('pointerdown', event => {
+            if (!this.exportOpen) return;
+            const target = event.target as Node | null;
+            if (!target) return;
+            if (this.exportMenuEl?.contains(target) || this.exportBtn?.contains(target)) return;
+            this.closeExportMenu();
+        }, true);
 
         this.applyChromeState();
         this.bindTopBarHoverElevate();
@@ -346,6 +429,10 @@ export class ImageLightbox {
             window.clearTimeout(this.singleTapTimer);
             this.singleTapTimer = null;
         }
+        this.infoToken++;
+        this.infoOpen = false;
+        this.closeExportMenu();
+        this.shareReady = null;
         for (const tempUrl of this.ownedTempUrls) {
             URL.revokeObjectURL(tempUrl);
         }
@@ -408,6 +495,9 @@ export class ImageLightbox {
 
         this.updateChrome();
         this.updateActiveThumbnail();
+        this.closeExportMenu();
+        this.shareReady = null;
+        if (this.infoOpen) void this.refreshInfoPanel();
 
         if (item.kind === 'standard') {
             this.setLoading(false);
@@ -594,7 +684,7 @@ export class ImageLightbox {
         if (text) this.loaderTextEl.setText(text);
     }
 
-    private showToast(message: string) {
+    private showToast(message: string, duration = 1000) {
         this.toastEl.setText(message);
         this.toastEl.addClass('is-visible');
         if (this.toastTimer !== null) {
@@ -603,7 +693,7 @@ export class ImageLightbox {
         this.toastTimer = window.setTimeout(() => {
             this.toastEl.removeClass('is-visible');
             this.toastTimer = null;
-        }, 1000);
+        }, duration);
     }
 
     /* ---- Controls & Chrome ------------------------------------------------ */
@@ -643,6 +733,10 @@ export class ImageLightbox {
 
     private rotateBy(deltaDeg: number) {
         this.rotation += deltaDeg;
+        this.shareReady = null;
+        if (this.scale > 1.001) {
+            this.clampPan();
+        }
         this.applyTransform(true);
         this.updateStatusBadge();
         const norm = ((this.rotation % 360) + 360) % 360;
@@ -653,6 +747,7 @@ export class ImageLightbox {
         if (!this.dockEl) return;
         const show = !this.chromeHidden && this.items.length > 1 && this.filmstripVisible;
         this.dockEl.toggleClass('is-hidden', !show);
+        this.root.toggleClass('has-dock-visible', show);
     }
 
     private toggleFilmstrip() {
@@ -660,6 +755,9 @@ export class ImageLightbox {
         this.filmstripVisible = !this.filmstripVisible;
         this.syncDockVisibility();
         this.filmstripBtn?.toggleClass('is-active', this.filmstripVisible);
+        if (this.scale > 1.001) {
+            this.clampPan();
+        }
         this.applyTransform(false);
         if (this.filmstripVisible) {
             this.updateActiveThumbnail();
@@ -687,7 +785,10 @@ export class ImageLightbox {
 
     private applyChromeState() {
         this.root.toggleClass('is-chrome-hidden', this.chromeHidden);
-        this.topBarEl.toggleClass('is-elevated', this.isMobile || this.topBarElevated);
+        this.topBarEl.toggleClass(
+            'is-elevated',
+            this.isMobile || this.topBarElevated || this.infoOpen || this.exportOpen
+        );
         this.syncDockVisibility();
         if (this.toggleChromeBtn) {
             const msg = getMessages();
@@ -703,6 +804,8 @@ export class ImageLightbox {
         if (this.chromeHidden) {
             this.clearPeekHideTimer();
             this.topBarElevated = false;
+            if (this.infoOpen) this.toggleInfo(false);
+            if (this.exportOpen) this.closeExportMenu();
         }
         this.applyChromeState();
         if (showToast) {
@@ -807,6 +910,8 @@ export class ImageLightbox {
 
         this.button(bar, 'rotate-cw', msg.rotate90, () => this.rotateBy(90));
         this.button(bar, 'copy', msg.copyImage, () => { void this.copyCurrentImage(); });
+        this.infoBtn = this.button(bar, 'info', msg.infoButton, () => this.toggleInfo());
+        this.exportBtn = this.button(bar, 'download', msg.exportMenu, () => this.toggleExportMenu());
 
         if (Platform.isDesktopApp) {
             this.revealBtn = this.button(bar, 'folder-open', msg.revealInFolder, () => {
@@ -823,6 +928,8 @@ export class ImageLightbox {
             });
         }
 
+        bar.createSpan({ cls: 'heic-lightbox-divider', attr: { 'aria-hidden': 'true' } });
+
         if (this.items.length > 1) {
             this.filmstripBtn = this.button(bar, 'images', msg.toggleFilmstrip, () => this.toggleFilmstrip());
             this.filmstripBtn.toggleClass('is-active', this.filmstripVisible);
@@ -833,7 +940,11 @@ export class ImageLightbox {
         this.button(bar, 'paintbrush', msg.cycleBackgroundShortcut, () => this.cycleBackground());
         this.button(bar, 'zoom-out', msg.zoomOutShortcut, () => this.zoomBy(1 / 1.35));
         this.button(bar, 'zoom-in', msg.zoomInShortcut, () => this.zoomBy(1.35));
-        this.button(bar, 'x', msg.closeShortcut, () => this.close());
+
+        bar.createSpan({ cls: 'heic-lightbox-divider', attr: { 'aria-hidden': 'true' } });
+
+        const closeBtn = this.button(bar, 'x', msg.closeShortcut, () => this.close());
+        closeBtn.addClass('heic-lightbox-close');
     }
 
     private button(
@@ -885,11 +996,12 @@ export class ImageLightbox {
         this.dockEl.addEventListener('click', event => event.stopPropagation());
 
         if (this.items.length > 1) {
+            const isVerticalStrip = this.host.settings.filmstripPosition === 'left' || this.host.settings.filmstripPosition === 'right';
             this.filmstripEl = this.dockEl.createDiv({ cls: 'heic-lightbox-filmstrip' });
             this.filmstripEl.addEventListener('wheel', event => {
-                if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                event.stopPropagation();
+                if (!isVerticalStrip && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
                     event.preventDefault();
-                    event.stopPropagation();
                     this.filmstripEl!.scrollLeft += event.deltaY;
                 }
             }, { passive: false });
@@ -945,8 +1057,13 @@ export class ImageLightbox {
         });
         const activeTile = this.thumbEls[this.currentIndex];
         if (activeTile && this.filmstripVisible) {
+            const isVerticalStrip = this.host.settings.filmstripPosition === 'left' || this.host.settings.filmstripPosition === 'right';
             try {
-                activeTile.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+                activeTile.scrollIntoView(
+                    isVerticalStrip
+                        ? { behavior: 'smooth', inline: 'nearest', block: 'center' }
+                        : { behavior: 'smooth', inline: 'center', block: 'nearest' }
+                );
             } catch {
                 // Ignore if not supported.
             }
@@ -1025,13 +1142,16 @@ export class ImageLightbox {
         if (this.scale <= 1.001) {
             this.tx = 0;
             this.ty = 0;
-        } else if (clientX !== undefined && clientY !== undefined && prevScale > 0) {
-            const stageRect = this.stageEl.getBoundingClientRect();
-            const mx = clientX - (stageRect.left + stageRect.width / 2);
-            const my = clientY - (stageRect.top + stageRect.height / 2);
-            const ratio = nextScale / prevScale;
-            this.tx = mx - (mx - this.tx) * ratio;
-            this.ty = my - (my - this.ty) * ratio;
+        } else {
+            if (clientX !== undefined && clientY !== undefined && prevScale > 0) {
+                const stageRect = this.stageEl.getBoundingClientRect();
+                const mx = clientX - (stageRect.left + stageRect.width / 2);
+                const my = clientY - (stageRect.top + stageRect.height / 2);
+                const ratio = nextScale / prevScale;
+                this.tx = mx - (mx - this.tx) * ratio;
+                this.ty = my - (my - this.ty) * ratio;
+            }
+            this.clampPan();
         }
 
         if (this.scale >= LIGHTBOX_ZOOM_TRIGGER) {
@@ -1044,11 +1164,39 @@ export class ImageLightbox {
         }
     }
 
+    private clampPan() {
+        if (this.scale <= 1.001) {
+            this.tx = 0;
+            this.ty = 0;
+            return;
+        }
+        const nw = this.imgEl.naturalWidth;
+        const nh = this.imgEl.naturalHeight;
+        const boxW = this.imgEl.clientWidth;
+        const boxH = this.imgEl.clientHeight;
+        if (nw <= 0 || nh <= 0 || boxW <= 0 || boxH <= 0) return;
+
+        const containScale = Math.min(boxW / nw, boxH / nh);
+        const baseW = nw * containScale;
+        const baseH = nh * containScale;
+        const normRot = ((this.rotation % 360) + 360) % 360;
+        const swap = normRot === 90 || normRot === 270;
+        const effScale = this.scale * this.computeRotationFitScale();
+        const drawnW = (swap ? baseH : baseW) * effScale;
+        const drawnH = (swap ? baseW : baseH) * effScale;
+
+        const maxTx = Math.max(0, (drawnW - boxW) / 2);
+        const maxTy = Math.max(0, (drawnH - boxH) / 2);
+        this.tx = Math.max(-maxTx, Math.min(maxTx, this.tx));
+        this.ty = Math.max(-maxTy, Math.min(maxTy, this.ty));
+    }
+
     private resetTransform(showToast: boolean) {
         this.scale = 1;
         this.tx = 0;
         this.ty = 0;
         this.rotation = 0;
+        this.shareReady = null;
         this.applyTransform(showToast);
         this.updateStatusBadge();
         if (showToast) {
@@ -1097,7 +1245,7 @@ export class ImageLightbox {
         }
 
         try {
-            const pngBlob = await this.renderCurrentImageToPngBlob(item);
+            const pngBlob = await this.renderCurrentImageToBlob(item, 'image/png');
             if (!pngBlob) {
                 this.showToast(msg.copyFailed);
                 return;
@@ -1134,15 +1282,24 @@ export class ImageLightbox {
         }
     }
 
-    private async renderCurrentImageToPngBlob(item: LightboxItem): Promise<Blob | null> {
+    private async renderCurrentImageToBlob(
+        item: LightboxItem,
+        mime: 'image/png' | 'image/jpeg',
+        quality?: number
+    ): Promise<Blob | null> {
         const normRot = ((this.rotation % 360) + 360) % 360;
-        const drawSourceToPng = (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
+        const drawSource = (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
             const swap = normRot === 90 || normRot === 270;
             const canvas = activeDocument.createElement('canvas');
             canvas.width = swap ? h : w;
             canvas.height = swap ? w : h;
             const ctx = canvas.getContext('2d');
             if (!ctx) return Promise.resolve(null);
+            if (mime === 'image/jpeg') {
+                // JPEG has no alpha: flatten transparent regions onto white.
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
             ctx.save();
             ctx.translate(canvas.width / 2, canvas.height / 2);
             if (normRot !== 0) {
@@ -1150,11 +1307,17 @@ export class ImageLightbox {
             }
             ctx.drawImage(source, -w / 2, -h / 2, w, h);
             ctx.restore();
-            return new Promise(resolve => canvas.toBlob(b => resolve(b), 'image/png'));
+            return new Promise(resolve => {
+                try {
+                    canvas.toBlob(b => resolve(b), mime, quality);
+                } catch {
+                    resolve(null);
+                }
+            });
         };
 
         try {
-            const blob = await drawSourceToPng(this.imgEl, this.imgEl.naturalWidth, this.imgEl.naturalHeight);
+            const blob = await drawSource(this.imgEl, this.imgEl.naturalWidth, this.imgEl.naturalHeight);
             if (blob && blob.size > 0) return blob;
         } catch {
             // Likely a CORS-tainted external image; retry via Obsidian requestUrl below.
@@ -1166,12 +1329,430 @@ export class ImageLightbox {
             const rawBlob = new Blob([res.arrayBuffer]);
             const bmp = await createImageBitmap(rawBlob);
             try {
-                return await drawSourceToPng(bmp, bmp.width, bmp.height);
+                return await drawSource(bmp, bmp.width, bmp.height);
             } finally {
                 bmp.close();
             }
         }
         return null;
+    }
+
+    /* ---- Photo Info Card & Embed Link ------------------------------------- */
+
+    private buildInfoPanel() {
+        const panel = this.root.createDiv({ cls: 'heic-lightbox-info is-hidden' });
+        panel.addEventListener('pointerdown', event => event.stopPropagation());
+        panel.addEventListener('click', event => event.stopPropagation());
+
+        const header = panel.createDiv({ cls: 'heic-lightbox-info-header' });
+        header.createSpan({ cls: 'heic-lightbox-info-title', text: getMessages().infoTitle });
+        const closeBtn = header.createEl('button', {
+            cls: 'heic-lightbox-info-close',
+            attr: { type: 'button', 'aria-label': getMessages().closeShortcut, title: getMessages().closeShortcut }
+        });
+        setIcon(closeBtn, 'x');
+        closeBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            closeBtn.blur();
+            this.toggleInfo(false);
+        });
+
+        this.infoBodyEl = panel.createDiv({ cls: 'heic-lightbox-info-body' });
+        this.infoPanelEl = panel;
+    }
+
+    private toggleInfo(force?: boolean) {
+        const open = force ?? !this.infoOpen;
+        if (open === this.infoOpen && force !== undefined) {
+            if (open) void this.refreshInfoPanel();
+            return;
+        }
+        this.infoOpen = open;
+        this.infoBtn?.toggleClass('is-active', open);
+        this.infoPanelEl?.toggleClass('is-hidden', !open);
+        this.applyChromeState();
+        if (open) {
+            void this.refreshInfoPanel();
+        } else {
+            this.infoToken++;
+        }
+    }
+
+    private async refreshInfoPanel() {
+        if (!this.infoOpen || !this.infoBodyEl) return;
+        const token = ++this.infoToken;
+        const item = this.currentItem;
+        const msg = getMessages();
+        const body = this.infoBodyEl;
+        body.empty();
+        body.createDiv({ cls: 'heic-info-empty', text: msg.infoLoading });
+
+        let info: LightboxImageInfo | null = null;
+        if (item.file) {
+            try {
+                info = await this.host.resolveImageInfo(item.file);
+            } catch {
+                info = null;
+            }
+        }
+        if (this.closed || token !== this.infoToken || !this.infoOpen) return;
+
+        const width = info?.width || this.imgEl.naturalWidth || 0;
+        const height = info?.height || this.imgEl.naturalHeight || 0;
+        const fileSize = info?.fileSize ?? item.file?.stat.size ?? 0;
+        const engine = info?.engine ?? (item.kind === 'heic' ? undefined : 'native');
+
+        body.empty();
+
+        // Hero badge line: 4032×3024 · 2.1 MB · 10-bit HDR · Display P3 · Hardware
+        const badges: string[] = [];
+        if (width > 0 && height > 0) badges.push(`${width}×${height}`);
+        if (fileSize > 0) badges.push(formatFileSize(fileSize));
+        if (info?.bitDepth) badges.push(`${info.bitDepth}-bit`);
+        if (info?.hdrTransfer && info.hdrTransfer !== 'none') {
+            badges.push(info.hdrTransfer === 'pq' ? `${msg.hdrBadge} (PQ)` : `${msg.hdrBadge} (HLG)`);
+        }
+        if (info?.colorSpace === 'display-p3') badges.push(msg.colorP3);
+        else if (info?.colorSpace === 'srgb') badges.push(msg.colorSrgb);
+        if (info?.hasAlpha) badges.push('Alpha');
+        if (engine === 'webcodecs') badges.push(msg.engineHardware);
+        else if (engine === 'wasm') badges.push(msg.engineWasm);
+        else if (engine === 'native') badges.push(msg.engineNative);
+
+        if (badges.length > 0) {
+            const badgeWrap = body.createDiv({ cls: 'heic-info-badges' });
+            for (const text of badges) {
+                badgeWrap.createSpan({ cls: 'heic-info-badge', text });
+            }
+        }
+
+        const addRow = (section: HTMLElement, label: string, value: string) => {
+            if (!value) return;
+            const row = section.createDiv({ cls: 'heic-info-row' });
+            row.createSpan({ cls: 'heic-info-label', text: label });
+            row.createSpan({ cls: 'heic-info-value', text: value });
+        };
+
+        const imageSection = body.createDiv({ cls: 'heic-info-section' });
+        imageSection.createDiv({ cls: 'heic-info-section-title', text: msg.infoSectionImage });
+        addRow(imageSection, msg.infoResolution, width > 0 && height > 0 ? `${width}×${height}` : '');
+        addRow(imageSection, msg.infoFileSize, fileSize > 0 ? formatFileSize(fileSize) : '');
+        if (info?.colorSpace) {
+            addRow(imageSection, msg.infoColor, info.colorSpace === 'display-p3' ? msg.colorP3 : msg.colorSrgb);
+        }
+        if (info?.bitDepth) {
+            addRow(imageSection, msg.infoBitDepth, `${info.bitDepth}-bit`);
+        }
+        if (engine) {
+            addRow(
+                imageSection,
+                msg.infoEngine,
+                engine === 'webcodecs' ? msg.engineHardware : engine === 'wasm' ? msg.engineWasm : msg.engineNative
+            );
+        }
+
+        const exif = info?.exif;
+        if (exif) {
+            const camera = [exif.make, exif.model]
+                .filter((part): part is string => Boolean(part && part.trim().length > 0))
+                .join(' ');
+            const cameraLabel = camera && exif.make && exif.model && exif.model.toLowerCase().includes(exif.make.toLowerCase())
+                ? exif.model
+                : camera;
+            const rows: Array<[string, string]> = [];
+            if (cameraLabel) rows.push([msg.infoCamera, cameraLabel]);
+            if (exif.lensModel) rows.push([msg.infoLens, exif.lensModel]);
+            if (exif.focalLength !== undefined) {
+                const focal = `${formatNumber(exif.focalLength)} mm`;
+                rows.push([
+                    msg.infoFocalLength,
+                    exif.focalLength35 !== undefined && Math.abs(exif.focalLength35 - exif.focalLength) > 0.5
+                        ? `${focal} (≈ ${formatNumber(exif.focalLength35)} mm)`
+                        : focal
+                ]);
+            }
+            if (exif.fNumber !== undefined) rows.push([msg.infoAperture, `f/${formatNumber(exif.fNumber, 2)}`]);
+            if (exif.exposureTime !== undefined) rows.push([msg.infoShutter, formatExposure(exif.exposureTime)]);
+            if (exif.iso !== undefined) rows.push([msg.infoIso, formatNumber(exif.iso, 0)]);
+            if (exif.dateTimeOriginal) rows.push([msg.infoTakenAt, formatExifDate(exif.dateTimeOriginal)]);
+
+            if (rows.length > 0) {
+                const exifSection = body.createDiv({ cls: 'heic-info-section' });
+                exifSection.createDiv({ cls: 'heic-info-section-title', text: msg.infoSectionCapture });
+                for (const [label, value] of rows) {
+                    addRow(exifSection, label, value);
+                }
+            }
+        }
+
+        const vaultPath = info?.path ?? item.file?.path;
+        if (vaultPath) {
+            const linkSection = body.createDiv({ cls: 'heic-info-section' });
+            linkSection.createDiv({ cls: 'heic-info-section-title', text: msg.infoSectionLink });
+            linkSection.createDiv({ cls: 'heic-info-path', text: vaultPath });
+            const copyBtn = linkSection.createEl('button', {
+                cls: 'heic-info-copy-btn',
+                attr: { type: 'button' }
+            });
+            setIcon(copyBtn.createSpan({ cls: 'heic-info-copy-icon' }), 'link');
+            copyBtn.createSpan({ text: msg.copyEmbedLink });
+            copyBtn.addEventListener('click', event => {
+                event.stopPropagation();
+                copyBtn.blur();
+                const embed = `![[${vaultPath}]]`;
+                void this.copyText(embed).then(ok => {
+                    this.showToast(ok ? msg.embedLinkCopied : msg.copyTextFailed);
+                });
+            });
+        }
+
+        if (body.childElementCount === 0 && badges.length === 0) {
+            body.createDiv({ cls: 'heic-info-empty', text: msg.infoUnavailable });
+        }
+    }
+
+    private async copyText(text: string): Promise<boolean> {
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch {
+            // Fall back to execCommand below.
+        }
+        try {
+            const ta = activeDocument.createElement('textarea');
+            ta.value = text;
+            ta.addClass('heic-offscreen-textarea');
+            activeDocument.body.appendChild(ta);
+            ta.select();
+            const ok = activeDocument.execCommand('copy');
+            ta.remove();
+            return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    /* ---- Export As JPG/PNG & System Share --------------------------------- */
+
+    private buildExportMenu() {
+        const menu = this.root.createDiv({ cls: 'heic-lightbox-export-menu is-hidden' });
+        menu.addEventListener('pointerdown', event => event.stopPropagation());
+        menu.addEventListener('click', event => event.stopPropagation());
+
+        const msg = getMessages();
+        const addItem = (icon: string, label: string, onClick: () => void) => {
+            const btn = menu.createEl('button', { cls: 'heic-export-item', attr: { type: 'button' } });
+            setIcon(btn.createSpan({ cls: 'heic-export-icon' }), icon);
+            btn.createSpan({ text: label });
+            btn.addEventListener('click', event => {
+                event.stopPropagation();
+                btn.blur();
+                onClick();
+            });
+        };
+
+        addItem('file-image', msg.exportJpg, () => { void this.exportCurrentImage('image/jpeg'); });
+        addItem('image', msg.exportPng, () => { void this.exportCurrentImage('image/png'); });
+
+        const nav = navigator as Navigator & { share?: unknown };
+        if (typeof nav.share === 'function') {
+            addItem('share-2', msg.shareImage, () => { void this.shareCurrentImage(); });
+        }
+        this.exportMenuEl = menu;
+    }
+
+    private toggleExportMenu(force?: boolean) {
+        const open = force ?? !this.exportOpen;
+        if (open) {
+            if (!this.exportMenuEl) this.buildExportMenu();
+        }
+        this.exportOpen = open;
+        this.exportMenuEl?.toggleClass('is-hidden', !open);
+        this.exportBtn?.toggleClass('is-active', open);
+        this.applyChromeState();
+        if (open) {
+            // Anchor the popover under the export button (works for split/center/mobile layouts).
+            const anchor = (this.exportBtn ?? this.controlsEl).getBoundingClientRect();
+            const menuWidth = this.exportMenuEl?.offsetWidth || 190;
+            const menuHeight = this.exportMenuEl?.offsetHeight || 140;
+            const rightDockReserve = (
+                !this.isMobile &&
+                this.root.hasClass('heic-filmstrip-right') &&
+                this.root.hasClass('has-dock-visible')
+            ) ? (this.dockEl?.offsetWidth || 0) : 0;
+            const maxLeft = activeWindow.innerWidth - rightDockReserve - menuWidth - 10;
+            const left = Math.max(10, Math.min(maxLeft, anchor.right - menuWidth));
+            const top = Math.max(10, Math.min(activeWindow.innerHeight - menuHeight - 10, anchor.bottom + 8));
+            this.exportMenuEl?.setCssProps({
+                '--heic-export-top': `${top}px`,
+                '--heic-export-left': `${left}px`,
+                '--heic-export-right': 'auto'
+            });
+            // Pre-render a JPEG in the background so the OS share sheet can be summoned
+            // synchronously from the next user click (important for iOS gesture rules).
+            const nav = navigator as Navigator & { share?: unknown };
+            if (typeof nav.share === 'function') {
+                void this.prepareShareBlob();
+            }
+        }
+    }
+
+    private closeExportMenu() {
+        if (!this.exportOpen) return;
+        this.exportOpen = false;
+        this.exportMenuEl?.addClass('is-hidden');
+        this.exportBtn?.removeClass('is-active');
+        this.applyChromeState();
+    }
+
+    private async prepareShareBlob(): Promise<void> {
+        const item = this.currentItem;
+        if (!item || !this.imgEl.src || this.imgEl.naturalWidth === 0) return;
+        if (this.shareReady?.itemId === item.id) return;
+        const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92);
+        if (!blob || this.closed) return;
+        const baseName = this.fileBaseName(item);
+        this.shareReady = { itemId: item.id, blob, fileName: `${baseName}.jpg` };
+    }
+
+    private fileBaseName(item: LightboxItem): string {
+        if (item.file?.basename) return item.file.basename;
+        const stripped = item.name.replace(/\.[^./\\]+$/, '');
+        return stripped || 'image';
+    }
+
+    private async tryShareFile(blob: Blob, fileName: string, title: string): Promise<boolean> {
+        const nav = navigator as Navigator & {
+            canShare?: (data: ShareData) => boolean;
+            share?: (data: ShareData) => Promise<void>;
+        };
+        if (typeof nav.share !== 'function' || typeof File === 'undefined') return false;
+        const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
+        const data: ShareData = { files: [file], title, text: fileName };
+        if (typeof nav.canShare === 'function' && !nav.canShare(data)) return false;
+        await nav.share(data);
+        return true;
+    }
+
+    private triggerDownload(blob: Blob, fileName: string) {
+        const url = URL.createObjectURL(blob);
+        const anchor = activeDocument.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        anchor.addClass('heic-download-anchor');
+        activeDocument.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    private async exportCurrentImage(mime: 'image/jpeg' | 'image/png') {
+        this.closeExportMenu();
+        const msg = getMessages();
+        const item = this.currentItem;
+        if (!item || !this.imgEl.src || this.imgEl.naturalWidth === 0) {
+            this.showToast(msg.imageNotLoadedYet);
+            return;
+        }
+        // On mobile, JPG export reuses the pre-rendered blob and hands it to the OS
+        // share sheet before any await, so iOS still sees the click's user activation.
+        const ready = this.shareReady && this.shareReady.itemId === item.id ? this.shareReady : null;
+        if (this.isMobile && mime === 'image/jpeg' && ready) {
+            try {
+                const shared = await this.tryShareFile(ready.blob, ready.fileName, item.name);
+                if (shared) {
+                    this.toastEl.removeClass('is-visible');
+                    return;
+                }
+            } catch (err) {
+                if ((err as { name?: string } | null)?.name === 'AbortError') {
+                    this.showToast(msg.shareCancelled);
+                    return;
+                }
+            }
+            this.triggerDownload(ready.blob, ready.fileName);
+            this.showToast(msg.exportSaved(ready.fileName));
+            return;
+        }
+
+        this.showToast(msg.exportPreparing, 30000);
+        try {
+            const blob = await this.renderCurrentImageToBlob(item, mime, mime === 'image/jpeg' ? 0.92 : undefined);
+            if (!blob) {
+                this.showToast(msg.exportFailed);
+                return;
+            }
+            const fileName = `${this.fileBaseName(item)}.${mime === 'image/png' ? 'png' : 'jpg'}`;
+            if (this.isMobile) {
+                const shared = await this.tryShareFile(blob, fileName, item.name);
+                if (shared) {
+                    this.toastEl.removeClass('is-visible');
+                    return;
+                }
+            }
+            this.triggerDownload(blob, fileName);
+            this.showToast(msg.exportSaved(fileName));
+        } catch (err) {
+            if ((err as { name?: string } | null)?.name === 'AbortError') {
+                this.showToast(msg.shareCancelled);
+            } else {
+                this.showToast(msg.exportFailed);
+            }
+        }
+    }
+
+    private async shareCurrentImage() {
+        this.closeExportMenu();
+        const msg = getMessages();
+        const item = this.currentItem;
+        if (!item || !this.imgEl.src || this.imgEl.naturalWidth === 0) {
+            this.showToast(msg.imageNotLoadedYet);
+            return;
+        }
+
+        const ready = this.shareReady && this.shareReady.itemId === item.id ? this.shareReady : null;
+        if (ready) {
+            // Call navigator.share synchronously while the click's user activation is still alive.
+            try {
+                const shared = await this.tryShareFile(ready.blob, ready.fileName, item.name);
+                if (!shared) {
+                    this.triggerDownload(ready.blob, ready.fileName);
+                    this.showToast(msg.exportSaved(ready.fileName));
+                }
+            } catch (err) {
+                if ((err as { name?: string } | null)?.name === 'AbortError') {
+                    this.showToast(msg.shareCancelled);
+                } else {
+                    this.showToast(msg.shareFailed);
+                }
+            }
+            return;
+        }
+
+        this.showToast(msg.exportPreparing, 30000);
+        try {
+            const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92);
+            if (!blob) {
+                this.showToast(msg.exportFailed);
+                return;
+            }
+            const fileName = `${this.fileBaseName(item)}.jpg`;
+            const shared = await this.tryShareFile(blob, fileName, item.name);
+            if (shared) {
+                this.toastEl.removeClass('is-visible');
+                return;
+            }
+            this.triggerDownload(blob, fileName);
+            this.showToast(msg.exportSaved(fileName));
+        } catch (err) {
+            if ((err as { name?: string } | null)?.name === 'AbortError') {
+                this.showToast(msg.shareCancelled);
+            } else {
+                this.showToast(msg.shareFailed);
+            }
+        }
     }
 
     /* ---- Pointer / Touch / Wheel Gestures --------------------------------- */
@@ -1226,8 +1807,19 @@ export class ImageLightbox {
             if (this.pointers.size === 2 && this.pinchStartDistance > 0) {
                 this.setScale(this.pinchStartScale * (this.pointerDistance() / this.pinchStartDistance), false);
             } else if (this.pointers.size === 1 && this.panStart) {
-                this.tx = this.panStart.tx + (event.clientX - this.panStart.x);
-                this.ty = this.panStart.ty + (event.clientY - this.panStart.y);
+                const rawTx = this.panStart.tx + (event.clientX - this.panStart.x);
+                const rawTy = this.panStart.ty + (event.clientY - this.panStart.y);
+                this.tx = rawTx;
+                this.ty = rawTy;
+                this.clampPan();
+                if (this.tx !== rawTx) {
+                    this.panStart.x = event.clientX;
+                    this.panStart.tx = this.tx;
+                }
+                if (this.ty !== rawTy) {
+                    this.panStart.y = event.clientY;
+                    this.panStart.ty = this.ty;
+                }
                 this.applyTransform(false);
             } else if (this.pointers.size === 1 && this.swipeStart) {
                 const dx = event.clientX - this.swipeStart.x;

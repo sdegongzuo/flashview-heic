@@ -3,6 +3,7 @@ import { getMessages } from './i18n';
 
 export type BackgroundMode = 'transparent' | 'black' | 'white' | 'custom';
 export type TopBarLayout = 'split' | 'center';
+export type FilmstripPosition = 'bottom' | 'left' | 'right';
 
 export interface FlashViewSettings {
     invertColors: boolean;
@@ -11,6 +12,8 @@ export interface FlashViewSettings {
     enableForAllImages: boolean;
     loopNavigation: boolean;
     showFilmstrip: boolean;
+    filmstripPosition: FilmstripPosition;
+    filmstripSize: number;
     topBarLayout: TopBarLayout;
 }
 
@@ -21,6 +24,8 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     enableForAllImages: true,
     loopNavigation: true,
     showFilmstrip: true,
+    filmstripPosition: 'bottom',
+    filmstripSize: 48,
     topBarLayout: 'split',
 };
 
@@ -68,6 +73,32 @@ export class FlashViewSettingTab extends PluginSettingTab {
                     this.plugin.settings.showFilmstrip = value;
                     await this.plugin.saveSettings();
                 }));
+
+        new Setting(containerEl)
+            .setName(msg.settingFilmstripPosName)
+            .setDesc(msg.settingFilmstripPosDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('bottom', msg.settingFilmstripPosBottom)
+                .addOption('left', msg.settingFilmstripPosLeft)
+                .addOption('right', msg.settingFilmstripPosRight)
+                .setValue(this.plugin.settings.filmstripPosition)
+                .onChange(async value => {
+                    this.plugin.settings.filmstripPosition = value as FilmstripPosition;
+                    await this.plugin.saveSettings();
+                }));
+
+        const thumbSizeSetting = new Setting(containerEl)
+            .setName(msg.settingFilmstripSizeName)
+            .setDesc(msg.settingFilmstripSizeDesc(this.plugin.settings.filmstripSize));
+        thumbSizeSetting.addSlider(slider => slider
+            .setLimits(36, 96, 4)
+            .setValue(this.plugin.settings.filmstripSize)
+            .setDynamicTooltip()
+            .onChange(async value => {
+                this.plugin.settings.filmstripSize = value;
+                thumbSizeSetting.setDesc(msg.settingFilmstripSizeDesc(value));
+                await this.plugin.saveSettings();
+            }));
 
         new Setting(containerEl)
             .setName(msg.settingTopBarLayoutName)

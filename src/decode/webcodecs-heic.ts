@@ -912,6 +912,274 @@ export function extractExifJpegThumbnail(buffer: ArrayBuffer): ExifJpegPreview |
     return null;
 }
 
+
+/* ========================================================================== *
+ *  Lightweight Exif (TIFF/IFD) Photo Metadata Reader                         *
+ * ========================================================================== */
+
+export interface HeicExifInfo {
+    make?: string;
+    model?: string;
+    lensModel?: string;
+    software?: string;
+    dateTimeOriginal?: string;
+    focalLength?: number;
+    focalLength35?: number;
+    fNumber?: number;
+    exposureTime?: number;
+    iso?: number;
+    pixelWidth?: number;
+    pixelHeight?: number;
+}
+
+function readExifItemPayloads(buffer: ArrayBuffer): Uint8Array[] {
+    const bytes = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    if (bytes.length < 32) return [];
+    const topBoxes = iterateBoxes(bytes, view, 0, bytes.length);
+    const metaBox = topBoxes.find(b => b.type === 'meta');
+    if (!metaBox || metaBox.dataStart + 4 > metaBox.end) return [];
+    const metaChildren = iterateBoxes(bytes, view, metaBox.dataStart + 4, metaBox.end);
+    const exifItemIds: number[] = [];
+    const ilocMap = new Map<number, HeicTileLocation>();
+    let idatOffset = 0;
+
+    for (const box of metaChildren) {
+        if (box.type === 'idat') {
+            idatOffset = box.dataStart;
+        } else if (box.type === 'iinf') {
+            if (box.dataStart + 6 > box.end) continue;
+            const version = bytes[box.dataStart];
+            const entryStart = box.dataStart + (version === 0 ? 6 : 8);
+            for (const infe of iterateBoxes(bytes, view, entryStart, box.end)) {
+                if (infe.type !== 'infe' || infe.dataStart + 12 > infe.end) continue;
+                const infeVer = bytes[infe.dataStart];
+                if (infeVer === 2) {
+                    if (readFourCC(bytes, infe.dataStart + 8) === 'Exif') {
+                        exifItemIds.push(view.getUint16(infe.dataStart + 4, false));
+                    }
+                } else if (infeVer === 3) {
+                    if (readFourCC(bytes, infe.dataStart + 10) === 'Exif') {
+                        exifItemIds.push(view.getUint32(infe.dataStart + 4, false));
+                    }
+                }
+            }
+        } else if (box.type === 'iloc') {
+            if (box.dataStart + 8 > box.end) continue;
+            const version = bytes[box.dataStart];
+            let p = box.dataStart + 4;
+            const sizeByte0 = bytes[p++];
+            const sizeByte1 = bytes[p++];
+            const offsetSize = (sizeByte0 >> 4) & 0x0f;
+            const lengthSize = sizeByte0 & 0x0f;
+            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
+            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
+            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+            p += version < 2 ? 2 : 4;
+
+            for (let i = 0; i < itemCount && p < box.end; i++) {
+                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+                p += version < 2 ? 2 : 4;
+                let constructionMethod = 0;
+                if (version === 1 || version === 2) {
+                    constructionMethod = view.getUint16(p, false) & 0x0f;
+                    p += 2;
+                }
+                const dataRefIdx = view.getUint16(p, false);
+                p += 2;
+                const baseOffset = readUIntBE(view, p, baseOffsetSize);
+                p += baseOffsetSize;
+                const extentCount = view.getUint16(p, false);
+                p += 2;
+                const extents: Array<{ offset: number; length: number }> = [];
+                for (let e = 0; e < extentCount; e++) {
+                    if ((version === 1 || version === 2) && indexSize > 0) p += indexSize;
+                    const extOffset = readUIntBE(view, p, offsetSize);
+                    p += offsetSize;
+                    const extLength = readUIntBE(view, p, lengthSize);
+                    p += lengthSize;
+                    extents.push({ offset: baseOffset + extOffset, length: extLength });
+                }
+                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
+                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
+                }
+            }
+        }
+    }
+
+    const payloads: Uint8Array[] = [];
+    for (const id of exifItemIds) {
+        const loc = ilocMap.get(id);
+        if (!loc || loc.extents.length === 0) continue;
+        const base = loc.constructionMethod === 1 ? idatOffset : 0;
+        const pieces: Uint8Array[] = [];
+        let total = 0;
+        let valid = true;
+        for (const ext of loc.extents) {
+            const start = base + ext.offset;
+            if (ext.length <= 0 || start < 0 || start + ext.length > bytes.length) {
+                valid = false;
+                break;
+            }
+            pieces.push(bytes.subarray(start, start + ext.length));
+            total += ext.length;
+        }
+        if (!valid || total < 8) continue;
+        if (pieces.length === 1) {
+            payloads.push(pieces[0]);
+        } else {
+            const out = new Uint8Array(total);
+            let dst = 0;
+            for (const piece of pieces) {
+                out.set(piece, dst);
+                dst += piece.length;
+            }
+            payloads.push(out);
+        }
+    }
+    return payloads;
+}
+
+const EXIF_TYPE_SIZES: Record<number, number> = {
+    1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8
+};
+
+function parseTiffExif(payload: Uint8Array): HeicExifInfo | null {
+    let start = -1;
+    const scanLimit = Math.min(payload.length - 8, 64);
+    for (let i = 0; i <= scanLimit; i++) {
+        const b0 = payload[i];
+        const b1 = payload[i + 1];
+        const b2 = payload[i + 2];
+        const b3 = payload[i + 3];
+        if ((b0 === 0x49 && b1 === 0x49 && b2 === 0x2a && b3 === 0x00) ||
+            (b0 === 0x4d && b1 === 0x4d && b2 === 0x00 && b3 === 0x2a)) {
+            start = i;
+            break;
+        }
+    }
+    if (start < 0) return null;
+
+    const little = payload[start] === 0x49;
+    const view = new DataView(payload.buffer, payload.byteOffset + start, payload.length - start);
+    const len = view.byteLength;
+    const u16 = (o: number) => view.getUint16(o, little);
+    const u32 = (o: number) => view.getUint32(o, little);
+    const i32 = (o: number) => view.getInt32(o, little);
+
+    const readIfd = (offset: number): Map<number, string | number> => {
+        const out = new Map<number, string | number>();
+        if (offset <= 0 || offset + 2 > len) return out;
+        const count = u16(offset);
+        const maxEntries = Math.min(count, 512);
+        for (let i = 0; i < maxEntries; i++) {
+            const base = offset + 2 + i * 12;
+            if (base + 12 > len) break;
+            const tag = u16(base);
+            const type = u16(base + 2);
+            const cnt = u32(base + 4);
+            const size = EXIF_TYPE_SIZES[type];
+            if (!size || cnt === 0 || cnt > 65536) continue;
+            const total = size * cnt;
+            const valueOffset = total <= 4 ? base + 8 : u32(base + 8);
+            if (valueOffset < 0 || valueOffset + total > len) continue;
+
+            if (type === 2) {
+                let str = '';
+                for (let j = 0; j < cnt; j++) {
+                    const c = view.getUint8(valueOffset + j);
+                    if (c === 0) break;
+                    str += String.fromCharCode(c);
+                }
+                const trimmed = str.trim();
+                if (trimmed.length > 0) out.set(tag, trimmed);
+                continue;
+            }
+
+            let num = NaN;
+            if (type === 1 || type === 7) num = view.getUint8(valueOffset);
+            else if (type === 3) num = u16(valueOffset);
+            else if (type === 4) num = u32(valueOffset);
+            else if (type === 9) num = i32(valueOffset);
+            else if (type === 5) {
+                const den = u32(valueOffset + 4);
+                num = den === 0 ? NaN : u32(valueOffset) / den;
+            } else if (type === 10) {
+                const den = i32(valueOffset + 4);
+                num = den === 0 ? NaN : i32(valueOffset) / den;
+            }
+            if (Number.isFinite(num)) out.set(tag, num);
+        }
+        return out;
+    };
+
+    const ifd0 = readIfd(u32(4));
+    const exifPointer = ifd0.get(0x8769);
+    const exifIfd = readIfd(typeof exifPointer === 'number' ? exifPointer : 0);
+
+    const getNum = (tag: number): number | undefined => {
+        const v = exifIfd.get(tag) ?? ifd0.get(tag);
+        return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+    };
+    const getStr = (tag: number): string | undefined => {
+        const v = exifIfd.get(tag) ?? ifd0.get(tag);
+        return typeof v === 'string' && v.length > 0 ? v : undefined;
+    };
+
+    const info: HeicExifInfo = {
+        make: getStr(0x010f),
+        model: getStr(0x0110),
+        software: getStr(0x0131),
+        lensModel: getStr(0xa434),
+        dateTimeOriginal: getStr(0x9003) ?? getStr(0x0132),
+        focalLength: getNum(0x920a),
+        focalLength35: getNum(0xa405),
+        fNumber: getNum(0x829d),
+        exposureTime: getNum(0x829a),
+        iso: getNum(0x8827),
+        pixelWidth: getNum(0xa002),
+        pixelHeight: getNum(0xa003)
+    };
+
+    if (info.fNumber === undefined) {
+        const apex = getNum(0x9202);
+        if (apex !== undefined) info.fNumber = Math.pow(2, apex / 2);
+    }
+    if (info.exposureTime === undefined) {
+        const apex = getNum(0x9201);
+        if (apex !== undefined) info.exposureTime = Math.pow(2, -apex);
+    }
+    if (info.iso === undefined) {
+        info.iso = getNum(0x8833) ?? getNum(0x8832);
+    }
+
+    return Object.values(info).some(v => v !== undefined) ? info : null;
+}
+
+/**
+ * Reads camera / shooting metadata (Make, Model, lens, focal length, aperture,
+ * shutter, ISO, capture time) from a HEIF Exif item with zero external deps.
+ */
+export function extractHeicExifInfo(buffer: ArrayBuffer): HeicExifInfo | null {
+    try {
+        for (const payload of readExifItemPayloads(buffer)) {
+            const info = parseTiffExif(payload);
+            if (info) {
+                // Ignore tiny thumbnail-only Exif blocks that carry no camera fields.
+                const hasCameraField = Boolean(
+                    info.make || info.model || info.lensModel || info.dateTimeOriginal ||
+                    info.focalLength !== undefined || info.fNumber !== undefined ||
+                    info.exposureTime !== undefined || info.iso !== undefined
+                );
+                if (hasCameraField) return info;
+            }
+        }
+    } catch {
+        // Malformed Exif blocks must never break image viewing.
+    }
+    return null;
+}
+
 /* ========================================================================== *
  *  WebCodecs Hardware Decoder (reusable VideoDecoder pool + tile sharding)   *
  * ========================================================================== */

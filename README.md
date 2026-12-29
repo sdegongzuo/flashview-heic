@@ -60,7 +60,12 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 - **Zoom & Pan**: Mouse wheel, pinch-to-zoom, double-click / double-tap, drag to pan, and automatic **on-demand high-resolution decode** when zooming deep into an HEIC photo.
 - **Gallery Navigation**: Previous/next switching across all images in the current note, optional loop navigation, and a toggleable **bottom thumbnail filmstrip**.
 - **Practical Actions**: 90° rotation, one-click copy image to clipboard, background cycling, color invert, pure immersive mode (hide toolbar), plus desktop "Reveal in folder" and "Open in default app".
+- **Photo Info Card (`E` or ⓘ in the toolbar)**: Shows resolution, file size, bit depth / HDR / P3, decoder engine (hardware / WASM), plus camera, lens, focal length, aperture, shutter, ISO, capture time, and a one-click copy of the `![[...]]` embed link.
+- **On-Demand JPG / PNG Export & System Share**: Save the current image as JPG or PNG straight from memory (mobile opens the native OS share sheet) — still zero cache or extra copies written to your vault.
 - **Mobile-Safe Top Layer**: Uses native `<dialog>` top-layer rendering so controls never collide with Obsidian's mobile navigation bars or safe areas.
+
+### 🗂️ Native FileView Everywhere
+- Registers a dedicated file view via `registerExtensions(['heic', 'heif'])`: clicking a `.heic` / `.heif` in the file explorer, following `[[photo.heic]]` links, hover Page Preview, and Canvas file nodes all render natively just like JPG/PNG, and clicking the image opens the lightbox.
 
 ### 🪶 100% In-Memory, Zero Disk Cache & Sync-Friendly
 - **Zero Disk Footprint**: All decoding, compositing, and thumbnail generation happen strictly in memory — never writing temporary images, thumbnail caches, or hidden cache directories to your disk or vault.
@@ -83,6 +88,7 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 | `H` | Toggle pure immersive mode (hide/show toolbar) |
 | `B` | Cycle lightbox background (default / black / white) |
 | `I` | Toggle color invert |
+| `E` | Toggle photo info card |
 | `Ctrl+C` / `Cmd+C` | Copy current image |
 | `Esc` | Close lightbox |
 
