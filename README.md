@@ -57,11 +57,14 @@ Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licen
 
 ### 🖼️ Unified Fullscreen Lightbox for All Images
 Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / SVG / AVIF) to open a fast, responsive gallery viewer:
-- **Zoom & Pan**: Mouse wheel, pinch-to-zoom, double-click / double-tap, drag to pan, and automatic **on-demand high-resolution decode** when zooming deep into an HEIC photo.
-- **Gallery Navigation**: Previous/next switching across all images in the current note, optional loop navigation, and a toggleable **bottom thumbnail filmstrip**.
-- **Practical Actions**: 90° rotation, one-click copy image to clipboard, background cycling, color invert, pure immersive mode (hide toolbar), plus desktop "Reveal in folder" and "Open in default app".
-- **Photo Info Card (`E` or ⓘ in the toolbar)**: Shows resolution, file size, bit depth / HDR / P3, decoder engine (hardware / WASM), plus camera, lens, focal length, aperture, shutter, ISO, capture time, and a one-click copy of the `![[...]]` embed link.
-- **On-Demand JPG / PNG Export & System Share**: Save the current image as JPG or PNG straight from memory (mobile opens the native OS share sheet) — still zero cache or extra copies written to your vault.
+- **Precision Zoom, 1:1 Pixels & Minimap**: Mouse wheel, pinch-to-zoom, double-click / double-tap (configurable `2×` or `1:1` actual pixels), `1` shortcut for true 1:1 pixel inspection, automatic **on-demand high-resolution HEIC decode**, and a floating **Zoom Minimap** when zoomed in deep.
+- **Gallery Scopes, Grid Overview & Filmstrip**: Switch gallery scope live between **Current Note**, **Current Folder**, and **All Vault Images**; open the lazy-loaded **Gallery Grid (`G`)** with live filename search; customize the frosted **Thumbnail Filmstrip (`T`)** on the Bottom, Left, or Right (`36–192 px`) directly inside the lightbox; and run an auto-advancing **Slideshow (`P`)** (`3s / 5s / 10s`).
+- **Live Photo & Android Motion Photo**: Automatically detects companion `.mov` / `.mp4` Live Photos and Android Motion Photo embedded MP4 trailers purely in memory with a floating **LIVE** playback badge and sound toggle.
+- **Side-by-Side & Split Curtain Compare (`C`)**: Compare any two gallery images side-by-side or with a draggable split curtain, with synchronized cursor-centered zoom and drag pan.
+- **In-Memory Crop & Annotate (`M`)**: Crop with rule-of-thirds overlay and draw rectangles, arrows, freehand pen, or real pixel-block mosaic blur — copy or export PNG/JPG straight from memory without modifying original vault files.
+- **Photo Info, GPS Maps & Backlinks (`E`)**: Shows resolution, file size, bit depth / HDR / P3, decoder engine, EXIF camera & exposure details, parsed **GPS coordinates with one-click OpenStreetMap / Google / Apple / Amap links**, smart copy buttons (`![[path]]`, `![[path|600]]`, and formatted photo caption), and clickable **Note Backlinks** listing every note that embeds the image.
+- **Vault File Actions**: **Inline rename** (automatically updates all vault links via `FileManager`), **Move to trash (`Delete`)** with optional cleanup of active-note embeds, one-click clipboard copy, on-demand **JPG / PNG Export & System Share**, plus desktop "Reveal in folder" and "Open in default app".
+- **Uncluttered UI & Keyboard Cheatsheet (`?`)**: Collision-aware top bar (fades smoothly when overlapping large images and wakes on hover), compact `⋯` overflow menu (or expanded mode in settings), pure immersive mode (`H`), and an instant `?` keyboard shortcuts reference.
 - **Mobile-Safe Top Layer**: Uses native `<dialog>` top-layer rendering so controls never collide with Obsidian's mobile navigation bars or safe areas.
 
 ### 🗂️ Native FileView Everywhere
@@ -79,18 +82,25 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 
 | Key | Action |
 | :--- | :--- |
-| `←` / `→`, `A` / `D`, `K` / `J`, `PageUp` / `PageDown`, `Space` | Previous / Next image |
+| `←` / `→`, `A` / `D`, `K` / `J`, `PageUp` / `PageDown`, `Space` | Previous / Next image (or pause/resume slideshow) |
 | `Home` / `End` | Jump to first / last image |
+| `G` | Open gallery grid overview (with filename search) |
+| `P` | Start / pause slideshow |
 | `+` / `-`, `↑` / `↓`, Scroll wheel | Zoom in / out |
 | `0` | Reset zoom & rotation |
+| `1` | Toggle 1:1 actual pixels |
 | `R` / `Shift+R` | Rotate 90° clockwise / counter-clockwise |
 | `T` | Toggle thumbnail filmstrip |
 | `H` | Toggle pure immersive mode (hide/show toolbar) |
 | `B` | Cycle lightbox background (default / black / white) |
 | `I` | Toggle color invert |
-| `E` | Toggle photo info card |
+| `E` | Toggle photo info card (EXIF, GPS, backlinks & smart copy) |
+| `C` | Compare two images (side-by-side / split curtain) |
+| `M` | Open in-memory crop & annotate editor |
 | `Ctrl+C` / `Cmd+C` | Copy current image |
-| `Esc` | Close lightbox |
+| `Delete` | Move current image to trash (with confirmation) |
+| `?` | Open keyboard shortcuts cheatsheet |
+| `Esc` | Close active popover / overlay / lightbox |
 
 ---
 

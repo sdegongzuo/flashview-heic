@@ -930,6 +930,9 @@ export interface HeicExifInfo {
     iso?: number;
     pixelWidth?: number;
     pixelHeight?: number;
+    gpsLatitude?: number;
+    gpsLongitude?: number;
+    gpsAltitude?: number;
 }
 
 function readExifItemPayloads(buffer: ArrayBuffer): Uint8Array[] {
@@ -1113,9 +1116,102 @@ function parseTiffExif(payload: Uint8Array): HeicExifInfo | null {
         return out;
     };
 
+    const readGpsCoord = (valueOffset: number): number | undefined => {
+        const readRational = (off: number): number => {
+            const den = u32(off + 4);
+            if (den === 0) return NaN;
+            return u32(off) / den;
+        };
+        const deg = readRational(valueOffset);
+        const min = readRational(valueOffset + 8);
+        const sec = readRational(valueOffset + 16);
+        if (!Number.isFinite(deg) || !Number.isFinite(min) || !Number.isFinite(sec)) {
+            return undefined;
+        }
+        return deg + min / 60 + sec / 3600;
+    };
+
+    const readGpsIfd = (offset: number): { gpsLatitude?: number; gpsLongitude?: number; gpsAltitude?: number } => {
+        const result: { gpsLatitude?: number; gpsLongitude?: number; gpsAltitude?: number } = {};
+        if (offset <= 0 || offset + 2 > len) return result;
+        const count = u16(offset);
+        const maxEntries = Math.min(count, 128);
+        let latRef: string | undefined;
+        let lonRef: string | undefined;
+        let latAbs: number | undefined;
+        let lonAbs: number | undefined;
+        let altRef: number | undefined;
+        let altAbs: number | undefined;
+
+        for (let i = 0; i < maxEntries; i++) {
+            const base = offset + 2 + i * 12;
+            if (base + 12 > len) break;
+            const tag = u16(base);
+            const type = u16(base + 2);
+            const cnt = u32(base + 4);
+            const size = EXIF_TYPE_SIZES[type];
+            if (!size || cnt === 0 || cnt > 64) continue;
+            const total = size * cnt;
+            const valueOffset = total <= 4 ? base + 8 : u32(base + 8);
+            if (valueOffset < 0 || valueOffset + total > len) continue;
+
+            if (tag === 0x0001 && type === 2) {
+                let s = '';
+                for (let j = 0; j < cnt; j++) {
+                    const c = view.getUint8(valueOffset + j);
+                    if (c === 0) break;
+                    s += String.fromCharCode(c);
+                }
+                latRef = s.trim().toUpperCase();
+            } else if (tag === 0x0002 && type === 5 && cnt === 3) {
+                latAbs = readGpsCoord(valueOffset);
+            } else if (tag === 0x0003 && type === 2) {
+                let s = '';
+                for (let j = 0; j < cnt; j++) {
+                    const c = view.getUint8(valueOffset + j);
+                    if (c === 0) break;
+                    s += String.fromCharCode(c);
+                }
+                lonRef = s.trim().toUpperCase();
+            } else if (tag === 0x0004 && type === 5 && cnt === 3) {
+                lonAbs = readGpsCoord(valueOffset);
+            } else if (tag === 0x0005) {
+                if (type === 1 || type === 7) altRef = view.getUint8(valueOffset);
+                else if (type === 3) altRef = u16(valueOffset);
+            } else if (tag === 0x0006 && cnt === 1) {
+                if (type === 5) {
+                    const den = u32(valueOffset + 4);
+                    const val = den === 0 ? NaN : u32(valueOffset) / den;
+                    if (Number.isFinite(val)) altAbs = val;
+                } else if (type === 10) {
+                    const den = i32(valueOffset + 4);
+                    const val = den === 0 ? NaN : i32(valueOffset) / den;
+                    if (Number.isFinite(val)) altAbs = val;
+                }
+            }
+        }
+
+        if (latAbs !== undefined && Number.isFinite(latAbs) && Math.abs(latAbs) <= 90) {
+            if (latRef === undefined || latRef === 'N' || latRef === 'S') {
+                result.gpsLatitude = latRef === 'S' ? -latAbs : latAbs;
+            }
+        }
+        if (lonAbs !== undefined && Number.isFinite(lonAbs) && Math.abs(lonAbs) <= 180) {
+            if (lonRef === undefined || lonRef === 'E' || lonRef === 'W') {
+                result.gpsLongitude = lonRef === 'W' ? -lonAbs : lonAbs;
+            }
+        }
+        if (altAbs !== undefined && Number.isFinite(altAbs)) {
+            result.gpsAltitude = altRef === 1 ? -Math.abs(altAbs) : altAbs;
+        }
+        return result;
+    };
+
     const ifd0 = readIfd(u32(4));
     const exifPointer = ifd0.get(0x8769);
     const exifIfd = readIfd(typeof exifPointer === 'number' ? exifPointer : 0);
+    const gpsPointer = ifd0.get(0x8825);
+    const gpsInfo = readGpsIfd(typeof gpsPointer === 'number' ? gpsPointer : 0);
 
     const getNum = (tag: number): number | undefined => {
         const v = exifIfd.get(tag) ?? ifd0.get(tag);
@@ -1138,7 +1234,10 @@ function parseTiffExif(payload: Uint8Array): HeicExifInfo | null {
         exposureTime: getNum(0x829a),
         iso: getNum(0x8827),
         pixelWidth: getNum(0xa002),
-        pixelHeight: getNum(0xa003)
+        pixelHeight: getNum(0xa003),
+        gpsLatitude: gpsInfo.gpsLatitude,
+        gpsLongitude: gpsInfo.gpsLongitude,
+        gpsAltitude: gpsInfo.gpsAltitude
     };
 
     if (info.fNumber === undefined) {
@@ -1158,18 +1257,20 @@ function parseTiffExif(payload: Uint8Array): HeicExifInfo | null {
 
 /**
  * Reads camera / shooting metadata (Make, Model, lens, focal length, aperture,
- * shutter, ISO, capture time) from a HEIF Exif item with zero external deps.
+ * shutter, ISO, capture time, GPS) from a HEIF Exif item with zero external deps.
  */
 export function extractHeicExifInfo(buffer: ArrayBuffer): HeicExifInfo | null {
     try {
         for (const payload of readExifItemPayloads(buffer)) {
             const info = parseTiffExif(payload);
             if (info) {
-                // Ignore tiny thumbnail-only Exif blocks that carry no camera fields.
+                // Ignore tiny thumbnail-only Exif blocks that carry no camera or GPS fields.
                 const hasCameraField = Boolean(
                     info.make || info.model || info.lensModel || info.dateTimeOriginal ||
                     info.focalLength !== undefined || info.fNumber !== undefined ||
-                    info.exposureTime !== undefined || info.iso !== undefined
+                    info.exposureTime !== undefined || info.iso !== undefined ||
+                    info.gpsLatitude !== undefined || info.gpsLongitude !== undefined ||
+                    info.gpsAltitude !== undefined
                 );
                 if (hasCameraField) return info;
             }

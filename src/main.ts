@@ -20,6 +20,11 @@ import {
     setInvert
 } from './lightbox';
 import {
+    collectFolderGallery,
+    collectVaultGallery,
+    GalleryScope
+} from './features/vault-actions';
+import {
     BackgroundMode,
     DEFAULT_SETTINGS,
     FlashViewSettingTab,
@@ -3289,6 +3294,7 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private createLightboxHost(): LightboxHost {
         return {
+            app: this.app,
             settings: this.settings,
             resolveHeicInline: async (file, highPriority) => {
                 const entry = await this.decodeHeicForLightbox(file, highPriority);
@@ -3305,33 +3311,64 @@ export default class FlashViewHeicPlugin extends Plugin {
             },
             resolveHeicQuickThumb: file => this.extractQuickHeicThumbDataUrl(file),
             resolveImageInfo: file => this.resolveImageInfo(file),
+            collectGalleryForScope: (file, scope) => this.buildGalleryForScope(file, scope),
             openExternalFile: file => this.openExternalFile(file),
             revealInFolder: file => this.revealInFolder(file),
             saveSettings: () => this.saveSettings()
         };
     }
 
-    private launchLightbox(items: LightboxItem[], initialIndex: number) {
+    private isSupportedGalleryExt(ext: string): boolean {
+        const lower = ext.toLowerCase();
+        return lower === 'heic' || lower === 'heif' || lower === 'hif' || STANDARD_IMAGE_EXTENSIONS.has(lower);
+    }
+
+    private buildGalleryForScope(
+        currentFile: TFile,
+        scope: GalleryScope,
+        currentEntry?: DecodedEntry
+    ): { items: LightboxItem[]; initialIndex: number } {
+        const collected = scope === 'vault'
+            ? collectVaultGallery(this.app, currentFile, ext => this.isSupportedGalleryExt(ext))
+            : collectFolderGallery(this.app, currentFile, ext => this.isSupportedGalleryExt(ext));
+        const items: LightboxItem[] = collected.files.map(file => {
+            if (this.isHeicPath(file.path)) {
+                const entry = file.path === currentFile.path
+                    ? (currentEntry ?? this.cache.get(this.cacheKey(file)))
+                    : this.cache.get(this.cacheKey(file));
+                return this.buildHeicLightboxItem(file, `${scope}-${file.path}`, entry);
+            }
+            return this.buildStandardLightboxItem(
+                `${scope}-${file.path}`,
+                this.app.vault.getResourcePath(file),
+                file.name,
+                file
+            );
+        });
+        return { items, initialIndex: collected.initialIndex };
+    }
+
+    private launchLightbox(items: LightboxItem[], initialIndex: number, initialScope: GalleryScope = 'note') {
         if (items.length === 0) return;
         this.activeLightbox?.close();
-        const lightbox = new ImageLightbox(items, initialIndex, this.createLightboxHost());
+        const lightbox = new ImageLightbox(items, initialIndex, this.createLightboxHost(), initialScope);
         this.activeLightbox = lightbox;
         lightbox.open();
     }
 
     private openLightboxForHeic(embed: HTMLElement, file: TFile, entry: DecodedEntry) {
         const { items, initialIndex } = this.collectGalleryForTrigger(embed, { file, entry });
-        this.launchLightbox(items, initialIndex);
+        this.launchLightbox(items, initialIndex, 'note');
     }
 
     private openLightboxForHeicPreview(embed: HTMLElement, file: TFile, previewUrl?: string) {
         const { items, initialIndex } = this.collectGalleryForTrigger(embed, { file, previewUrl });
-        this.launchLightbox(items, initialIndex);
+        this.launchLightbox(items, initialIndex, 'note');
     }
 
     private openLightboxForStandardImg(img: HTMLImageElement) {
         const { items, initialIndex } = this.collectGalleryForTrigger(img);
-        this.launchLightbox(items, initialIndex);
+        this.launchLightbox(items, initialIndex, 'note');
     }
 
     async decodeHeicForFileView(file: TFile): Promise<DecodedEntry> {
@@ -3339,8 +3376,13 @@ export default class FlashViewHeicPlugin extends Plugin {
     }
 
     openLightboxForFileView(file: TFile, entry: DecodedEntry) {
-        const item = this.buildHeicLightboxItem(file, `view-${file.path}`, entry);
-        this.launchLightbox([item], 0);
+        const { items, initialIndex } = this.buildGalleryForScope(file, 'folder', entry);
+        if (items.length > 0) {
+            this.launchLightbox(items, initialIndex, 'folder');
+        } else {
+            const item = this.buildHeicLightboxItem(file, `view-${file.path}`, entry);
+            this.launchLightbox([item], 0, 'folder');
+        }
     }
 
     private async resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null> {

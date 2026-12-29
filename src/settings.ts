@@ -3,7 +3,9 @@ import { getMessages } from './i18n';
 
 export type BackgroundMode = 'transparent' | 'black' | 'white' | 'custom';
 export type TopBarLayout = 'split' | 'center';
+export type ToolbarStyle = 'compact' | 'expanded';
 export type FilmstripPosition = 'bottom' | 'left' | 'right';
+export type DoubleClickZoomMode = '2x' | '1to1';
 
 export interface FlashViewSettings {
     invertColors: boolean;
@@ -15,6 +17,8 @@ export interface FlashViewSettings {
     filmstripPosition: FilmstripPosition;
     filmstripSize: number;
     topBarLayout: TopBarLayout;
+    toolbarStyle: ToolbarStyle;
+    doubleClickZoomMode: DoubleClickZoomMode;
 }
 
 export const DEFAULT_SETTINGS: FlashViewSettings = {
@@ -27,6 +31,8 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     filmstripPosition: 'bottom',
     filmstripSize: 48,
     topBarLayout: 'split',
+    toolbarStyle: 'compact',
+    doubleClickZoomMode: '2x',
 };
 
 export interface SettingsHostPlugin extends Plugin {
@@ -109,6 +115,30 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.topBarLayout)
                 .onChange(async value => {
                     this.plugin.settings.topBarLayout = value as TopBarLayout;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingToolbarStyleName)
+            .setDesc(msg.settingToolbarStyleDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('compact', msg.settingToolbarCompact)
+                .addOption('expanded', msg.settingToolbarExpanded)
+                .setValue(this.plugin.settings.toolbarStyle)
+                .onChange(async value => {
+                    this.plugin.settings.toolbarStyle = value as ToolbarStyle;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingDoubleClickZoomName)
+            .setDesc(msg.settingDoubleClickZoomDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('2x', msg.settingDoubleClick2x)
+                .addOption('1to1', msg.settingDoubleClick1to1)
+                .setValue(this.plugin.settings.doubleClickZoomMode)
+                .onChange(async value => {
+                    this.plugin.settings.doubleClickZoomMode = value as DoubleClickZoomMode;
                     await this.plugin.saveSettings();
                 }));
 

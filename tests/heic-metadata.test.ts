@@ -125,6 +125,81 @@ function makeHeicWithExif(tiff: Uint8Array): ArrayBuffer {
     return full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength);
 }
 
+class EndianWriter {
+    private arr: number[] = [];
+    constructor(private little: boolean) {}
+    get length() { return this.arr.length; }
+    u8(v: number) { this.arr.push(v & 0xff); }
+    u16(v: number) {
+        if (this.little) {
+            this.arr.push(v & 0xff, (v >>> 8) & 0xff);
+        } else {
+            this.arr.push((v >>> 8) & 0xff, v & 0xff);
+        }
+    }
+    u32(v: number) {
+        if (this.little) {
+            this.arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+        } else {
+            this.arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+        }
+    }
+    bytes(): Uint8Array { return new Uint8Array(this.arr); }
+}
+
+function makeGpsTiffPayload(opts: {
+    little: boolean;
+    latRef: 'N' | 'S';
+    lat: [[number, number], [number, number], [number, number]];
+    lonRef: 'E' | 'W';
+    lon: [[number, number], [number, number], [number, number]];
+    altRef: 0 | 1;
+    alt: [number, number];
+}): Uint8Array {
+    const w = new EndianWriter(opts.little);
+    // TIFF header
+    if (opts.little) {
+        w.u8(0x49); w.u8(0x49);
+    } else {
+        w.u8(0x4d); w.u8(0x4d);
+    }
+    w.u16(42);
+    w.u32(8);
+
+    // IFD0 at offset 8: 1 entry (GPSInfoIFDPointer -> 26)
+    const gpsIfdOffset = 8 + 2 + 12 + 4;
+    w.u16(1);
+    w.u16(0x8825); w.u16(4); w.u32(1); w.u32(gpsIfdOffset);
+    w.u32(0);
+
+    // GPS IFD at 26: 6 entries -> values area starts at 26 + 2 + 72 + 4 = 104
+    const valuesOffset = gpsIfdOffset + 2 + 6 * 12 + 4;
+    const latOffset = valuesOffset;
+    const lonOffset = latOffset + 24;
+    const altOffset = lonOffset + 24;
+
+    w.u16(6);
+    // 0x0001 GPSLatitudeRef (ASCII, 2 bytes inline)
+    w.u16(0x0001); w.u16(2); w.u32(2); w.u8(opts.latRef.charCodeAt(0)); w.u8(0); w.u8(0); w.u8(0);
+    // 0x0002 GPSLatitude (3 RATIONALs)
+    w.u16(0x0002); w.u16(5); w.u32(3); w.u32(latOffset);
+    // 0x0003 GPSLongitudeRef (ASCII, 2 bytes inline)
+    w.u16(0x0003); w.u16(2); w.u32(2); w.u8(opts.lonRef.charCodeAt(0)); w.u8(0); w.u8(0); w.u8(0);
+    // 0x0004 GPSLongitude (3 RATIONALs)
+    w.u16(0x0004); w.u16(5); w.u32(3); w.u32(lonOffset);
+    // 0x0005 GPSAltitudeRef (1 BYTE inline)
+    w.u16(0x0005); w.u16(1); w.u32(1); w.u8(opts.altRef); w.u8(0); w.u8(0); w.u8(0);
+    // 0x0006 GPSAltitude (1 RATIONAL)
+    w.u16(0x0006); w.u16(5); w.u32(1); w.u32(altOffset);
+    w.u32(0);
+
+    for (const [n, d] of opts.lat) { w.u32(n); w.u32(d); }
+    for (const [n, d] of opts.lon) { w.u32(n); w.u32(d); }
+    w.u32(opts.alt[0]); w.u32(opts.alt[1]);
+
+    return w.bytes();
+}
+
 describe('HEIC Exif metadata reader', () => {
     it('extracts camera, lens, exposure and capture time from a HEIF Exif item', () => {
         const buf = makeHeicWithExif(makeTiffPayload());
@@ -139,6 +214,53 @@ describe('HEIC Exif metadata reader', () => {
         expect(info!.fNumber).toBeCloseTo(1.78, 3);
         expect(info!.exposureTime).toBeCloseTo(1 / 120, 5);
         expect(info!.dateTimeOriginal).toBe('2025:03:14 09:26:53');
+    });
+
+    it('extracts GPS coordinates and altitude from little-endian N/E Exif GPS IFD', () => {
+        const buf = makeHeicWithExif(makeGpsTiffPayload({
+            little: true,
+            latRef: 'N',
+            lat: [[31, 1], [13, 1], [4944, 100]], // 31.2304° N
+            lonRef: 'E',
+            lon: [[121, 1], [28, 1], [2532, 100]], // 121.4737° E
+            altRef: 0,
+            alt: [125, 10], // 12.5 m
+        }));
+        const info = extractHeicExifInfo(buf);
+        expect(info).not.toBeNull();
+        expect(info!.gpsLatitude).toBeCloseTo(31.2304, 4);
+        expect(info!.gpsLongitude).toBeCloseTo(121.4737, 4);
+        expect(info!.gpsAltitude).toBeCloseTo(12.5, 3);
+    });
+
+    it('extracts negative GPS coordinates and below-sea-level altitude from big-endian S/W Exif GPS IFD', () => {
+        const buf = makeHeicWithExif(makeGpsTiffPayload({
+            little: false,
+            latRef: 'S',
+            lat: [[33, 1], [52, 1], [768, 100]], // -33.8688° S
+            lonRef: 'W',
+            lon: [[70, 1], [40, 1], [100, 10]], // -70.66944° W
+            altRef: 1,
+            alt: [86, 1], // -86 m
+        }));
+        const info = extractHeicExifInfo(buf);
+        expect(info).not.toBeNull();
+        expect(info!.gpsLatitude).toBeCloseTo(-33.8688, 4);
+        expect(info!.gpsLongitude).toBeCloseTo(-70.6694, 4);
+        expect(info!.gpsAltitude).toBeCloseTo(-86, 3);
+    });
+
+    it('ignores out-of-bounds and zero-denominator GPS values', () => {
+        const badBuf = makeHeicWithExif(makeGpsTiffPayload({
+            little: true,
+            latRef: 'N',
+            lat: [[95, 1], [0, 1], [0, 1]], // > 90 invalid
+            lonRef: 'E',
+            lon: [[121, 1], [0, 0], [0, 1]], // zero denominator
+            altRef: 0,
+            alt: [10, 0], // zero denominator
+        }));
+        expect(extractHeicExifInfo(badBuf)).toBeNull();
     });
 
     it('returns null safely for empty or unrelated buffers', () => {
