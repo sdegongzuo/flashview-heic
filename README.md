@@ -83,6 +83,17 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 
 ---
 
+### 🛠️ Note Image Tools: Library, Batch, Paste Naming & Menus
+- **Image Library View**: Open the **Image Library** from the ribbon, command palette, or context menus to browse every vault image with lazy in-memory thumbnails (HEIC uses embedded EXIF thumbs), filename search, sorting (newest / oldest / largest / name), an **Unused only** filter based on backlinks, and multi-select for batch processing or moving to trash.
+- **Batch Processing**: Compress (JPEG / WebP), convert to WebP / JPEG / PNG, resize by longest edge, grayscale, or invert — scoped to the current note, current folder, whole vault, or a library selection. Only PNG / JPG / WebP / BMP / AVIF are processed (GIF / SVG / HEIC are skipped); same-format results overwrite in place and format changes go through `FileManager` so links stay valid.
+- **Readable Paste & Drop Names**: Pasted or dropped screenshots and photos are renamed with the `{note}-{date}-{n}` template (customizable), optionally re-encoded to WebP / JPEG for PNG / BMP / TIFF sources, and downscaled to a maximum longest edge. HEIC originals are never auto-converted.
+- **Non-Destructive Display Width**: Change how an embedded image is displayed without touching the image file — **Alt + mouse wheel** over an embed, drag its **right edge**, or pick right-click presets **25% / 50% / 100% / 200%**, custom width, or reset. Widths are written back to the note as `|300` / `![alt|300](…)`.
+- **Right-Click Menus & Commands**: Open in lightbox, width presets, copy path, copy as Base64 data URI, rename, move to trash; note-level items download external (http/https) and Base64 images into the vault and batch-process the note's images. Commands and ribbon entries cover the library, unused-image cleanup, batch processing, and note image download.
+- **Metadata-Free Export with Optional Watermark**: Exports and shares are re-encoded through canvas (no EXIF / GPS) and can optionally draw a bottom-right text watermark; clipboard copies are never watermarked.
+- **Dark-Mode Auto Invert**: Optionally auto-invert mostly white, neutral images (screenshots) in dark themes for both standard images and HEIC; photos are left untouched. Manual invert (`I`) always wins in the lightbox.
+
+---
+
 ## Lightbox Shortcuts
 
 | Key | Action |

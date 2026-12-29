@@ -6,6 +6,7 @@ export type TopBarLayout = 'split' | 'center';
 export type ToolbarStyle = 'compact' | 'expanded';
 export type FilmstripPosition = 'bottom' | 'left' | 'right';
 export type DoubleClickZoomMode = '2x' | '1to1';
+export type PasteConvertFormat = 'none' | 'webp' | 'jpeg';
 
 export interface FlashViewSettings {
     invertColors: boolean;
@@ -19,6 +20,14 @@ export interface FlashViewSettings {
     topBarLayout: TopBarLayout;
     toolbarStyle: ToolbarStyle;
     doubleClickZoomMode: DoubleClickZoomMode;
+    autoInvertWhiteInDark: boolean;
+    pasteImageRename: boolean;
+    pasteNameTemplate: string;
+    pasteConvertFormat: PasteConvertFormat;
+    pasteConvertQuality: number;
+    pasteMaxLongEdge: number;
+    exportWatermarkEnabled: boolean;
+    exportWatermarkText: string;
 }
 
 export const DEFAULT_SETTINGS: FlashViewSettings = {
@@ -33,6 +42,14 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     topBarLayout: 'split',
     toolbarStyle: 'compact',
     doubleClickZoomMode: '2x',
+    autoInvertWhiteInDark: false,
+    pasteImageRename: true,
+    pasteNameTemplate: '{note}-{date}-{n}',
+    pasteConvertFormat: 'none',
+    pasteConvertQuality: 90,
+    pasteMaxLongEdge: 0,
+    exportWatermarkEnabled: false,
+    exportWatermarkText: '',
 };
 
 export interface SettingsHostPlugin extends Plugin {
@@ -177,5 +194,108 @@ export class FlashViewSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     }));
         }
+
+        new Setting(containerEl)
+            .setName(msg.settingAutoInvertName)
+            .setDesc(msg.settingAutoInvertDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.autoInvertWhiteInDark)
+                .onChange(async value => {
+                    this.plugin.settings.autoInvertWhiteInDark = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl).setName(msg.settingPasteHeading).setHeading();
+
+        new Setting(containerEl)
+            .setName(msg.settingPasteRenameName)
+            .setDesc(msg.settingPasteRenameDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.pasteImageRename)
+                .onChange(async value => {
+                    this.plugin.settings.pasteImageRename = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingPasteTemplateName)
+            .setDesc(msg.settingPasteTemplateDesc)
+            .addText(text => {
+                text.setPlaceholder('{note}-{date}-{n}')
+                    .setValue(this.plugin.settings.pasteNameTemplate)
+                    .onChange(async value => {
+                        this.plugin.settings.pasteNameTemplate = value.trim() || DEFAULT_SETTINGS.pasteNameTemplate;
+                        await this.plugin.saveSettings();
+                    });
+                text.inputEl.addClass('flashview-text-input');
+            });
+
+        new Setting(containerEl)
+            .setName(msg.settingPasteConvertName)
+            .setDesc(msg.settingPasteConvertDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('none', msg.pasteFormatNone)
+                .addOption('webp', msg.pasteFormatWebp)
+                .addOption('jpeg', msg.pasteFormatJpeg)
+                .setValue(this.plugin.settings.pasteConvertFormat)
+                .onChange(async value => {
+                    this.plugin.settings.pasteConvertFormat = value as PasteConvertFormat;
+                    await this.plugin.saveSettings();
+                }));
+
+        const qualitySetting = new Setting(containerEl)
+            .setName(msg.settingPasteQualityName)
+            .setDesc(msg.settingPasteQualityDesc(this.plugin.settings.pasteConvertQuality));
+        qualitySetting.addSlider(slider => slider
+            .setLimits(40, 100, 1)
+            .setValue(this.plugin.settings.pasteConvertQuality)
+            .setDynamicTooltip()
+            .onChange(async value => {
+                this.plugin.settings.pasteConvertQuality = value;
+                qualitySetting.setDesc(msg.settingPasteQualityDesc(value));
+                await this.plugin.saveSettings();
+            }));
+
+        new Setting(containerEl)
+            .setName(msg.settingPasteMaxEdgeName)
+            .setDesc(msg.settingPasteMaxEdgeDesc)
+            .addText(text => {
+                text.inputEl.type = 'number';
+                text.inputEl.min = '0';
+                text.inputEl.max = '12000';
+                text.setPlaceholder('0')
+                    .setValue(String(this.plugin.settings.pasteMaxLongEdge || 0))
+                    .onChange(async value => {
+                        const parsed = Math.round(Number(value));
+                        this.plugin.settings.pasteMaxLongEdge = Number.isFinite(parsed) && parsed > 0 ? Math.min(12000, parsed) : 0;
+                        await this.plugin.saveSettings();
+                    });
+                text.inputEl.addClass('flashview-text-input');
+            });
+
+        new Setting(containerEl).setName(msg.settingExportHeading).setHeading();
+
+        new Setting(containerEl)
+            .setName(msg.settingWatermarkName)
+            .setDesc(msg.settingWatermarkDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.exportWatermarkEnabled)
+                .onChange(async value => {
+                    this.plugin.settings.exportWatermarkEnabled = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingWatermarkTextName)
+            .setDesc(msg.settingWatermarkTextDesc)
+            .addText(text => {
+                text.setPlaceholder('© …')
+                    .setValue(this.plugin.settings.exportWatermarkText)
+                    .onChange(async value => {
+                        this.plugin.settings.exportWatermarkText = value.slice(0, 120);
+                        await this.plugin.saveSettings();
+                    });
+                text.inputEl.addClass('flashview-text-input');
+            });
     }
 }

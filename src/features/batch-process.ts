@@ -1,0 +1,395 @@
+import { App, Modal, Notice, Setting, TFile } from 'obsidian';
+import { getMessages } from '../i18n';
+import { BatchOperation, formatBytesCompact, isBatchEligibleExt, planBatchOutput } from './batch-utils';
+
+const BATCH_IMAGE_EXTS = new Set([
+    'png', 'jpg', 'jpeg', 'webp', 'bmp', 'avif', 'gif', 'svg', 'heic', 'heif', 'hif', 'tif', 'tiff', 'ico'
+]);
+
+const MAX_CANVAS_EDGE = 16384;
+
+export type BatchScope = 'note' | 'folder' | 'vault';
+
+export interface BatchOptions {
+    op: BatchOperation;
+    quality: number;
+    maxEdge: number;
+}
+
+export interface BatchResult {
+    ok: number;
+    skipped: number;
+    failed: number;
+    savedBytes: number;
+}
+
+function isLibraryImage(file: TFile): boolean {
+    return BATCH_IMAGE_EXTS.has(file.extension.toLowerCase());
+}
+
+/**
+ * Collects image files for a batch scope. Note scope follows embeds and links in
+ * the note (via metadataCache), folder scope looks at direct siblings, and vault
+ * scope lists all images. Ineligible formats remain in the list so they can be
+ * reported as skipped.
+ */
+export function collectBatchFiles(app: App, scope: BatchScope, noteFile: TFile | null): TFile[] {
+    const files: TFile[] = [];
+    const seen = new Set<string>();
+    const add = (file: TFile | null) => {
+        if (!file || !isLibraryImage(file) || seen.has(file.path)) return;
+        seen.add(file.path);
+        files.push(file);
+    };
+
+    if (scope === 'note') {
+        const note = noteFile ?? app.workspace.getActiveFile();
+        if (note) {
+            const cache = app.metadataCache.getFileCache(note);
+            const refs = [...(cache?.embeds ?? []), ...(cache?.links ?? [])];
+            for (const ref of refs) {
+                const resolved = app.metadataCache.getFirstLinkpathDest(ref.link, note.path);
+                if (resolved instanceof TFile) add(resolved);
+            }
+        }
+        return files;
+    }
+
+    if (scope === 'folder') {
+        const note = noteFile ?? app.workspace.getActiveFile();
+        const folder = note?.parent ?? app.vault.getRoot();
+        for (const child of folder.children) {
+            if (child instanceof TFile) add(child);
+        }
+        return files;
+    }
+
+    for (const file of app.vault.getFiles()) {
+        add(file);
+    }
+    return files;
+}
+
+interface DrawableSource {
+    source: CanvasImageSource;
+    width: number;
+    height: number;
+    release: () => void;
+}
+
+async function loadDrawable(blob: Blob): Promise<DrawableSource | null> {
+    try {
+        if (typeof createImageBitmap === 'function') {
+            const bitmap = await createImageBitmap(blob);
+            return { source: bitmap, width: bitmap.width, height: bitmap.height, release: () => bitmap.close() };
+        }
+    } catch {
+        // Fall through to <img> decoding.
+    }
+    try {
+        const url = URL.createObjectURL(blob);
+        const img = activeDocument.createElement('img');
+        const loaded = new Promise<boolean>(resolve => {
+            img.onload = () => resolve(true);
+            img.onerror = () => resolve(false);
+        });
+        img.src = url;
+        const ok = await loaded;
+        if (!ok) {
+            URL.revokeObjectURL(url);
+            return null;
+        }
+        return { source: img, width: img.naturalWidth, height: img.naturalHeight, release: () => URL.revokeObjectURL(url) };
+    } catch {
+        return null;
+    }
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality: number | undefined): Promise<Blob | null> {
+    return new Promise(resolve => {
+        try {
+            canvas.toBlob(blob => resolve(blob), mime, quality);
+        } catch {
+            resolve(null);
+        }
+    });
+}
+
+function mimeForPlan(mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'same', ext: string): string {
+    if (mime !== 'same') return mime;
+    const lower = ext.toLowerCase();
+    if (lower === 'jpg' || lower === 'jpeg') return 'image/jpeg';
+    if (lower === 'webp') return 'image/webp';
+    return 'image/png';
+}
+
+/**
+ * Decodes one image, applies the requested operation on a canvas and encodes
+ * the result. Returns null when the image is skipped (ineligible format, no
+ * visible change, or compression would not make the file smaller).
+ */
+async function processImageBytes(
+    bytes: ArrayBuffer,
+    ext: string,
+    options: BatchOptions
+): Promise<{ bytes: ArrayBuffer; newExt: string } | null> {
+    const plan = planBatchOutput(ext, options.op);
+    if (!plan) return null;
+
+    const drawable = await loadDrawable(new Blob([bytes]));
+    if (!drawable) return null;
+
+    try {
+        const sw = drawable.width;
+        const sh = drawable.height;
+        if (!Number.isFinite(sw) || !Number.isFinite(sh) || sw <= 0 || sh <= 0) return null;
+
+        let tw = sw;
+        let th = sh;
+        if (options.op === 'resize') {
+            const limit = Math.round(options.maxEdge);
+            if (!Number.isFinite(limit) || limit <= 0) return null;
+            const longest = Math.max(sw, sh);
+            if (longest <= limit) return null;
+            const ratio = limit / longest;
+            tw = Math.max(1, Math.round(sw * ratio));
+            th = Math.max(1, Math.round(sh * ratio));
+        }
+        if (tw > MAX_CANVAS_EDGE || th > MAX_CANVAS_EDGE) return null;
+
+        const canvas = activeDocument.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+
+        const mime = mimeForPlan(plan.mime, ext);
+        if (mime === 'image/jpeg') {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, tw, th);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(drawable.source, 0, 0, tw, th);
+
+        if (options.op === 'grayscale' || options.op === 'invert') {
+            try {
+                const imageData = ctx.getImageData(0, 0, tw, th);
+                const data = imageData.data;
+                if (options.op === 'grayscale') {
+                    for (let i = 0; i < data.length; i += 4) {
+                        const y = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+                        data[i] = y;
+                        data[i + 1] = y;
+                        data[i + 2] = y;
+                    }
+                } else {
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = 255 - data[i];
+                        data[i + 1] = 255 - data[i + 1];
+                        data[i + 2] = 255 - data[i + 2];
+                    }
+                }
+                ctx.putImageData(imageData, 0, 0);
+            } catch {
+                // A tainted canvas (cross-origin source that slipped through) cannot be read.
+                return null;
+            }
+        }
+
+        const quality = Math.max(0.05, Math.min(1, options.quality));
+        const outBlob = await canvasToBlob(canvas, mime, mime === 'image/png' ? undefined : quality);
+        if (!outBlob || outBlob.size === 0) return null;
+        if (options.op === 'compress' && outBlob.size >= bytes.byteLength) return null;
+
+        return { bytes: await outBlob.arrayBuffer(), newExt: plan.ext };
+    } finally {
+        drawable.release();
+    }
+}
+
+function normalizeExt(ext: string): string {
+    const lower = ext.toLowerCase();
+    return lower === 'jpeg' ? 'jpg' : lower;
+}
+
+/**
+ * Processes files one by one. Same-format results overwrite the original via
+ * vault.modifyBinary; format changes use fileManager.renameFile so internal
+ * links stay valid, then write the new bytes (and rename back on failure).
+ */
+export async function runBatch(
+    app: App,
+    files: TFile[],
+    options: BatchOptions,
+    onProgress?: (done: number, total: number) => void
+): Promise<BatchResult> {
+    const msg = getMessages();
+    const result: BatchResult = { ok: 0, skipped: 0, failed: 0, savedBytes: 0 };
+    const total = files.length;
+    const notice = total > 0 ? new Notice(msg.batchProgress(0, total), 0) : null;
+
+    try {
+        for (let i = 0; i < total; i++) {
+            const file = files[i];
+            notice?.setMessage(msg.batchProgress(i, total));
+            try {
+                if (!isBatchEligibleExt(file.extension) || !planBatchOutput(file.extension, options.op)) {
+                    result.skipped++;
+                } else {
+                    const input = await app.vault.readBinary(file);
+                    const out = await processImageBytes(input, file.extension, options);
+                    if (!out) {
+                        result.skipped++;
+                    } else {
+                        const sameExt = normalizeExt(file.extension) === out.newExt;
+                        if (sameExt) {
+                            await app.vault.modifyBinary(file, out.bytes);
+                            result.ok++;
+                            if (out.bytes.byteLength < input.byteLength) {
+                                result.savedBytes += input.byteLength - out.bytes.byteLength;
+                            }
+                        } else {
+                            const dir = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : '';
+                            const newPath = `${dir}${file.basename}.${out.newExt}`;
+                            const existing = app.vault.getAbstractFileByPath(newPath);
+                            if (existing && existing !== file) {
+                                result.skipped++;
+                            } else {
+                                const oldPath = file.path;
+                                await app.fileManager.renameFile(file, newPath);
+                                try {
+                                    await app.vault.modifyBinary(file, out.bytes);
+                                    result.ok++;
+                                    if (out.bytes.byteLength < input.byteLength) {
+                                        result.savedBytes += input.byteLength - out.bytes.byteLength;
+                                    }
+                                } catch (err) {
+                                    try {
+                                        await app.fileManager.renameFile(file, oldPath);
+                                    } catch {
+                                        // Best-effort rollback; the original error is reported below.
+                                    }
+                                    throw err;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {
+                result.failed++;
+            }
+            onProgress?.(i + 1, total);
+        }
+    } finally {
+        notice?.hide();
+    }
+    return result;
+}
+
+export function showBatchResult(result: BatchResult): void {
+    const msg = getMessages();
+    const saved = result.savedBytes > 0 ? formatBytesCompact(result.savedBytes) : '';
+    new Notice(msg.batchDone(result.ok, result.skipped, result.failed, saved), 6000);
+}
+
+export interface BatchModalOptions {
+    files?: TFile[];
+    defaultScope?: BatchScope;
+    noteFile?: TFile | null;
+}
+
+export class BatchProcessModal extends Modal {
+    private op: BatchOperation = 'compress';
+    private quality = 85;
+    private maxEdge = 1920;
+    private batchScope: BatchScope;
+
+    constructor(app: App, private options: BatchModalOptions = {}) {
+        super(app);
+        this.batchScope = options.defaultScope ?? 'note';
+    }
+
+    onOpen(): void {
+        const msg = getMessages();
+        this.titleEl.setText(msg.batchTitle);
+        const { contentEl } = this;
+
+        contentEl.createEl('p', { cls: 'flashview-modal-note', text: msg.batchEligibleNote });
+
+        new Setting(contentEl)
+            .setName(msg.batchOpLabel)
+            .addDropdown(dropdown => dropdown
+                .addOption('compress', msg.batchOpCompress)
+                .addOption('to-webp', msg.batchOpWebp)
+                .addOption('to-jpeg', msg.batchOpJpeg)
+                .addOption('to-png', msg.batchOpPng)
+                .addOption('resize', msg.batchOpResize)
+                .addOption('grayscale', msg.batchOpGrayscale)
+                .addOption('invert', msg.batchOpInvert)
+                .setValue(this.op)
+                .onChange(value => {
+                    this.op = value as BatchOperation;
+                }));
+
+        const qualitySetting = new Setting(contentEl)
+            .setName(msg.batchQualityLabel)
+            .setDesc(msg.batchQualityDesc(this.quality));
+        qualitySetting.addSlider(slider => slider
+            .setLimits(40, 100, 1)
+            .setValue(this.quality)
+            .setDynamicTooltip()
+            .onChange(value => {
+                this.quality = value;
+                qualitySetting.setDesc(msg.batchQualityDesc(value));
+            }));
+
+        new Setting(contentEl)
+            .setName(msg.batchMaxEdgeLabel)
+            .addText(text => {
+                text.inputEl.type = 'number';
+                text.inputEl.min = '16';
+                text.inputEl.max = '12000';
+                text.setValue(String(this.maxEdge))
+                    .onChange(value => {
+                        const parsed = Math.round(Number(value));
+                        this.maxEdge = Number.isFinite(parsed) && parsed > 0 ? Math.min(12000, parsed) : 0;
+                    });
+                text.inputEl.addClass('flashview-text-input');
+            });
+
+        if (this.options.files) {
+            contentEl.createEl('p', { cls: 'flashview-modal-note', text: msg.librarySelected(this.options.files.length) });
+        } else {
+            new Setting(contentEl)
+                .setName(msg.batchScopeLabel)
+                .addDropdown(dropdown => dropdown
+                    .addOption('note', msg.batchScopeNote)
+                    .addOption('folder', msg.batchScopeFolder)
+                    .addOption('vault', msg.batchScopeVault)
+                    .setValue(this.batchScope)
+                    .onChange(value => {
+                        this.batchScope = value as BatchScope;
+                    }));
+        }
+
+        const row = contentEl.createDiv({ cls: 'flashview-modal-buttons' });
+        const cancel = row.createEl('button', { text: msg.renameCancel });
+        cancel.addEventListener('click', () => this.close());
+        const start = row.createEl('button', { text: msg.batchStart, cls: 'mod-cta' });
+        start.addEventListener('click', () => {
+            const files = this.options.files ?? collectBatchFiles(this.app, this.batchScope, this.options.noteFile ?? null);
+            const options: BatchOptions = { op: this.op, quality: this.quality, maxEdge: this.maxEdge };
+            this.close();
+            if (files.length === 0) {
+                new Notice(msg.batchNoFiles);
+                return;
+            }
+            void runBatch(this.app, files, options).then(showBatchResult);
+        });
+    }
+
+    onClose(): void {
+        this.contentEl.empty();
+    }
+}

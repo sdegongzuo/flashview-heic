@@ -1,0 +1,481 @@
+import { App, ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { getMessages } from '../i18n';
+import { formatBytesCompact } from './batch-utils';
+import { confirmDialog } from './modals';
+import { findImageBacklinks } from './vault-actions';
+
+export const VIEW_TYPE_IMAGE_LIBRARY = 'flashview-image-library';
+
+const LIBRARY_IMAGE_EXTS = new Set([
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'ico', 'jfif', 'tif', 'tiff', 'heic', 'heif', 'hif'
+]);
+
+export type LibraryFilter = 'all' | 'unused';
+type LibrarySort = 'newest' | 'oldest' | 'largest' | 'name';
+
+export interface ImageLibraryHost {
+    app: App;
+    resolveThumb(file: TFile): Promise<string | null>;
+    openInLightbox(file: TFile): void;
+    openBatch(files: TFile[]): void;
+}
+
+export interface ImageLibraryPreset {
+    filter?: LibraryFilter;
+    query?: string;
+}
+
+const THUMB_CONCURRENCY = 2;
+
+export class ImageLibraryView extends ItemView {
+    private allFiles: TFile[] = [];
+    private shownFiles: TFile[] = [];
+    private unusedMap = new Map<string, boolean>();
+    private selected = new Set<string>();
+    private thumbCache = new Map<string, string>();
+    private query = '';
+    private filter: LibraryFilter = 'all';
+    private sort: LibrarySort = 'newest';
+    private refreshTimer: number | null = null;
+    private observer: IntersectionObserver | null = null;
+    private loadQueue: Array<{ file: TFile; imgBox: HTMLElement; token: number }> = [];
+    private activeLoads = 0;
+    private renderToken = 0;
+
+    private countEl: HTMLElement | null = null;
+    private selectedEl: HTMLElement | null = null;
+    private gridEl: HTMLElement | null = null;
+    private searchInput: HTMLInputElement | null = null;
+    private filterSelect: HTMLSelectElement | null = null;
+    private sortSelect: HTMLSelectElement | null = null;
+    private deleteBtn: HTMLButtonElement | null = null;
+    private batchBtn: HTMLButtonElement | null = null;
+    private selectAllBtn: HTMLButtonElement | null = null;
+    private clearBtn: HTMLButtonElement | null = null;
+    private bodyEl: HTMLElement | null = null;
+
+    constructor(leaf: WorkspaceLeaf, private host: ImageLibraryHost) {
+        super(leaf);
+    }
+
+    getViewType(): string {
+        return VIEW_TYPE_IMAGE_LIBRARY;
+    }
+
+    getDisplayText(): string {
+        return getMessages().libraryTitle;
+    }
+
+    getIcon(): string {
+        return 'images';
+    }
+
+    async onOpen(): Promise<void> {
+        this.buildUi();
+        const vault = this.host.app.vault;
+        this.registerEvent(vault.on('create', file => {
+            if (file instanceof TFile && this.isImageFile(file)) this.scheduleRefresh();
+        }));
+        this.registerEvent(vault.on('delete', file => {
+            if (file instanceof TFile && this.isImageFile(file)) {
+                this.selected.delete(file.path);
+                this.thumbCache.delete(file.path);
+                this.scheduleRefresh();
+            }
+        }));
+        this.registerEvent(vault.on('rename', (file, oldPath) => {
+            if (file instanceof TFile && this.isImageFile(file)) {
+                if (this.selected.delete(oldPath)) this.selected.add(file.path);
+                this.thumbCache.delete(oldPath);
+                this.scheduleRefresh();
+            }
+        }));
+        this.registerEvent(this.host.app.metadataCache.on('resolved', () => this.scheduleRefresh()));
+        this.refresh();
+    }
+
+    async onClose(): Promise<void> {
+        if (this.refreshTimer !== null) {
+            window.clearTimeout(this.refreshTimer);
+            this.refreshTimer = null;
+        }
+        this.teardownLoads();
+        this.contentEl.empty();
+    }
+
+    /** Applies a preset filter/query (used by the "clean up unused images" command). */
+    applyPreset(preset: ImageLibraryPreset): void {
+        if (preset.filter) this.filter = preset.filter;
+        if (preset.query !== undefined) this.query = preset.query;
+        if (this.filterSelect) this.filterSelect.value = this.filter;
+        if (this.searchInput) this.searchInput.value = this.query;
+        this.refresh();
+    }
+
+    private isImageFile(file: TFile): boolean {
+        return LIBRARY_IMAGE_EXTS.has(file.extension.toLowerCase());
+    }
+
+    private scheduleRefresh(): void {
+        if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+        this.refreshTimer = window.setTimeout(() => {
+            this.refreshTimer = null;
+            this.refresh();
+        }, 350);
+    }
+
+    private buildUi(): void {
+        const msg = getMessages();
+        const root = this.contentEl;
+        root.empty();
+        root.addClass('flashview-library');
+
+        const header = root.createDiv({ cls: 'flashview-library-header' });
+        const titleWrap = header.createDiv({ cls: 'flashview-library-title-wrap' });
+        titleWrap.createSpan({ cls: 'flashview-library-title', text: msg.libraryTitle });
+        this.countEl = titleWrap.createSpan({ cls: 'flashview-library-count' });
+        this.selectedEl = header.createSpan({ cls: 'flashview-library-selected' });
+
+        const toolbar = root.createDiv({ cls: 'flashview-library-toolbar' });
+
+        const searchWrap = toolbar.createDiv({ cls: 'flashview-library-search' });
+        setIcon(searchWrap.createSpan({ cls: 'flashview-library-search-icon' }), 'search');
+        const searchInput = searchWrap.createEl('input', {
+            cls: 'flashview-library-search-input',
+            attr: {
+                type: 'search',
+                placeholder: msg.librarySearchPlaceholder,
+                'aria-label': msg.librarySearchPlaceholder
+            }
+        });
+        searchInput.value = this.query;
+        searchInput.addEventListener('input', () => {
+            this.query = searchInput.value;
+            this.render();
+        });
+        this.searchInput = searchInput;
+
+        const filterSelect = toolbar.createEl('select', {
+            cls: 'dropdown flashview-library-select',
+            attr: { 'aria-label': msg.libraryFilterAll }
+        });
+        filterSelect.createEl('option', { text: msg.libraryFilterAll, value: 'all' });
+        filterSelect.createEl('option', { text: msg.libraryFilterUnused, value: 'unused' });
+        filterSelect.value = this.filter;
+        filterSelect.addEventListener('change', () => {
+            this.filter = filterSelect.value === 'unused' ? 'unused' : 'all';
+            this.render();
+        });
+        this.filterSelect = filterSelect;
+
+        const sortSelect = toolbar.createEl('select', {
+            cls: 'dropdown flashview-library-select',
+            attr: { 'aria-label': msg.librarySortName }
+        });
+        sortSelect.createEl('option', { text: msg.librarySortNewest, value: 'newest' });
+        sortSelect.createEl('option', { text: msg.librarySortOldest, value: 'oldest' });
+        sortSelect.createEl('option', { text: msg.librarySortLargest, value: 'largest' });
+        sortSelect.createEl('option', { text: msg.librarySortName, value: 'name' });
+        sortSelect.value = this.sort;
+        sortSelect.addEventListener('change', () => {
+            const value = sortSelect.value;
+            this.sort = value === 'oldest' || value === 'largest' || value === 'name' ? value : 'newest';
+            this.render();
+        });
+        this.sortSelect = sortSelect;
+
+        const actions = toolbar.createDiv({ cls: 'flashview-library-actions' });
+
+        const refreshBtn = this.iconButton(actions, 'refresh-cw', msg.libraryRefresh, () => this.refresh());
+        refreshBtn.addClass('flashview-library-icon-btn');
+
+        this.selectAllBtn = actions.createEl('button', { cls: 'flashview-library-btn', text: msg.librarySelectAll, attr: { type: 'button' } });
+        this.selectAllBtn.addEventListener('click', () => {
+            for (const file of this.shownFiles) this.selected.add(file.path);
+            this.updateSelectionState();
+            this.syncTileSelection();
+        });
+
+        this.clearBtn = actions.createEl('button', { cls: 'flashview-library-btn', text: msg.libraryClearSelection, attr: { type: 'button' } });
+        this.clearBtn.addEventListener('click', () => {
+            this.selected.clear();
+            this.updateSelectionState();
+            this.syncTileSelection();
+        });
+
+        this.batchBtn = actions.createEl('button', { cls: 'flashview-library-btn mod-cta', text: msg.libraryBatchSelected, attr: { type: 'button' } });
+        this.batchBtn.addEventListener('click', () => {
+            const files = this.selectedFiles();
+            if (files.length === 0) return;
+            this.host.openBatch(files);
+        });
+
+        this.deleteBtn = actions.createEl('button', { cls: 'flashview-library-btn mod-warning', text: msg.libraryDeleteSelected, attr: { type: 'button' } });
+        this.deleteBtn.addEventListener('click', () => { void this.deleteSelected(); });
+
+        this.bodyEl = root.createDiv({ cls: 'flashview-library-body' });
+    }
+
+    private iconButton(parent: HTMLElement, icon: string, label: string, onClick: () => void): HTMLButtonElement {
+        const btn = parent.createEl('button', {
+            cls: 'clickable-icon flashview-library-icon-btn',
+            attr: { type: 'button', 'aria-label': label, title: label }
+        });
+        setIcon(btn, icon);
+        btn.addEventListener('click', onClick);
+        return btn;
+    }
+
+    private refresh(): void {
+        if (!this.bodyEl) return;
+        const vault = this.host.app.vault;
+        this.allFiles = vault.getFiles().filter(f => this.isImageFile(f));
+        this.unusedMap.clear();
+        for (const file of this.allFiles) {
+            this.unusedMap.set(file.path, findImageBacklinks(this.host.app, file).length === 0);
+        }
+        const validPaths = new Set(this.allFiles.map(f => f.path));
+        for (const path of [...this.selected]) {
+            if (!validPaths.has(path)) this.selected.delete(path);
+        }
+        for (const path of [...this.thumbCache.keys()]) {
+            if (!validPaths.has(path)) this.thumbCache.delete(path);
+        }
+        this.render();
+    }
+
+    private computeShown(): TFile[] {
+        const query = this.query.trim().toLowerCase();
+        const list = this.allFiles.filter(file => {
+            if (this.filter === 'unused' && !this.unusedMap.get(file.path)) return false;
+            if (query && !file.path.toLowerCase().includes(query)) return false;
+            return true;
+        });
+        const byName = (a: TFile, b: TFile) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        switch (this.sort) {
+            case 'oldest':
+                list.sort((a, b) => (a.stat.mtime - b.stat.mtime) || byName(a, b));
+                break;
+            case 'largest':
+                list.sort((a, b) => (b.stat.size - a.stat.size) || byName(a, b));
+                break;
+            case 'name':
+                list.sort(byName);
+                break;
+            default:
+                list.sort((a, b) => (b.stat.mtime - a.stat.mtime) || byName(a, b));
+                break;
+        }
+        return list;
+    }
+
+    private render(): void {
+        if (!this.bodyEl) return;
+        const msg = getMessages();
+        this.renderToken++;
+        this.teardownLoads();
+        this.shownFiles = this.computeShown();
+
+        const totalSize = this.shownFiles.reduce((sum, f) => sum + (f.stat.size || 0), 0);
+        this.countEl?.setText(`${msg.libraryCount(this.shownFiles.length, this.allFiles.length)} · ${formatBytesCompact(totalSize)}`);
+        this.updateSelectionState();
+
+        const body = this.bodyEl;
+        body.empty();
+
+        if (this.shownFiles.length === 0) {
+            body.createDiv({ cls: 'flashview-library-empty', text: msg.libraryEmpty });
+            return;
+        }
+
+        const grid = body.createDiv({ cls: 'flashview-library-grid' });
+        this.gridEl = grid;
+        const token = this.renderToken;
+        const pending = new Map<Element, { file: TFile; imgBox: HTMLElement }>();
+
+        for (const file of this.shownFiles) {
+            const isSelected = this.selected.has(file.path);
+            const tile = grid.createDiv({
+                cls: `flashview-library-tile${isSelected ? ' is-selected' : ''}`,
+                attr: { 'data-path': file.path }
+            });
+
+            const check = tile.createEl('input', {
+                cls: 'flashview-library-check',
+                attr: { type: 'checkbox', 'aria-label': file.name }
+            });
+            check.checked = isSelected;
+            check.addEventListener('click', event => event.stopPropagation());
+            check.addEventListener('change', () => {
+                if (check.checked) this.selected.add(file.path);
+                else this.selected.delete(file.path);
+                tile.toggleClass('is-selected', check.checked);
+                this.updateSelectionState();
+            });
+
+            const thumbBox = tile.createEl('button', {
+                cls: 'flashview-library-thumb',
+                attr: { type: 'button', title: file.name, 'aria-label': file.name }
+            });
+            thumbBox.addEventListener('click', () => this.host.openInLightbox(file));
+
+            const cached = this.thumbCache.get(file.path);
+            if (cached) {
+                this.mountThumb(thumbBox, cached, file.name);
+            } else {
+                thumbBox.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
+                pending.set(thumbBox, { file, imgBox: thumbBox });
+            }
+
+            if (this.unusedMap.get(file.path)) {
+                tile.createSpan({ cls: 'flashview-library-badge', text: msg.libraryUnusedBadge });
+            }
+
+            const caption = tile.createDiv({ cls: 'flashview-library-caption' });
+            caption.createSpan({ cls: 'flashview-library-name', text: file.name, attr: { title: file.path } });
+            caption.createSpan({ cls: 'flashview-library-meta', text: `${file.extension.toUpperCase()} · ${formatBytesCompact(file.stat.size)}` });
+        }
+
+        if (pending.size === 0) return;
+        if (typeof IntersectionObserver === 'undefined') {
+            for (const data of pending.values()) this.enqueueThumb(data.file, data.imgBox, token);
+            return;
+        }
+
+        const root = this.bodyEl;
+        this.observer = new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const data = pending.get(entry.target);
+                if (!data) continue;
+                pending.delete(entry.target);
+                this.observer?.unobserve(entry.target);
+                this.enqueueThumb(data.file, data.imgBox, token);
+            }
+        }, { root, rootMargin: '320px 0px' });
+
+        for (const el of pending.keys()) this.observer.observe(el);
+    }
+
+    private enqueueThumb(file: TFile, imgBox: HTMLElement, token: number): void {
+        this.loadQueue.push({ file, imgBox, token });
+        this.pumpThumbs();
+    }
+
+    private pumpThumbs(): void {
+        while (this.activeLoads < THUMB_CONCURRENCY && this.loadQueue.length > 0) {
+            const job = this.loadQueue.shift();
+            if (!job) return;
+            if (job.token !== this.renderToken) continue;
+            const cached = this.thumbCache.get(job.file.path);
+            if (cached) {
+                this.mountThumb(job.imgBox, cached, job.file.name);
+                continue;
+            }
+            this.activeLoads++;
+            void this.host.resolveThumb(job.file)
+                .then(url => {
+                    if (!url) return;
+                    this.thumbCache.set(job.file.path, url);
+                    if (job.token === this.renderToken && job.imgBox.isConnected) {
+                        this.mountThumb(job.imgBox, url, job.file.name);
+                    }
+                })
+                .catch(() => {
+                    // Leave the placeholder in place when a thumbnail cannot be generated.
+                })
+                .finally(() => {
+                    this.activeLoads--;
+                    this.pumpThumbs();
+                });
+        }
+    }
+
+    private mountThumb(box: HTMLElement, src: string, alt: string): void {
+        box.empty();
+        const img = box.createEl('img', {
+            cls: 'flashview-library-thumb-img',
+            attr: { src, alt, loading: 'lazy', decoding: 'async' }
+        });
+        img.draggable = false;
+    }
+
+    private teardownLoads(): void {
+        this.observer?.disconnect();
+        this.observer = null;
+        this.loadQueue = [];
+    }
+
+    private selectedFiles(): TFile[] {
+        const byPath = new Map(this.allFiles.map(f => [f.path, f]));
+        const files: TFile[] = [];
+        for (const path of this.selected) {
+            const file = byPath.get(path);
+            if (file) files.push(file);
+        }
+        return files;
+    }
+
+    private updateSelectionState(): void {
+        const count = this.selected.size;
+        const shownSelected = this.shownFiles.filter(f => this.selected.has(f.path)).length;
+        this.selectedEl?.setText(count > 0 ? getMessages().librarySelected(count) : '');
+        this.selectedEl?.toggleClass('is-visible', count > 0);
+        if (this.deleteBtn) {
+            this.deleteBtn.disabled = count === 0;
+            this.deleteBtn.toggleClass('is-hidden', count === 0);
+        }
+        if (this.batchBtn) {
+            this.batchBtn.disabled = count === 0;
+            this.batchBtn.toggleClass('is-hidden', count === 0);
+        }
+        if (this.clearBtn) {
+            this.clearBtn.disabled = count === 0;
+            this.clearBtn.toggleClass('is-hidden', count === 0);
+        }
+        if (this.selectAllBtn) {
+            this.selectAllBtn.disabled = this.shownFiles.length === 0 || shownSelected === this.shownFiles.length;
+            this.selectAllBtn.toggleClass('is-hidden', this.shownFiles.length === 0);
+        }
+    }
+
+    private syncTileSelection(): void {
+        this.gridEl?.querySelectorAll('.flashview-library-tile').forEach(el => {
+            if (!el.instanceOf(HTMLElement)) return;
+            const path = el.getAttribute('data-path') ?? '';
+            const isSelected = this.selected.has(path);
+            el.toggleClass('is-selected', isSelected);
+            const check = el.querySelector('input.flashview-library-check');
+            if (check && check.instanceOf(HTMLInputElement)) check.checked = isSelected;
+        });
+    }
+
+    private async deleteSelected(): Promise<void> {
+        const msg = getMessages();
+        const files = this.selectedFiles();
+        if (files.length === 0) return;
+        const confirmed = await confirmDialog(this.host.app, {
+            title: msg.trashConfirmTitle,
+            body: msg.libraryConfirmDeleteBody(files.length),
+            confirmText: msg.trashConfirmBtn,
+            danger: true
+        });
+        if (!confirmed) return;
+
+        let trashed = 0;
+        let failed = 0;
+        for (const file of files) {
+            try {
+                await this.host.app.fileManager.trashFile(file);
+                trashed++;
+                this.selected.delete(file.path);
+                this.thumbCache.delete(file.path);
+            } catch {
+                failed++;
+            }
+        }
+        if (trashed > 0) new Notice(msg.libraryMovedToTrash(trashed), 4000);
+        if (failed > 0) new Notice(msg.libraryTrashFailed(failed), 5000);
+        this.refresh();
+    }
+}

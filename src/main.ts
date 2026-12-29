@@ -1,4 +1,4 @@
-import { FileView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
+import { Editor, FileView, MarkdownFileInfo, MarkdownView, Menu, Notice, Platform, Plugin, TAbstractFile, TFile, WorkspaceLeaf } from 'obsidian';
 import {
     ExifJpegPreview,
     HeicColorSpace,
@@ -22,8 +22,23 @@ import {
 import {
     collectFolderGallery,
     collectVaultGallery,
-    GalleryScope
+    GalleryScope,
+    renameVaultImage,
+    trashVaultImage
 } from './features/vault-actions';
+import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
+import { BatchProcessModal, BatchScope } from './features/batch-process';
+import { clampEmbedWidth, readEmbedWidth, updateEmbedWidthInEditor } from './features/embed-width';
+import {
+    ImageLibraryHost,
+    ImageLibraryPreset,
+    ImageLibraryView,
+    VIEW_TYPE_IMAGE_LIBRARY
+} from './features/image-library';
+import { ImagePasteHandler } from './features/image-paste';
+import { confirmDialog, promptText } from './features/modals';
+import { arrayBufferToBase64 } from './features/note-image-utils';
+import { importNoteImages } from './features/note-images';
 import {
     BackgroundMode,
     DEFAULT_SETTINGS,
@@ -1024,6 +1039,40 @@ interface ActiveDecodeJob {
     promise: Promise<DecodedEntry>;
 }
 
+interface ResizeDragState {
+    embed: HTMLElement;
+    editor: Editor;
+    file: TFile;
+    startX: number;
+    startWidth: number;
+    naturalWidth: number;
+    width: number;
+    lineHint: number | undefined;
+    moved: boolean;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    jfif: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    bmp: 'image/bmp',
+    svg: 'image/svg+xml',
+    avif: 'image/avif',
+    ico: 'image/x-icon',
+    tif: 'image/tiff',
+    tiff: 'image/tiff',
+    heic: 'image/heic',
+    heif: 'image/heif',
+    hif: 'image/heif'
+};
+
+function mimeForImageExtension(ext: string): string {
+    return IMAGE_MIME_BY_EXT[ext.replace(/^\.+/, '').toLowerCase()] ?? 'application/octet-stream';
+}
+
 export default class FlashViewHeicPlugin extends Plugin {
     settings!: FlashViewSettings;
 
@@ -1042,6 +1091,13 @@ export default class FlashViewHeicPlugin extends Plugin {
     private suppressStdClickUntil = 0;
     private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
     private readonly MIN_CACHE_ENTRIES = 4;
+
+    private pasteHandler: ImagePasteHandler | null = null;
+    private libraryHost: ImageLibraryHost | null = null;
+    private lastContextTarget: EventTarget | null = null;
+    private resizeDrag: ResizeDragState | null = null;
+    private resizeCleanup: (() => void) | null = null;
+    private hoveredResizeEmbed: HTMLElement | null = null;
 
     private intersectionObserver: IntersectionObserver | null = null;
     private observedMap = new WeakMap<Element, ObservedEmbed>();
@@ -1088,6 +1144,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         // file explorer clicks, [[links]], hover Page Preview, and Canvas file nodes.
         this.registerView(VIEW_TYPE_HEIC, leaf => new HeicFileView(leaf, this));
         this.registerExtensions(['heic', 'heif'], VIEW_TYPE_HEIC);
+        this.registerImageTools();
 
         // 1. Single shared IntersectionObserver with 1-screen-ahead prefetch margin.
         this.intersectionObserver = new IntersectionObserver(
@@ -1229,6 +1286,16 @@ export default class FlashViewHeicPlugin extends Plugin {
         this.heicByPath.clear();
         this.heicByName.clear();
         this.heicIndexBuilt = false;
+
+        this.resizeCleanup?.();
+        this.resizeCleanup = null;
+        this.resizeDrag = null;
+        this.hoveredResizeEmbed?.removeClass('heic-resize-hover');
+        this.hoveredResizeEmbed = null;
+        activeDocument.body.removeClass('heic-resize-active');
+        this.pasteHandler = null;
+        this.libraryHost = null;
+        this.lastContextTarget = null;
     }
 
     async loadSettings() {
@@ -1296,6 +1363,12 @@ export default class FlashViewHeicPlugin extends Plugin {
                 if (child.hasClass('heic-own')) return;
                 if (child.hasClass('heic-hidden')) return;
                 child.addClass('heic-hidden');
+            });
+        }
+
+        if (this.settings.autoInvertWhiteInDark) {
+            root.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
+                if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
             });
         }
     }
@@ -2295,7 +2368,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
 
         this.applySize(embed, canvas);
-        setInvert(canvas, this.settings.invertColors);
+        this.applyHeicInvert(canvas);
 
         if (!canvas.getAttribute('data-heic-lightbox-bound')) {
             canvas.setAttribute('data-heic-lightbox-bound', '1');
@@ -2342,7 +2415,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
 
         this.applySize(embed, canvas);
-        setInvert(canvas, this.settings.invertColors);
+        this.applyHeicInvert(canvas);
         if (attachImmediately) {
             setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
         }
@@ -3409,11 +3482,12 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private showCachedImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string) {
         const img = embed.createEl('img', { cls: 'heic-own heic-image', attr: { alt: src, decoding: 'async' } });
+        img.addEventListener('load', () => this.applyHeicInvert(img));
         img.src = entry.url;
 
         this.applySize(embed, img);
 
-        setInvert(img, this.settings.invertColors);
+        this.applyHeicInvert(img);
         setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
 
         this.bindLightboxTrigger(img, () => this.openLightboxForHeic(embed, file, entry));
@@ -3428,13 +3502,619 @@ export default class FlashViewHeicPlugin extends Plugin {
         });
     }
 
+    private applyHeicInvert(el: HTMLElement): void {
+        let invert = this.settings.invertColors;
+        if (!invert && this.settings.autoInvertWhiteInDark && isDarkTheme(activeDocument)) {
+            const img = el.instanceOf(HTMLImageElement) ? el : null;
+            const canvas = el.instanceOf(HTMLCanvasElement) ? el : null;
+            const width = img ? img.naturalWidth : (canvas?.width ?? 0);
+            const height = img ? img.naturalHeight : (canvas?.height ?? 0);
+            if (width > 0 && height > 0 && isMostlyLightSource(el as CanvasImageSource, width, height, activeDocument)) {
+                invert = true;
+            }
+        }
+        setInvert(el, invert);
+    }
+
+    private applyStandardAutoInvert(img: HTMLImageElement): void {
+        if (img.closest('.heic-lightbox') || img.classList.contains('heic-image')) return;
+        if (!this.settings.autoInvertWhiteInDark) {
+            img.removeClass('heic-auto-invert');
+            return;
+        }
+        if (!img.complete) {
+            if (!img.hasAttribute('data-heic-auto-invert-pending')) {
+                img.setAttribute('data-heic-auto-invert-pending', '1');
+                img.addEventListener('load', () => {
+                    img.removeAttribute('data-heic-auto-invert-pending');
+                    this.applyStandardAutoInvert(img);
+                }, { once: true });
+            }
+            return;
+        }
+        let invert = false;
+        if (isDarkTheme(activeDocument) && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            invert = isMostlyLightSource(img, img.naturalWidth, img.naturalHeight, activeDocument);
+        }
+        img.toggleClass('heic-auto-invert', invert);
+    }
+
     private refreshRenderedImages() {
         activeDocument.querySelectorAll('.heic-image').forEach(el => {
-            if (el.instanceOf(HTMLElement)) setInvert(el, this.settings.invertColors);
+            if (el.instanceOf(HTMLElement)) this.applyHeicInvert(el);
             const embed = el.closest('.internal-embed');
             if (embed && embed.instanceOf(HTMLElement)) {
                 setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
             }
         });
+        if (this.settings.autoInvertWhiteInDark) {
+            activeDocument.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
+                if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
+            });
+        }
+    }
+
+    /* ---- Image tools: menus, width resize, library, batch, import -------- */
+
+    private registerImageTools(): void {
+        const msg = getMessages();
+
+        // 1. Paste / drop naming and optional conversion
+        this.pasteHandler = new ImagePasteHandler({ app: this.app, getSettings: () => this.settings });
+        this.registerEvent(this.app.workspace.on('editor-paste', (evt, editor, info) => {
+            void this.pasteHandler?.handlePaste(evt, editor, info);
+        }));
+        this.registerEvent(this.app.workspace.on('editor-drop', (evt, editor, info) => {
+            void this.pasteHandler?.handleDrop(evt, editor, info);
+        }));
+
+        // 2. Image library view + commands
+        const libraryHost: ImageLibraryHost = {
+            app: this.app,
+            resolveThumb: file => this.resolveLibraryThumb(file),
+            openInLightbox: file => this.openLibraryLightbox(file),
+            openBatch: files => { new BatchProcessModal(this.app, { files }).open(); }
+        };
+        this.libraryHost = libraryHost;
+        this.registerView(VIEW_TYPE_IMAGE_LIBRARY, leaf => new ImageLibraryView(leaf, libraryHost));
+        this.addRibbonIcon('images', msg.libraryTitle, () => { void this.openImageLibrary(); });
+        this.addCommand({
+            id: 'open-image-library',
+            name: msg.cmdOpenLibrary,
+            callback: () => { void this.openImageLibrary(); }
+        });
+        this.addCommand({
+            id: 'clean-unused-images',
+            name: msg.cmdCleanUnused,
+            callback: () => { void this.openImageLibrary({ filter: 'unused' }); }
+        });
+        this.addCommand({
+            id: 'batch-process-images',
+            name: msg.cmdBatchImages,
+            callback: () => { this.openBatchModal({ defaultScope: 'note' }); }
+        });
+        this.addCommand({
+            id: 'import-note-images',
+            name: msg.cmdImportNoteImages,
+            callback: () => { void this.importCurrentNoteImages(); }
+        });
+
+        // 3. Context menus
+        this.registerDomEvent(activeDocument, 'contextmenu', event => {
+            this.lastContextTarget = event.target;
+        }, true);
+        this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, info) => {
+            this.populateEditorImageMenu(menu, editor, info);
+        }));
+        this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+            this.populateFileImageMenu(menu, file);
+        }));
+
+        // 4. Non-destructive display width: Alt+wheel and right-edge drag
+        this.registerDomEvent(activeDocument, 'wheel', event => this.handleEmbedWheel(event), { passive: false, capture: true });
+        this.registerDomEvent(activeDocument, 'pointermove', event => this.handleEmbedResizeHover(event), true);
+        this.registerDomEvent(activeDocument, 'pointerdown', event => this.handleEmbedResizePointerDown(event), true);
+
+        // 5. Dark-mode auto invert re-evaluation on theme switch
+        this.registerEvent(this.app.workspace.on('css-change', () => {
+            if (this.settings.autoInvertWhiteInDark) this.refreshRenderedImages();
+        }));
+    }
+
+    private findMarkdownViewForElement(el: HTMLElement): MarkdownView | null {
+        let found: MarkdownView | null = null;
+        this.app.workspace.iterateAllLeaves(leaf => {
+            if (found) return;
+            const view = leaf.view;
+            if (view instanceof MarkdownView && view.containerEl.contains(el)) {
+                found = view;
+            }
+        });
+        return found;
+    }
+
+    private resolveFileForEmbedElement(embed: HTMLElement, sourcePath?: string): TFile | null {
+        const rawSrc = embed.getAttribute('src');
+        if (rawSrc) {
+            const resolved = this.resolveImageFile(rawSrc.split('|')[0].trim(), sourcePath);
+            if (resolved) return resolved;
+        }
+        const img = embed.querySelector('img');
+        if (img instanceof HTMLImageElement && !img.classList.contains('heic-image')) {
+            return this.resolveFileFromImg(img, sourcePath);
+        }
+        return null;
+    }
+
+    private getEmbedNaturalWidth(embed: HTMLElement): number {
+        const img = embed.querySelector('.heic-image');
+        if (img instanceof HTMLImageElement && img.naturalWidth > 0) return img.naturalWidth;
+        if (img instanceof HTMLCanvasElement && img.width > 0) return img.width;
+        const standard = embed.querySelector('img');
+        if (standard instanceof HTMLImageElement && standard.naturalWidth > 0) return standard.naturalWidth;
+        const w = Number(embed.getAttribute('width'));
+        return Number.isFinite(w) && w > 0 ? w : 0;
+    }
+
+    private getEmbedCurrentWidth(embed: HTMLElement): number {
+        const size = readEmbedSize(embed);
+        if (size.width && size.width > 0) return size.width;
+        const rect = embed.getBoundingClientRect();
+        if (rect.width > 0) return Math.round(rect.width);
+        return 300;
+    }
+
+    private applyEmbedWidthToEditor(editor: Editor, file: TFile, width: number | null, lineHint: number | undefined, notify: boolean): void {
+        const outcome = updateEmbedWidthInEditor(editor, { path: file.path, name: file.name }, width, lineHint);
+        if (!notify) return;
+        const msg = getMessages();
+        if (outcome === 'not-found') {
+            new Notice(msg.noticeWidthFailed);
+        } else if (outcome === 'updated') {
+            new Notice(width === null ? msg.noticeWidthReset : msg.noticeWidthUpdated(width));
+        }
+    }
+
+    private handleEmbedWheel(event: WheelEvent): void {
+        if (!event.altKey || event.deltaY === 0) return;
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        if (target.closest('.heic-lightbox, .modal-container, .flashview-library')) return;
+        const embed = target.closest('.internal-embed');
+        if (!(embed instanceof HTMLElement)) return;
+        if (!embed.querySelector('img, canvas')) return;
+        const view = this.findMarkdownViewForElement(embed);
+        if (!view || !view.file) return;
+        const file = this.resolveFileForEmbedElement(embed, view.file.path);
+        if (!file || !this.isAnyImagePath(file.path)) return;
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const natural = this.getEmbedNaturalWidth(embed);
+        const current = this.getEmbedCurrentWidth(embed);
+        const baseWidth = current > 0 ? current : (natural > 0 ? natural : 300);
+        const step = event.deltaY < 0 ? 1 : -1;
+        const delta = Math.max(10, Math.round(baseWidth * 0.1));
+        const next = clampEmbedWidth(baseWidth + step * delta);
+        if (next === baseWidth) return;
+        const width = natural > 0 && next === natural ? null : next;
+        this.applyEmbedWidthToEditor(view.editor, file, width, view.editor.getCursor().line, false);
+    }
+
+    private handleEmbedResizeHover(event: PointerEvent): void {
+        if (this.resizeDrag || event.pointerType === 'touch') return;
+        let next: HTMLElement | null = null;
+        const target = event.target;
+        if (target instanceof Element && !target.closest('.heic-lightbox, .modal-container, .flashview-library')) {
+            const embed = target.closest('.internal-embed');
+            if (embed instanceof HTMLElement && embed.querySelector('img, canvas')) {
+                const rect = embed.getBoundingClientRect();
+                if (
+                    rect.width > 0 &&
+                    Math.abs(event.clientX - rect.right) <= 14 &&
+                    event.clientY >= rect.top &&
+                    event.clientY <= rect.bottom
+                ) {
+                    next = embed;
+                }
+            }
+        }
+        if (next !== this.hoveredResizeEmbed) {
+            this.hoveredResizeEmbed?.removeClass('heic-resize-hover');
+            next?.addClass('heic-resize-hover');
+            this.hoveredResizeEmbed = next;
+        }
+    }
+
+    private handleEmbedResizePointerDown(event: PointerEvent): void {
+        if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const target = event.target;
+        if (!(target instanceof Element) || target.closest('.heic-lightbox, .modal-container, .flashview-library')) return;
+        const embed = target.closest('.internal-embed');
+        if (!(embed instanceof HTMLElement)) return;
+        if (!embed.querySelector('img, canvas')) return;
+        const rect = embed.getBoundingClientRect();
+        if (rect.width <= 0 || Math.abs(event.clientX - rect.right) > 14) return;
+
+        const view = this.findMarkdownViewForElement(embed);
+        if (!view || !view.file) return;
+        const file = this.resolveFileForEmbedElement(embed, view.file.path);
+        if (!file || !this.isAnyImagePath(file.path)) return;
+
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        this.stdPointerDown = null;
+
+        const startWidth = Math.round(rect.width);
+        this.resizeDrag = {
+            embed,
+            editor: view.editor,
+            file,
+            startX: event.clientX,
+            startWidth,
+            naturalWidth: this.getEmbedNaturalWidth(embed),
+            width: startWidth,
+            lineHint: view.editor.getCursor().line,
+            moved: false
+        };
+        embed.addClass('heic-resizing');
+        activeDocument.body.addClass('heic-resize-active');
+
+        const onMove = (ev: PointerEvent) => this.handleEmbedResizePointerMove(ev);
+        const onEnd = (ev: PointerEvent) => this.finishEmbedResize(ev);
+        activeDocument.addEventListener('pointermove', onMove, true);
+        activeDocument.addEventListener('pointerup', onEnd, true);
+        activeDocument.addEventListener('pointercancel', onEnd, true);
+        this.resizeCleanup = () => {
+            activeDocument.removeEventListener('pointermove', onMove, true);
+            activeDocument.removeEventListener('pointerup', onEnd, true);
+            activeDocument.removeEventListener('pointercancel', onEnd, true);
+            this.cancelEmbedResize();
+        };
+    }
+
+    private handleEmbedResizePointerMove(event: PointerEvent): void {
+        const drag = this.resizeDrag;
+        if (!drag) return;
+        const dx = event.clientX - drag.startX;
+        if (!drag.moved && Math.abs(dx) < 3) return;
+        drag.moved = true;
+        event.preventDefault();
+        const next = clampEmbedWidth(drag.startWidth + dx);
+        if (next === drag.width) return;
+        drag.width = next;
+
+        const heicVisual = drag.embed.querySelector('.heic-image');
+        const standardVisual = drag.embed.querySelector('img:not(.heic-image), canvas:not(.heic-image)');
+        if (heicVisual instanceof HTMLElement) {
+            heicVisual.setCssProps({ '--heic-img-w': `${next}px` });
+        }
+        if (standardVisual instanceof HTMLElement) {
+            standardVisual.setCssProps({ '--heic-drag-w': `${next}px` });
+            standardVisual.addClass('heic-resize-target');
+        }
+        drag.embed.setAttribute('width', String(next));
+    }
+
+    private finishEmbedResize(event: PointerEvent): void {
+        const drag = this.resizeDrag;
+        const cleanup = this.resizeCleanup;
+        this.resizeCleanup = null;
+        this.resizeDrag = null;
+        cleanup?.();
+        if (!drag) return;
+        drag.embed.removeClass('heic-resizing');
+        activeDocument.body.removeClass('heic-resize-active');
+        if (!drag.moved) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.suppressStdClickUntil = Date.now() + 400;
+        let width: number | null = clampEmbedWidth(drag.width);
+        if (drag.naturalWidth > 0 && Math.abs(width - drag.naturalWidth) <= Math.max(2, Math.round(drag.naturalWidth * 0.01))) {
+            width = null;
+        }
+        this.applyEmbedWidthToEditor(drag.editor, drag.file, width, drag.lineHint, true);
+    }
+
+    private cancelEmbedResize(): void {
+        const drag = this.resizeDrag;
+        this.resizeDrag = null;
+        if (!drag) return;
+        drag.embed.removeClass('heic-resizing');
+        activeDocument.body.removeClass('heic-resize-active');
+    }
+
+    private resolveImageFileAtCursor(editor: Editor, sourcePath?: string): TFile | null {
+        const line = editor.getLine(editor.getCursor().line) ?? '';
+        const wiki = /!\[\[([^\]\n]+)\]\]/.exec(line);
+        if (wiki) {
+            const target = wiki[1].split('|')[0].trim().split('#')[0];
+            const resolved = this.resolveImageFile(target, sourcePath);
+            if (resolved && this.isAnyImagePath(resolved.path)) return resolved;
+        }
+        const md = /!\[[^\]\n]*\]\(([^)\n]+)\)/.exec(line);
+        if (md) {
+            let dest = md[1].trim();
+            if (dest.startsWith('<')) {
+                const close = dest.indexOf('>');
+                if (close > 1) dest = dest.slice(1, close);
+            } else {
+                const ws = dest.search(/\s/);
+                if (ws > 0) dest = dest.slice(0, ws);
+            }
+            const resolved = this.resolveImageFile(dest, sourcePath);
+            if (resolved && this.isAnyImagePath(resolved.path)) return resolved;
+        }
+        return null;
+    }
+
+    private populateEditorImageMenu(menu: Menu, editor: Editor, info: MarkdownView | MarkdownFileInfo): void {
+        const msg = getMessages();
+        const sourcePath = info?.file?.path;
+        const target = this.lastContextTarget;
+        let embed: HTMLElement | null = null;
+        let img: HTMLImageElement | null = null;
+        if (target instanceof Element) {
+            const embedEl = target.closest('.internal-embed');
+            if (embedEl instanceof HTMLElement) embed = embedEl;
+            const imgEl = target.closest('img');
+            if (imgEl instanceof HTMLImageElement && !imgEl.classList.contains('heic-image')) img = imgEl;
+        }
+
+        let file: TFile | null = null;
+        if (embed) file = this.resolveFileForEmbedElement(embed, sourcePath);
+        if (!file && img) file = this.resolveFileFromImg(img, sourcePath);
+        if (!file) file = this.resolveImageFileAtCursor(editor, sourcePath);
+
+        const noteFile: TFile | null = info?.file ?? this.app.workspace.getActiveFile();
+
+        if (file && this.isAnyImagePath(file.path)) {
+            const imageFile = file;
+            const cursorLine = editor.getCursor().line;
+            const lineText = editor.getLine(cursorLine) ?? '';
+            const current = readEmbedWidth(lineText, { path: imageFile.path, name: imageFile.name });
+            const naturalWidth = embed ? this.getEmbedNaturalWidth(embed) : 0;
+
+            menu.addItem(item => item
+                .setTitle(msg.menuOpenInLightbox)
+                .setIcon('image')
+                .onClick(() => this.openLightboxForMenuFile(imageFile)));
+            menu.addSeparator();
+
+            if (naturalWidth > 0) {
+                for (const pct of [25, 50, 100, 200]) {
+                    const px = clampEmbedWidth(Math.round(naturalWidth * pct / 100));
+                    menu.addItem(item => item
+                        .setTitle(msg.menuWidthPercent(pct))
+                        .setChecked(current.matched && current.width === px)
+                        .onClick(() => this.applyEmbedWidthToEditor(editor, imageFile, px, cursorLine, true)));
+                }
+            }
+            menu.addItem(item => item
+                .setTitle(msg.menuWidthReset)
+                .setChecked(current.matched && current.width === null)
+                .onClick(() => this.applyEmbedWidthToEditor(editor, imageFile, null, cursorLine, true)));
+            menu.addItem(item => item
+                .setTitle(msg.menuWidthCustom)
+                .onClick(() => {
+                    void this.promptCustomWidth(editor, imageFile, current.width ?? (naturalWidth > 0 ? naturalWidth : undefined), cursorLine);
+                }));
+            menu.addSeparator();
+            menu.addItem(item => item
+                .setTitle(msg.menuCopyPath)
+                .setIcon('copy')
+                .onClick(() => { void this.copyImagePath(imageFile); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuCopyBase64)
+                .setIcon('clipboard-copy')
+                .onClick(() => { void this.copyImageAsBase64(imageFile); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuRenameImage)
+                .setIcon('pencil')
+                .onClick(() => { void this.promptRenameImage(imageFile); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuTrashImage)
+                .setIcon('trash-2')
+                .setWarning(true)
+                .onClick(() => { void this.confirmTrashImage(imageFile); }));
+            return;
+        }
+
+        menu.addSeparator();
+        menu.addItem(item => item
+            .setTitle(msg.menuDownloadExternal)
+            .setIcon('download')
+            .onClick(() => { void this.importCurrentNoteImages(noteFile); }));
+        menu.addItem(item => item
+            .setTitle(msg.menuBatchNote)
+            .setIcon('images')
+            .onClick(() => { this.openBatchModal({ defaultScope: 'note', noteFile }); }));
+    }
+
+    private populateFileImageMenu(menu: Menu, file: TAbstractFile): void {
+        if (!(file instanceof TFile)) return;
+        const msg = getMessages();
+        if (this.isAnyImagePath(file.path)) {
+            menu.addSeparator();
+            menu.addItem(item => item
+                .setTitle(msg.menuOpenInLightbox)
+                .setIcon('image')
+                .onClick(() => this.openLightboxForMenuFile(file)));
+            menu.addItem(item => item
+                .setTitle(msg.menuCopyPath)
+                .setIcon('copy')
+                .onClick(() => { void this.copyImagePath(file); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuCopyBase64)
+                .setIcon('clipboard-copy')
+                .onClick(() => { void this.copyImageAsBase64(file); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuRenameImage)
+                .setIcon('pencil')
+                .onClick(() => { void this.promptRenameImage(file); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuTrashImage)
+                .setIcon('trash-2')
+                .setWarning(true)
+                .onClick(() => { void this.confirmTrashImage(file); }));
+            return;
+        }
+        if (file.extension.toLowerCase() === 'md') {
+            menu.addSeparator();
+            menu.addItem(item => item
+                .setTitle(msg.menuDownloadExternal)
+                .setIcon('download')
+                .onClick(() => { void this.importCurrentNoteImages(file); }));
+            menu.addItem(item => item
+                .setTitle(msg.menuBatchNote)
+                .setIcon('images')
+                .onClick(() => { this.openBatchModal({ defaultScope: 'note', noteFile: file }); }));
+        }
+    }
+
+    private openLightboxForMenuFile(file: TFile): void {
+        const { items, initialIndex } = this.buildGalleryForScope(file, 'folder');
+        if (items.length > 0) {
+            this.launchLightbox(items, initialIndex, 'folder');
+            return;
+        }
+        const item = this.isHeicPath(file.path)
+            ? this.buildHeicLightboxItem(file, `menu-${file.path}`)
+            : this.buildStandardLightboxItem(`menu-${file.path}`, this.app.vault.getResourcePath(file), file.name, file);
+        this.launchLightbox([item], 0, 'folder');
+    }
+
+    private async promptCustomWidth(editor: Editor, file: TFile, initial: number | undefined, lineHint: number): Promise<void> {
+        const msg = getMessages();
+        const value = await promptText(this.app, {
+            title: msg.menuWidthCustomTitle,
+            description: msg.menuWidthCustomDesc,
+            initialValue: initial ? String(Math.round(initial)) : '',
+            placeholder: '800',
+            confirmText: msg.dialogOk
+        });
+        if (value === null) return;
+        const trimmed = value.trim();
+        if (!trimmed) {
+            this.applyEmbedWidthToEditor(editor, file, null, lineHint, true);
+            return;
+        }
+        const parsed = Math.round(Number(trimmed));
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+            new Notice(msg.noticeWidthFailed);
+            return;
+        }
+        this.applyEmbedWidthToEditor(editor, file, clampEmbedWidth(parsed), lineHint, true);
+    }
+
+    private async promptRenameImage(file: TFile): Promise<void> {
+        const msg = getMessages();
+        const value = await promptText(this.app, {
+            title: msg.menuRenameImage,
+            initialValue: file.basename,
+            confirmText: msg.renameConfirm
+        });
+        if (value === null) return;
+        const result = await renameVaultImage(this.app, file, value);
+        if (result.ok) {
+            new Notice(msg.noticeRenamed(result.file.name));
+            return;
+        }
+        if (result.reason === 'empty') new Notice(msg.renameEmpty);
+        else if (result.reason === 'exists') new Notice(msg.renameExists);
+        else if (result.reason === 'failed') new Notice(msg.renameFailed);
+    }
+
+    private async confirmTrashImage(file: TFile): Promise<void> {
+        const msg = getMessages();
+        const confirmed = await confirmDialog(this.app, {
+            title: msg.trashConfirmTitle,
+            body: msg.libraryConfirmDeleteBody(1),
+            confirmText: msg.trashConfirmBtn,
+            danger: true
+        });
+        if (!confirmed) return;
+        const result = await trashVaultImage(this.app, file, false);
+        if (result.trashed) new Notice(msg.trashSuccess(file.name));
+        else new Notice(msg.trashFailed);
+    }
+
+    private async copyImagePath(file: TFile): Promise<void> {
+        const msg = getMessages();
+        try {
+            await navigator.clipboard.writeText(file.path);
+            new Notice(msg.noticeCopied);
+        } catch {
+            new Notice(msg.noticeCopyFailed);
+        }
+    }
+
+    private async copyImageAsBase64(file: TFile): Promise<void> {
+        const msg = getMessages();
+        try {
+            const buffer = await this.app.vault.readBinary(file);
+            const base64 = arrayBufferToBase64(buffer);
+            const mime = mimeForImageExtension(file.extension);
+            await navigator.clipboard.writeText(`data:${mime};base64,${base64}`);
+            new Notice(msg.noticeCopied);
+        } catch {
+            new Notice(msg.noticeCopyFailed);
+        }
+    }
+
+    private async openImageLibrary(preset?: ImageLibraryPreset): Promise<void> {
+        const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_IMAGE_LIBRARY);
+        let leaf: WorkspaceLeaf | null = existing[0] ?? null;
+        if (!leaf) {
+            leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf('tab');
+            if (!leaf) return;
+            await leaf.setViewState({ type: VIEW_TYPE_IMAGE_LIBRARY, active: true });
+        }
+        if (preset && leaf.view instanceof ImageLibraryView) {
+            leaf.view.applyPreset(preset);
+        }
+        await this.app.workspace.revealLeaf(leaf);
+    }
+
+    private async resolveLibraryThumb(file: TFile): Promise<string | null> {
+        if (!this.isHeicPath(file.path)) {
+            try {
+                return this.app.vault.getResourcePath(file);
+            } catch {
+                return null;
+            }
+        }
+        const quick = await this.extractQuickHeicThumbDataUrl(file);
+        if (quick) return quick;
+        try {
+            const entry = await this.decodeHeicForLightbox(file, false);
+            return entry.url;
+        } catch {
+            return null;
+        }
+    }
+
+    private openLibraryLightbox(file: TFile): void {
+        const { items, initialIndex } = this.buildGalleryForScope(file, 'vault');
+        if (items.length > 0) {
+            this.launchLightbox(items, initialIndex, 'vault');
+        }
+    }
+
+    private openBatchModal(options: { files?: TFile[]; defaultScope?: BatchScope; noteFile?: TFile | null } = {}): void {
+        new BatchProcessModal(this.app, options).open();
+    }
+
+    private async importCurrentNoteImages(noteFile?: TFile | null): Promise<void> {
+        const note = noteFile ?? this.app.workspace.getActiveFile();
+        const msg = getMessages();
+        if (!note || note.extension.toLowerCase() !== 'md') {
+            new Notice(msg.importImagesNone);
+            return;
+        }
+        await importNoteImages(this.app, note, message => new Notice(message, 4000));
     }
 }
+

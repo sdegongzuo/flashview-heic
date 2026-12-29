@@ -1,6 +1,8 @@
 import { App, Platform, TFile, requestUrl, setIcon } from 'obsidian';
 import type { HeicExifInfo } from './decode/webcodecs-heic';
 import { AnnotateOverlay } from './features/annotate-editor';
+import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
+import { drawWatermark } from './features/export-watermark';
 import { CompareItemOption, CompareOverlay } from './features/compare-view';
 import { GalleryGridItem, GalleryGridOverlay } from './features/gallery-grid';
 import { LivePhotoController } from './features/live-photo';
@@ -176,7 +178,7 @@ export class ImageLightbox {
     private moreMenuOpen = false;
     private filmstripMenuOpen = false;
     private filmstripDirty = false;
-    private shareReady: { itemId: string; blob: Blob; fileName: string } | null = null;
+    private shareReady: { itemId: string; blob: Blob; fileName: string; watermark: string } | null = null;
 
     private isMobile = false;
     private closed = false;
@@ -198,6 +200,7 @@ export class ImageLightbox {
 
     private background: LightboxBackground = 'default';
     private invert = false;
+    private invertTouched = false;
     private filmstripVisible: boolean;
     private filmstripPosition: FilmstripPosition;
     private filmstripSize: number;
@@ -504,6 +507,7 @@ export class ImageLightbox {
         setInvert(this.imgEl, this.invert);
         this.imgEl.addEventListener('load', () => {
             if (!this.closed) {
+                this.applyAutoInvert();
                 if (this.scale > 1.001) {
                     this.clampPan();
                 }
@@ -949,7 +953,30 @@ export class ImageLightbox {
         this.root.toggleClass('heic-bg-light', this.background === 'white');
     }
 
+    private applyAutoInvert(): void {
+        if (this.invertTouched) return;
+        const settings = this.host.settings;
+        let next = settings.invertColors;
+        if (settings.autoInvertWhiteInDark && isDarkTheme(activeDocument)) {
+            const w = this.imgEl.naturalWidth;
+            const h = this.imgEl.naturalHeight;
+            if (isMostlyLightSource(this.imgEl, w, h, activeDocument)) {
+                next = true;
+            }
+        }
+        this.invert = next;
+        setInvert(this.imgEl, this.invert);
+    }
+
+    /** Watermark text for exports and shares (never used for clipboard copies). */
+    private exportWatermarkText(): string {
+        const settings = this.host.settings;
+        if (!settings.exportWatermarkEnabled) return '';
+        return (settings.exportWatermarkText || '').trim();
+    }
+
     private toggleInvert() {
+        this.invertTouched = true;
         this.invert = !this.invert;
         setInvert(this.imgEl, this.invert);
         const msg = getMessages();
@@ -1799,7 +1826,8 @@ export class ImageLightbox {
     private async renderCurrentImageToBlob(
         item: LightboxItem,
         mime: 'image/png' | 'image/jpeg',
-        quality?: number
+        quality?: number,
+        watermark = ''
     ): Promise<Blob | null> {
         const normRot = ((this.rotation % 360) + 360) % 360;
         const drawSource = (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
@@ -1821,6 +1849,9 @@ export class ImageLightbox {
             }
             ctx.drawImage(source, -w / 2, -h / 2, w, h);
             ctx.restore();
+            if (watermark) {
+                drawWatermark(ctx, canvas.width, canvas.height, watermark);
+            }
             return new Promise(resolve => {
                 try {
                     canvas.toBlob(b => resolve(b), mime, quality);
@@ -2160,6 +2191,7 @@ export class ImageLightbox {
         if (typeof nav.share === 'function') {
             addItem('share-2', msg.shareImage, () => { void this.shareCurrentImage(); });
         }
+        menu.createDiv({ cls: 'heic-export-note', text: msg.exportNoExifNote });
         this.exportMenuEl = menu;
     }
 
@@ -2415,11 +2447,12 @@ export class ImageLightbox {
     private async prepareShareBlob(): Promise<void> {
         const item = this.currentItem;
         if (!item || !this.imgEl.src || this.imgEl.naturalWidth === 0) return;
-        if (this.shareReady?.itemId === item.id) return;
-        const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92);
+        if (this.shareReady?.itemId === item.id && this.shareReady.watermark === this.exportWatermarkText()) return;
+        const watermark = this.exportWatermarkText();
+        const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92, watermark);
         if (!blob || this.closed) return;
         const baseName = this.fileBaseName(item);
-        this.shareReady = { itemId: item.id, blob, fileName: `${baseName}.jpg` };
+        this.shareReady = { itemId: item.id, blob, fileName: `${baseName}.jpg`, watermark };
     }
 
     private fileBaseName(item: LightboxItem): string {
@@ -2463,7 +2496,9 @@ export class ImageLightbox {
         }
         // On mobile, JPG export reuses the pre-rendered blob and hands it to the OS
         // share sheet before any await, so iOS still sees the click's user activation.
-        const ready = this.shareReady && this.shareReady.itemId === item.id ? this.shareReady : null;
+        const ready = this.shareReady && this.shareReady.itemId === item.id && this.shareReady.watermark === this.exportWatermarkText()
+            ? this.shareReady
+            : null;
         if (this.isMobile && mime === 'image/jpeg' && ready) {
             try {
                 const shared = await this.tryShareFile(ready.blob, ready.fileName, item.name);
@@ -2484,7 +2519,7 @@ export class ImageLightbox {
 
         this.showToast(msg.exportPreparing, 30000);
         try {
-            const blob = await this.renderCurrentImageToBlob(item, mime, mime === 'image/jpeg' ? 0.92 : undefined);
+            const blob = await this.renderCurrentImageToBlob(item, mime, mime === 'image/jpeg' ? 0.92 : undefined, this.exportWatermarkText());
             if (!blob) {
                 this.showToast(msg.exportFailed);
                 return;
@@ -2517,7 +2552,9 @@ export class ImageLightbox {
             return;
         }
 
-        const ready = this.shareReady && this.shareReady.itemId === item.id ? this.shareReady : null;
+        const ready = this.shareReady && this.shareReady.itemId === item.id && this.shareReady.watermark === this.exportWatermarkText()
+            ? this.shareReady
+            : null;
         if (ready) {
             // Call navigator.share synchronously while the click's user activation is still alive.
             try {
@@ -2538,7 +2575,7 @@ export class ImageLightbox {
 
         this.showToast(msg.exportPreparing, 30000);
         try {
-            const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92);
+            const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92, this.exportWatermarkText());
             if (!blob) {
                 this.showToast(msg.exportFailed);
                 return;

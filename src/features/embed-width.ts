@@ -1,0 +1,218 @@
+import { sanitizeImageBaseName } from './vault-actions';
+
+export interface EmbedFileRef {
+    path: string;
+    name: string;
+}
+
+export interface EmbedWidthInfo {
+    matched: boolean;
+    width: number | null;
+}
+
+/** Reads the explicit display width (px) of the first embed for `file` on a line. */
+export function readEmbedWidth(line: string, file: EmbedFileRef): EmbedWidthInfo {
+    let matched = false;
+    let width: number | null = null;
+
+    line.replace(/!\[\[([^\]\n]+)\]\]/g, (full, inner: string) => {
+        const pipe = inner.indexOf('|');
+        const targetPart = (pipe >= 0 ? inner.slice(0, pipe) : inner).trim();
+        if (!targetMatches(targetPart, file)) return full;
+        matched = true;
+        if (pipe >= 0) {
+            const alias = inner.slice(pipe + 1).trim();
+            if (SIZE_ALIAS_RE.test(alias)) {
+                const m = /^(\d+)/.exec(alias);
+                if (m) width = Number(m[1]);
+            }
+        }
+        return full;
+    });
+
+    line.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g, (full, alt: string, dest: string) => {
+        if (!targetMatches(extractMarkdownDest(dest), file)) return full;
+        matched = true;
+        const suffix = ALT_SIZE_SUFFIX_RE.exec(alt);
+        if (suffix) {
+            const m = /(\d+)(?:\s*[x×]\s*\d+)?\s*$/.exec(alt);
+            if (m) width = Number(m[1]);
+        }
+        return full;
+    });
+
+    return { matched, width };
+}
+
+export interface WidthChangeResult {
+    line: string;
+    /** An embed pointing at the target file exists on this line. */
+    matched: boolean;
+    /** The line text actually changed. */
+    changed: boolean;
+}
+
+export interface WidthEditor {
+    getValue(): string;
+    getCursor(side?: 'from' | 'to' | 'head' | 'anchor'): { line: number; ch: number };
+    replaceRange(replacement: string, from: { line: number; ch: number }, to: { line: number; ch: number }): void;
+}
+
+const SIZE_ALIAS_RE = /^\d+(?:\s*[x×]\s*\d+)?$/;
+const ALT_SIZE_SUFFIX_RE = /^(.*?)\|\s*\d+(?:\s*[x×]\s*\d+)?\s*$/;
+
+function safeDecode(value: string): string {
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
+}
+
+function normalizeTarget(raw: string): string {
+    const withoutAnchor = raw.split('#')[0] ?? raw;
+    let cleaned = safeDecode(withoutAnchor).trim().replace(/\\/g, '/');
+    cleaned = cleaned.replace(/^(\.\.?\/)+/, '');
+    if (cleaned.startsWith('/')) cleaned = cleaned.slice(1);
+    return cleaned.toLowerCase();
+}
+
+function extractMarkdownDest(inner: string): string {
+    const trimmed = inner.trim();
+    if (trimmed.startsWith('<')) {
+        const close = trimmed.indexOf('>');
+        if (close > 1) return trimmed.slice(1, close);
+    }
+    const ws = trimmed.search(/\s/);
+    return ws > 0 ? trimmed.slice(0, ws) : trimmed;
+}
+
+function targetMatches(rawTarget: string, file: EmbedFileRef): boolean {
+    const target = normalizeTarget(rawTarget);
+    if (!target) return false;
+    const path = file.path.toLowerCase();
+    const name = file.name.toLowerCase();
+    return target === path || target === name || path.endsWith('/' + target);
+}
+
+function rewriteWikilink(inner: string, file: EmbedFileRef, width: number | null): { inner: string; matched: boolean; changed: boolean } {
+    const pipe = inner.indexOf('|');
+    const targetPart = (pipe >= 0 ? inner.slice(0, pipe) : inner).trim();
+    if (!targetMatches(targetPart, file)) return { inner, matched: false, changed: false };
+
+    const hasAlias = pipe >= 0;
+    const alias = hasAlias ? inner.slice(pipe + 1) : '';
+    const aliasIsSize = hasAlias && SIZE_ALIAS_RE.test(alias.trim());
+
+    if (hasAlias && !aliasIsSize) {
+        // Non-numeric aliases are captions; never overwrite them.
+        return { inner, matched: true, changed: false };
+    }
+
+    let next: string;
+    if (width === null) {
+        next = hasAlias ? targetPart : inner;
+    } else {
+        next = `${targetPart}|${width}`;
+    }
+    return { inner: next, matched: true, changed: next !== inner };
+}
+
+function rewriteMarkdownEmbed(alt: string, destRaw: string, file: EmbedFileRef, width: number | null): { alt: string; matched: boolean; changed: boolean } {
+    const dest = extractMarkdownDest(destRaw);
+    if (!targetMatches(dest, file)) return { alt, matched: false, changed: false };
+
+    const suffix = ALT_SIZE_SUFFIX_RE.exec(alt);
+    let next: string;
+    if (width === null) {
+        next = suffix ? suffix[1] : alt;
+    } else {
+        const base = suffix ? suffix[1] : alt;
+        next = `${base}|${width}`;
+    }
+    return { alt: next, matched: true, changed: next !== alt };
+}
+
+/**
+ * Rewrites the display width of the first embed targeting `file` on a single
+ * Markdown line. Both Obsidian wikilink embeds (![[img|300]]) and Markdown
+ * embeds (![alt|300](path)) are supported. A `null` width removes the size.
+ */
+export function applyWidthToLine(line: string, file: EmbedFileRef, width: number | null): WidthChangeResult {
+    let matched = false;
+    let changed = false;
+
+    let next = line.replace(/!\[\[([^\]\n]+)\]\]/g, (full, inner: string) => {
+        const res = rewriteWikilink(inner, file, width);
+        if (!res.matched) return full;
+        matched = true;
+        if (res.changed) {
+            changed = true;
+            return `![[${res.inner}]]`;
+        }
+        return full;
+    });
+
+    next = next.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g, (full, alt: string, dest: string) => {
+        const res = rewriteMarkdownEmbed(alt, dest, file, width);
+        if (!res.matched) return full;
+        matched = true;
+        if (res.changed) {
+            changed = true;
+            return `![${res.alt}](${dest})`;
+        }
+        return full;
+    });
+
+    return { line: next, matched, changed };
+}
+
+/** True when the line contains an embed pointing at `file` (any alias). */
+export function lineTargetsFile(line: string, file: EmbedFileRef): boolean {
+    return applyWidthToLine(line, file, null).matched;
+}
+
+/** Finds the line with an embed for `file` nearest to `cursorLine` (cursor line first). */
+export function findNearestEmbedLine(lines: string[], file: EmbedFileRef, cursorLine: number): number {
+    const start = Math.max(0, Math.min(lines.length - 1, cursorLine));
+    for (let d = 0; d < lines.length; d++) {
+        const after = start + d;
+        if (after < lines.length && lineTargetsFile(lines[after], file)) return after;
+        const before = start - d;
+        if (d > 0 && before >= 0 && lineTargetsFile(lines[before], file)) return before;
+    }
+    return -1;
+}
+
+export type WidthUpdateOutcome = 'updated' | 'unchanged' | 'not-found';
+
+/**
+ * Updates the display width of the embed for `file` in the active note without
+ * touching the image file itself.
+ */
+export function updateEmbedWidthInEditor(
+    editor: WidthEditor,
+    file: EmbedFileRef,
+    width: number | null,
+    lineHint?: number
+): WidthUpdateOutcome {
+    const content = editor.getValue();
+    const lines = content.split(/\r?\n/);
+    if (lines.length === 0) return 'not-found';
+    const cursorLine = lineHint ?? editor.getCursor()?.line ?? 0;
+    const idx = findNearestEmbedLine(lines, file, cursorLine);
+    if (idx < 0) return 'not-found';
+    const res = applyWidthToLine(lines[idx], file, width);
+    if (!res.matched) return 'not-found';
+    if (!res.changed) return 'unchanged';
+    editor.replaceRange(res.line, { line: idx, ch: 0 }, { line: idx, ch: lines[idx].length });
+    return 'updated';
+}
+
+/** Clamps a user requested display width to a sane pixel range. */
+export function clampEmbedWidth(width: number): number {
+    if (!Number.isFinite(width)) return 300;
+    return Math.max(40, Math.min(4000, Math.round(width)));
+}
+
+export { sanitizeImageBaseName };
