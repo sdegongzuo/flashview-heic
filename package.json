@@ -1,10 +1,10 @@
 {
   "name": "flashview-heic",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Fast hardware-accelerated HEIC/HEIF & image viewer for Obsidian (desktop & mobile) with instant preview, HDR/P3 color, zero disk cache, and fullscreen lightbox.",
   "main": "main.js",
   "license": "MIT",
-  "packageManager": "pnpm@11.12.0",
+  "packageManager": "pnpm@11.29.1",
   "scripts": {
     "dev": "node scripts/esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node scripts/esbuild.config.mjs production",

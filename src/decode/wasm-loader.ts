@@ -1,10 +1,6 @@
-import { App, Platform, PluginManifest } from 'obsidian';
+import { App, PluginManifest } from 'obsidian';
 
 function base64ToUint8Array(base64: string): Uint8Array {
-    if (typeof Buffer !== 'undefined') {
-        const buf = Buffer.from(base64, 'base64');
-        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    }
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
@@ -14,22 +10,14 @@ function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 async function gunzipBytes(compressed: Uint8Array): Promise<Uint8Array> {
-    if (typeof DecompressionStream !== 'undefined') {
-        const copy = new Uint8Array(compressed.byteLength);
-        copy.set(compressed);
-        const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
-        const ab = await new Response(stream).arrayBuffer();
-        return new Uint8Array(ab);
+    if (typeof DecompressionStream === 'undefined') {
+        throw new Error('Gzip decompression is not supported in this runtime');
     }
-
-    if (Platform.isDesktopApp) {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node built-in zlib is only available on desktop Electron.
-        const zlib = require('zlib') as typeof import('zlib');
-        const out = zlib.gunzipSync(compressed);
-        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
-    }
-
-    throw new Error('Gzip decompression is not supported in this runtime');
+    const copy = new Uint8Array(compressed.byteLength);
+    copy.set(compressed);
+    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const ab = await new Response(stream).arrayBuffer();
+    return new Uint8Array(ab);
 }
 
 /**
@@ -47,8 +35,6 @@ export async function loadLibheifWasmBytes(app: App, manifest: PluginManifest): 
 
     const adapter = app.vault.adapter as unknown as {
         exists?: (p: string) => Promise<boolean>;
-        getFullPath?: (p: string) => string;
-        getResourcePath?: (p: string) => string;
         readBinary: (p: string) => Promise<ArrayBuffer>;
     };
 
@@ -56,17 +42,6 @@ export async function loadLibheifWasmBytes(app: App, manifest: PluginManifest): 
     try {
         const hasExternal = typeof adapter.exists === 'function' ? await adapter.exists(wasmRelPath) : false;
         if (hasExternal) {
-            if (Platform.isDesktopApp && typeof adapter.getFullPath === 'function') {
-                const fullPath = adapter.getFullPath(wasmRelPath);
-                if (fullPath) {
-                    // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node built-in fs is only available on desktop Electron.
-                    const fsPromises = (require('fs') as typeof import('fs')).promises;
-                    const nodeBuf = await fsPromises.readFile(fullPath);
-                    if (nodeBuf.byteLength > 0) {
-                        return new Uint8Array(nodeBuf.buffer, nodeBuf.byteOffset, nodeBuf.byteLength);
-                    }
-                }
-            }
             const ab = await adapter.readBinary(wasmRelPath);
             if (ab.byteLength > 0) {
                 return new Uint8Array(ab);

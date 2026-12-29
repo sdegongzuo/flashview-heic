@@ -1354,7 +1354,7 @@ function getWebCodecsCtors(): {
     VideoDecoder: WebCodecsVideoDecoderCtor;
     EncodedVideoChunk: WebCodecsEncodedVideoChunkCtor;
 } | null {
-    const g = globalThis as unknown as {
+    const g = window as unknown as {
         VideoDecoder?: WebCodecsVideoDecoderCtor;
         EncodedVideoChunk?: WebCodecsEncodedVideoChunkCtor;
     };
@@ -1362,14 +1362,6 @@ function getWebCodecsCtors(): {
         return { VideoDecoder: g.VideoDecoder, EncodedVideoChunk: g.EncodedVideoChunk };
     }
     return null;
-}
-
-function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
-    if (!a || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-        if (a[i] !== b[i]) return false;
-    }
-    return true;
 }
 
 function extractTileData(bytes: Uint8Array, idatOffset: number, loc: HeicTileLocation): Uint8Array {
@@ -2093,16 +2085,16 @@ export class WebCodecsHeicDecoder {
                 data: tileData
             }));
 
-            let thmbTimer: ReturnType<typeof setTimeout> | undefined;
+            let thmbTimer: number | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        thmbTimer = setTimeout(() => reject(new Error('thmb flush timeout')), 4000);
+                        thmbTimer = window.setTimeout(() => reject(new Error('thmb flush timeout')), 4000);
                     })
                 ]);
             } finally {
-                if (thmbTimer !== undefined) clearTimeout(thmbTimer);
+                if (thmbTimer !== undefined) window.clearTimeout(thmbTimer);
             }
             if (pendingThumbFrame) {
                 try {
@@ -2394,14 +2386,14 @@ export class WebCodecsHeicDecoder {
                         const finish = () => {
                             if (done) return;
                             done = true;
-                            clearTimeout(timer);
+                            window.clearTimeout(timer);
                             if (decoder) decoder.ondequeue = null;
                             if (copyWake === finish) copyWake = null;
                             resolve();
                         };
                         if (decoder) decoder.ondequeue = finish;
                         copyWake = finish;
-                        const timer = setTimeout(finish, 8);
+                        const timer = window.setTimeout(finish, 8);
                     });
                 }
 
@@ -2413,16 +2405,16 @@ export class WebCodecsHeicDecoder {
                 }));
             }
 
-            let flushTimer: ReturnType<typeof setTimeout> | undefined;
+            let flushTimer: number | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        flushTimer = setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
+                        flushTimer = window.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
                     })
                 ]);
             } finally {
-                if (flushTimer !== undefined) clearTimeout(flushTimer);
+                if (flushTimer !== undefined) window.clearTimeout(flushTimer);
             }
 
             if (copyTasks.length > 0) {
@@ -2654,12 +2646,12 @@ export class WebCodecsHeicDecoder {
                         const finish = () => {
                             if (done) return;
                             done = true;
-                            clearTimeout(timer);
+                            window.clearTimeout(timer);
                             if (bitmapWake === finish) bitmapWake = null;
                             resolve();
                         };
                         bitmapWake = finish;
-                        const timer = setTimeout(finish, 12);
+                        const timer = window.setTimeout(finish, 12);
                     });
                 }
 
@@ -2677,16 +2669,16 @@ export class WebCodecsHeicDecoder {
                 }
             }
 
-            let flushTimer: ReturnType<typeof setTimeout> | undefined;
+            let flushTimer: number | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        flushTimer = setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
+                        flushTimer = window.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
                     })
                 ]);
             } finally {
-                if (flushTimer !== undefined) clearTimeout(flushTimer);
+                if (flushTimer !== undefined) window.clearTimeout(flushTimer);
             }
             if (pendingBitmaps.length > 0) {
                 await Promise.all(pendingBitmaps);

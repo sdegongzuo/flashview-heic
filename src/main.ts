@@ -1561,25 +1561,7 @@ export default class FlashViewHeicPlugin extends Plugin {
     ): Promise<ArrayBuffer> {
         const HEAD_BYTES = 131072; // 128KB covers meta + Exif JPEG thumbnail at start of HEIC
 
-        // 1. Desktop: direct Node fs.promises.readFile from OS page cache (zero HTTP/IPC overhead).
-        if (Platform.isDesktopApp) {
-            try {
-                const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
-                const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
-                if (fullPath) {
-                    // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node fs is only loaded on desktop Electron for zero-IPC reads.
-                    const fsPromises = (require('fs') as typeof import('fs')).promises;
-                    const nodeBuf = await fsPromises.readFile(fullPath);
-                    if (nodeBuf.byteLength > 0) {
-                        return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + nodeBuf.byteLength);
-                    }
-                }
-            } catch {
-                // Fall through to fetch / readBinary.
-            }
-        }
-
-        // 2. Mobile & fallback: single fetch(getResourcePath) streaming raw binary over local asset HTTP.
+        // Single streaming read via the Vault resource URL (works on desktop & mobile).
         // When streaming with onHead, fire the 128KB Exif preview callback as soon as the first 128KB
         // arrives — zero extra HTTP requests and instant preview even before an 8-12MB HEIC finishes reading.
         try {
@@ -1663,32 +1645,6 @@ export default class FlashViewHeicPlugin extends Plugin {
             }
         }
         return buf;
-    }
-
-    private async readFileHeadDesktop(file: TFile): Promise<ArrayBuffer | null> {
-        const HEAD_BYTES = 131072;
-        if (!Platform.isDesktopApp || file.stat.size <= 256 * 1024) return null;
-        try {
-            const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
-            const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
-            if (!fullPath) return null;
-            // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node fs is only loaded on desktop Electron for 128KB head peeks.
-            const fsPromises = (require('fs') as typeof import('fs')).promises;
-            const fh = await fsPromises.open(fullPath, 'r');
-            try {
-                const len = Math.min(HEAD_BYTES, file.stat.size);
-                const nodeBuf = Buffer.allocUnsafe(len);
-                const { bytesRead } = await fh.read(nodeBuf, 0, len, 0);
-                if (bytesRead > 32) {
-                    return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + bytesRead);
-                }
-            } finally {
-                await fh.close();
-            }
-        } catch {
-            return null;
-        }
-        return null;
     }
 
     private readBinaryPrefetched(
@@ -1931,14 +1887,8 @@ export default class FlashViewHeicPlugin extends Plugin {
         };
 
         const task = (async (): Promise<DecodedEntry> => {
-            // Single streaming read on mobile fires triggerExifFrom as soon as the first 128KB arrives;
-            // on desktop, parallel 128KB fs.open peek triggers Exif preview in ~1ms.
+            // Single streaming read fires triggerExifFrom as soon as the first 128KB arrives.
             const fullReadPromise = this.readBinaryPrefetched(file, triggerExifFrom);
-            if (Platform.isDesktopApp) {
-                void this.readFileHeadDesktop(file).then(headBuf => {
-                    if (headBuf) triggerExifFrom(headBuf);
-                }).catch(() => {});
-            }
 
             const buffer = await fullReadPromise;
             if (isCancelled()) throw new JobCancelledError();
@@ -2839,16 +2789,17 @@ export default class FlashViewHeicPlugin extends Plugin {
             triggerEl.closest<HTMLElement>('.view-content') ||
             activeDocument.body;
 
-        let mdFile: TFile | null = null;
+        const mdFileRef: { current: TFile | null } = { current: null };
         this.app.workspace.iterateAllLeaves(leaf => {
-            if (mdFile) return;
+            if (mdFileRef.current) return;
             const view = leaf.view;
             if (view.getViewType() === 'markdown' && view.containerEl.contains(triggerEl)) {
                 const f = (view as unknown as { file?: TFile | null }).file;
-                if (f instanceof TFile) mdFile = f;
+                if (f instanceof TFile) mdFileRef.current = f;
             }
         });
-        const sourcePath = mdFile ? (mdFile as TFile).path : undefined;
+        const mdFile: TFile | null = mdFileRef.current;
+        const sourcePath = mdFile ? mdFile.path : undefined;
 
         interface DomCollected {
             item: LightboxItem;
@@ -2931,7 +2882,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             const noteItems: LightboxItem[] = [];
             let noteSeq = 0;
             for (const emb of embeds) {
-                const resolved = this.app.metadataCache.getFirstLinkpathDest(emb.link, (mdFile as TFile).path);
+                const resolved = this.app.metadataCache.getFirstLinkpathDest(emb.link, mdFile.path);
                 if (!(resolved instanceof TFile) || !this.isAnyImagePath(resolved.path)) continue;
                 if (this.isHeicPath(resolved.path)) {
                     noteItems.push(this.buildHeicLightboxItem(resolved, `note-${noteSeq++}-${resolved.path}`));
@@ -3213,8 +3164,12 @@ export default class FlashViewHeicPlugin extends Plugin {
         const cached = this.cache.get(this.cacheKey(file));
         if (cached) return cached.url;
 
-        const head = await this.readFileHeadDesktop(file);
-        if (!head) return null;
+        let head: ArrayBuffer;
+        try {
+            head = await this.readFileBinaryOnce(file);
+        } catch {
+            return null;
+        }
         const exif = extractExifJpegThumbnail(head);
         if (!exif || typeof createImageBitmap !== 'function') return null;
 

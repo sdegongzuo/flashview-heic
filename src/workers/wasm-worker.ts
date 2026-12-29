@@ -220,7 +220,7 @@ interface OffscreenCanvasCtor {
 }
 
 function getOffscreenCanvasCtor(): OffscreenCanvasCtor | undefined {
-    return (globalThis as unknown as { OffscreenCanvas?: OffscreenCanvasCtor }).OffscreenCanvas;
+    return (self as unknown as { OffscreenCanvas?: OffscreenCanvasCtor }).OffscreenCanvas;
 }
 
 interface TilingInfo {
@@ -316,12 +316,12 @@ interface CachedFileContext {
     hPtr: number;
 }
 let cachedFile: CachedFileContext | null = null;
-let cacheEvictTimer: ReturnType<typeof setTimeout> | null = null;
+let cacheEvictTimer: number | null = null;
 const CACHE_IDLE_EVICT_MS = 8000;
 
 function releaseCachedFile(m: LibheifModule) {
     if (cacheEvictTimer !== null) {
-        clearTimeout(cacheEvictTimer);
+        self.clearTimeout(cacheEvictTimer);
         cacheEvictTimer = null;
     }
     if (!cachedFile) return;
@@ -340,8 +340,8 @@ function releaseCachedFile(m: LibheifModule) {
 }
 
 function touchCacheEvictTimer(m: LibheifModule) {
-    if (cacheEvictTimer !== null) clearTimeout(cacheEvictTimer);
-    cacheEvictTimer = setTimeout(() => {
+    if (cacheEvictTimer !== null) self.clearTimeout(cacheEvictTimer);
+    cacheEvictTimer = self.setTimeout(() => {
         cacheEvictTimer = null;
         const evictedKey = cachedFile?.key;
         releaseCachedFile(m);
