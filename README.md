@@ -28,6 +28,7 @@ Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licen
 | **Fallback Pipeline** | Main-thread blocking decode | **SIMD128 multi-worker `libheif` WASM** + WebGL2 YUV420 shader |
 | **Color & HDR** | 8-bit sRGB only (HDR looks washed out) | **Display P3 wide gamut + 10-bit HDR (PQ / HLG) tone mapping** |
 | **Other Image Formats** | HEIC only | **Full-featured gallery lightbox for all standard image formats** |
+| **Disk Cache & Sync** | Temp files or duplicate JPG/PNG exports | **100% in-memory — zero disk cache, zero vault/sync bloat** |
 | **Startup Impact** | Multi-MB bundled JS parsed at launch | **Lightweight core bundle** with deferred, non-blocking startup |
 
 ---
@@ -59,6 +60,12 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 - **Gallery Navigation**: Previous/next switching across all images in the current note, optional loop navigation, and a toggleable **bottom thumbnail filmstrip**.
 - **Practical Actions**: 90° rotation, one-click copy image to clipboard, background cycling, color invert, pure immersive mode (hide toolbar), plus desktop "Reveal in folder" and "Open in default app".
 - **Mobile-Safe Top Layer**: Uses native `<dialog>` top-layer rendering so controls never collide with Obsidian's mobile navigation bars or safe areas.
+
+### 🪶 100% In-Memory, Zero Disk Cache & Sync-Friendly
+- **Zero Disk Footprint**: All decoding, compositing, and thumbnail generation happen strictly in memory — never writing temporary images, thumbnail caches, or hidden cache directories to your disk or vault.
+- **Zero Sync & Git Pollution**: Keeps your vault completely clean, avoiding unnecessary sync traffic or conflicts in Obsidian Sync, iCloud, OneDrive, Syncthing, or Git.
+- **Smart Byte-Budget LRU Memory Management**: Keeps recently viewed images fast in RAM under a strict byte budget with automatic eviction, preventing memory bloat on long sessions and mobile devices.
+- **100% Local & Offline**: Every photo stays on your device — zero uploads, zero external APIs.
 
 ---
 
