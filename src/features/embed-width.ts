@@ -134,29 +134,40 @@ function rewriteMarkdownEmbed(alt: string, destRaw: string, file: EmbedFileRef, 
 }
 
 /**
- * Rewrites the display width of the first embed targeting `file` on a single
+ * Rewrites the display width of one embed targeting `file` on a single
  * Markdown line. Both Obsidian wikilink embeds (![[img|300]]) and Markdown
- * embeds (![alt|300](path)) are supported. A `null` width removes the size.
+ * embeds (![alt|300](path)) are supported. `occurrenceIndex` selects which
+ * matching embed on the line is changed (0 = first). A `null` width removes
+ * the size.
  */
-export function applyWidthToLine(line: string, file: EmbedFileRef, width: number | null): WidthChangeResult {
+const EMBED_RE = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
+
+export function applyWidthToLineOccurrence(
+    line: string,
+    file: EmbedFileRef,
+    occurrenceIndex: number,
+    width: number | null
+): WidthChangeResult {
     let matched = false;
     let changed = false;
+    let seen = 0;
 
-    let next = line.replace(/!\[\[([^\]\n]+)\]\]/g, (full, inner: string) => {
-        const res = rewriteWikilink(inner, file, width);
-        if (!res.matched) return full;
-        matched = true;
-        if (res.changed) {
-            changed = true;
-            return `![[${res.inner}]]`;
+    const next = line.replace(EMBED_RE, (full, wikiInner: string | undefined, alt: string | undefined, dest: string | undefined) => {
+        if (wikiInner !== undefined) {
+            const res = rewriteWikilink(wikiInner, file, width);
+            if (!res.matched) return full;
+            matched = true;
+            if (seen++ !== occurrenceIndex) return full;
+            if (res.changed) {
+                changed = true;
+                return `![[${res.inner}]]`;
+            }
+            return full;
         }
-        return full;
-    });
-
-    next = next.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g, (full, alt: string, dest: string) => {
-        const res = rewriteMarkdownEmbed(alt, dest, file, width);
+        const res = rewriteMarkdownEmbed(alt ?? '', dest ?? '', file, width);
         if (!res.matched) return full;
         matched = true;
+        if (seen++ !== occurrenceIndex) return full;
         if (res.changed) {
             changed = true;
             return `![${res.alt}](${dest})`;
@@ -165,6 +176,44 @@ export function applyWidthToLine(line: string, file: EmbedFileRef, width: number
     });
 
     return { line: next, matched, changed };
+}
+
+/** Rewrites the display width of the first embed targeting `file` on a line. */
+export function applyWidthToLine(line: string, file: EmbedFileRef, width: number | null): WidthChangeResult {
+    return applyWidthToLineOccurrence(line, file, 0, width);
+}
+
+export interface EmbedOccurrence {
+    line: number;
+    /** 0-based index of this embed among embeds targeting the same file on that line. */
+    indexOnLine: number;
+}
+
+/** Counts embeds targeting `file` on a single line. */
+export function countEmbedsOnLine(line: string, file: EmbedFileRef): number {
+    let count = 0;
+    line.replace(EMBED_RE, (full, wikiInner: string | undefined, _alt: string | undefined, dest: string | undefined) => {
+        if (wikiInner !== undefined) {
+            const pipe = wikiInner.indexOf('|');
+            const targetPart = (pipe >= 0 ? wikiInner.slice(0, pipe) : wikiInner).trim();
+            if (targetMatches(targetPart, file)) count++;
+            return full;
+        }
+        if (targetMatches(extractMarkdownDest(dest ?? ''), file)) count++;
+        return full;
+    });
+    return count;
+}
+
+/** Lists every embed targeting `file` in document order. */
+export function findEmbedOccurrences(content: string, file: EmbedFileRef): EmbedOccurrence[] {
+    const lines = content.split(/\r?\n/);
+    const out: EmbedOccurrence[] = [];
+    for (let line = 0; line < lines.length; line++) {
+        const count = countEmbedsOnLine(lines[line], file);
+        for (let i = 0; i < count; i++) out.push({ line, indexOnLine: i });
+    }
+    return out;
 }
 
 /** True when the line contains an embed pointing at `file` (any alias). */
@@ -188,21 +237,34 @@ export type WidthUpdateOutcome = 'updated' | 'unchanged' | 'not-found';
 
 /**
  * Updates the display width of the embed for `file` in the active note without
- * touching the image file itself.
+ * touching the image file itself. When `lineHint` is given the update targets
+ * that exact line and `occurrenceIndex` (0 = first matching embed on the line);
+ * without a hint the nearest embed line to the cursor is used.
  */
 export function updateEmbedWidthInEditor(
     editor: WidthEditor,
     file: EmbedFileRef,
     width: number | null,
-    lineHint?: number
+    lineHint?: number,
+    occurrenceIndex = 0
 ): WidthUpdateOutcome {
     const content = editor.getValue();
     const lines = content.split(/\r?\n/);
     if (lines.length === 0) return 'not-found';
-    const cursorLine = lineHint ?? editor.getCursor()?.line ?? 0;
-    const idx = findNearestEmbedLine(lines, file, cursorLine);
-    if (idx < 0) return 'not-found';
-    const res = applyWidthToLine(lines[idx], file, width);
+    let idx: number;
+    let occurrence: number;
+    if (lineHint !== undefined) {
+        if (lineHint < 0 || lineHint >= lines.length) return 'not-found';
+        if (countEmbedsOnLine(lines[lineHint], file) <= occurrenceIndex) return 'not-found';
+        idx = lineHint;
+        occurrence = occurrenceIndex;
+    } else {
+        const cursorLine = editor.getCursor()?.line ?? 0;
+        idx = findNearestEmbedLine(lines, file, cursorLine);
+        if (idx < 0) return 'not-found';
+        occurrence = 0;
+    }
+    const res = applyWidthToLineOccurrence(lines[idx], file, occurrence, width);
     if (!res.matched) return 'not-found';
     if (!res.changed) return 'unchanged';
     editor.replaceRange(res.line, { line: idx, ch: 0 }, { line: idx, ch: lines[idx].length });

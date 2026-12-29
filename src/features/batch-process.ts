@@ -1,12 +1,19 @@
 import { App, Modal, Notice, Setting, TFile } from 'obsidian';
 import { getMessages } from '../i18n';
-import { BatchOperation, formatBytesCompact, isBatchEligibleExt, planBatchOutput } from './batch-utils';
+import {
+    BatchOperation,
+    bytesEqual,
+    exceedsCanvasLimit,
+    formatBytesCompact,
+    imageBytesMatchExt,
+    isAnimatedImageBytes,
+    isBatchEligibleExt,
+    planBatchOutput
+} from './batch-utils';
 
 const BATCH_IMAGE_EXTS = new Set([
     'png', 'jpg', 'jpeg', 'webp', 'bmp', 'avif', 'gif', 'svg', 'heic', 'heif', 'hif', 'tif', 'tiff', 'ico'
 ]);
-
-const MAX_CANVAS_EDGE = 16384;
 
 export type BatchScope = 'note' | 'folder' | 'vault';
 
@@ -21,6 +28,16 @@ export interface BatchResult {
     skipped: number;
     failed: number;
     savedBytes: number;
+    /** Another batch is already running; nothing was processed. */
+    busy?: boolean;
+    /** Number of files whose original bytes/path could not be fully restored after a failed write. */
+    rollbackFailed?: number;
+}
+
+let batchRunning = false;
+
+export function isBatchRunning(): boolean {
+    return batchRunning;
 }
 
 function isLibraryImage(file: TFile): boolean {
@@ -125,8 +142,9 @@ function mimeForPlan(mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'same', e
 
 /**
  * Decodes one image, applies the requested operation on a canvas and encodes
- * the result. Returns null when the image is skipped (ineligible format, no
- * visible change, or compression would not make the file smaller).
+ * the result. Returns null when the image is skipped (ineligible format,
+ * animated image, encoder fallback to a different format, no visible change,
+ * or compression would not make the file smaller).
  */
 async function processImageBytes(
     bytes: ArrayBuffer,
@@ -135,6 +153,7 @@ async function processImageBytes(
 ): Promise<{ bytes: ArrayBuffer; newExt: string } | null> {
     const plan = planBatchOutput(ext, options.op);
     if (!plan) return null;
+    if (isAnimatedImageBytes(bytes, ext)) return null;
 
     const drawable = await loadDrawable(new Blob([bytes]));
     if (!drawable) return null;
@@ -155,7 +174,7 @@ async function processImageBytes(
             tw = Math.max(1, Math.round(sw * ratio));
             th = Math.max(1, Math.round(sh * ratio));
         }
-        if (tw > MAX_CANVAS_EDGE || th > MAX_CANVAS_EDGE) return null;
+        if (exceedsCanvasLimit(tw, th)) return null;
 
         const canvas = activeDocument.createElement('canvas');
         canvas.width = tw;
@@ -200,9 +219,14 @@ async function processImageBytes(
         const quality = Math.max(0.05, Math.min(1, options.quality));
         const outBlob = await canvasToBlob(canvas, mime, mime === 'image/png' ? undefined : quality);
         if (!outBlob || outBlob.size === 0) return null;
-        if (options.op === 'compress' && outBlob.size >= bytes.byteLength) return null;
+        // Canvas silently falls back to PNG when the requested encoder is unavailable.
+        const declaredMime = (outBlob.type || '').toLowerCase();
+        if (declaredMime && declaredMime !== mime) return null;
+        const outBytes = await outBlob.arrayBuffer();
+        if (!imageBytesMatchExt(outBytes, plan.ext)) return null;
+        if (options.op === 'compress' && outBytes.byteLength >= bytes.byteLength) return null;
 
-        return { bytes: await outBlob.arrayBuffer(), newExt: plan.ext };
+        return { bytes: outBytes, newExt: plan.ext };
     } finally {
         drawable.release();
     }
@@ -213,10 +237,74 @@ function normalizeExt(ext: string): string {
     return lower === 'jpeg' ? 'jpg' : lower;
 }
 
+async function sameFileContent(app: App, file: TFile, expected: ArrayBuffer): Promise<boolean> {
+    try {
+        const latest = await app.vault.readBinary(file);
+        return bytesEqual(latest, expected);
+    } catch {
+        return false;
+    }
+}
+
+export type BatchCommitResult = 'ok' | 'skipped' | 'rollback-failed';
+
+/**
+ * Writes one processed result back to the vault. The original bytes are
+ * re-read and compared right before writing, so concurrent edits are skipped
+ * instead of overwritten. Same-extension results overwrite in place; format
+ * changes rename first (extension and links) and rename back plus restore the
+ * original bytes when the write fails.
+ */
+export async function commitProcessedImage(
+    app: App,
+    file: TFile,
+    input: ArrayBuffer,
+    out: { bytes: ArrayBuffer; newExt: string }
+): Promise<BatchCommitResult> {
+    const sameExt = normalizeExt(file.extension) === out.newExt;
+    if (sameExt) {
+        if (!(await sameFileContent(app, file, input))) return 'skipped';
+        await app.vault.modifyBinary(file, out.bytes);
+        return 'ok';
+    }
+    const dir = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : '';
+    const newPath = `${dir}${file.basename}.${out.newExt}`;
+    const existing = app.vault.getAbstractFileByPath(newPath);
+    if ((existing && existing !== file) || !(await sameFileContent(app, file, input))) return 'skipped';
+    const oldPath = file.path;
+    await app.fileManager.renameFile(file, newPath);
+    try {
+        await app.vault.modifyBinary(file, out.bytes);
+        return 'ok';
+    } catch (err) {
+        let restored = true;
+        try {
+            if (file.path !== oldPath) {
+                await app.fileManager.renameFile(file, oldPath);
+            }
+        } catch {
+            restored = false;
+        }
+        try {
+            const current = await app.vault.readBinary(file);
+            if (!bytesEqual(current, input)) {
+                await app.vault.modifyBinary(file, input);
+            }
+        } catch {
+            restored = false;
+        }
+        if (!restored) return 'rollback-failed';
+        throw err;
+    }
+}
+
 /**
  * Processes files one by one. Same-format results overwrite the original via
- * vault.modifyBinary; format changes use fileManager.renameFile so internal
- * links stay valid, then write the new bytes (and rename back on failure).
+ * vault.modifyBinary; format changes use fileManager.renameFile (link update
+ * depends on the user's Obsidian setting) then write the new bytes. Before
+ * every write the file content is re-read and compared with the bytes that were
+ * processed, so concurrent edits are skipped instead of overwritten. A failed
+ * format-change write renames back and restores the original bytes when needed.
  */
 export async function runBatch(
     app: App,
@@ -226,6 +314,10 @@ export async function runBatch(
 ): Promise<BatchResult> {
     const msg = getMessages();
     const result: BatchResult = { ok: 0, skipped: 0, failed: 0, savedBytes: 0 };
+    if (batchRunning) {
+        return { ok: 0, skipped: files.length, failed: 0, savedBytes: 0, busy: true };
+    }
+    batchRunning = true;
     const total = files.length;
     const notice = total > 0 ? new Notice(msg.batchProgress(0, total), 0) : null;
 
@@ -242,37 +334,17 @@ export async function runBatch(
                     if (!out) {
                         result.skipped++;
                     } else {
-                        const sameExt = normalizeExt(file.extension) === out.newExt;
-                        if (sameExt) {
-                            await app.vault.modifyBinary(file, out.bytes);
+                        const commit = await commitProcessedImage(app, file, input, out);
+                        if (commit === 'ok') {
                             result.ok++;
                             if (out.bytes.byteLength < input.byteLength) {
                                 result.savedBytes += input.byteLength - out.bytes.byteLength;
                             }
+                        } else if (commit === 'skipped') {
+                            result.skipped++;
                         } else {
-                            const dir = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : '';
-                            const newPath = `${dir}${file.basename}.${out.newExt}`;
-                            const existing = app.vault.getAbstractFileByPath(newPath);
-                            if (existing && existing !== file) {
-                                result.skipped++;
-                            } else {
-                                const oldPath = file.path;
-                                await app.fileManager.renameFile(file, newPath);
-                                try {
-                                    await app.vault.modifyBinary(file, out.bytes);
-                                    result.ok++;
-                                    if (out.bytes.byteLength < input.byteLength) {
-                                        result.savedBytes += input.byteLength - out.bytes.byteLength;
-                                    }
-                                } catch (err) {
-                                    try {
-                                        await app.fileManager.renameFile(file, oldPath);
-                                    } catch {
-                                        // Best-effort rollback; the original error is reported below.
-                                    }
-                                    throw err;
-                                }
-                            }
+                            result.rollbackFailed = (result.rollbackFailed ?? 0) + 1;
+                            result.failed++;
                         }
                     }
                 }
@@ -282,6 +354,7 @@ export async function runBatch(
             onProgress?.(i + 1, total);
         }
     } finally {
+        batchRunning = false;
         notice?.hide();
     }
     return result;
@@ -289,8 +362,15 @@ export async function runBatch(
 
 export function showBatchResult(result: BatchResult): void {
     const msg = getMessages();
+    if (result.busy) {
+        new Notice(msg.batchBusy, 4000);
+        return;
+    }
     const saved = result.savedBytes > 0 ? formatBytesCompact(result.savedBytes) : '';
     new Notice(msg.batchDone(result.ok, result.skipped, result.failed, saved), 6000);
+    if ((result.rollbackFailed ?? 0) > 0) {
+        new Notice(msg.batchRollbackFailed(result.rollbackFailed ?? 0), 8000);
+    }
 }
 
 export interface BatchModalOptions {
@@ -338,7 +418,6 @@ export class BatchProcessModal extends Modal {
         qualitySetting.addSlider(slider => slider
             .setLimits(40, 100, 1)
             .setValue(this.quality)
-            .setDynamicTooltip()
             .onChange(value => {
                 this.quality = value;
                 qualitySetting.setDesc(msg.batchQualityDesc(value));
@@ -378,6 +457,10 @@ export class BatchProcessModal extends Modal {
         cancel.addEventListener('click', () => this.close());
         const start = row.createEl('button', { text: msg.batchStart, cls: 'mod-cta' });
         start.addEventListener('click', () => {
+            if (isBatchRunning()) {
+                new Notice(msg.batchBusy, 4000);
+                return;
+            }
             const files = this.options.files ?? collectBatchFiles(this.app, this.batchScope, this.options.noteFile ?? null);
             const options: BatchOptions = { op: this.op, quality: this.quality, maxEdge: this.maxEdge };
             this.close();

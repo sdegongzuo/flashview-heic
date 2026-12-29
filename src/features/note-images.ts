@@ -2,14 +2,19 @@ import type { App, TFile } from 'obsidian';
 import { requestUrl } from 'obsidian';
 import { getMessages } from '../i18n';
 import {
+    ImageLinkReplacement,
     collectExternalImageTargets,
     dataImageToBytes,
+    detectImageExtFromBytes,
+    estimateBase64Bytes,
     parseDataImageUri,
     planRemoteImageName,
     replaceExternalImageTargets
 } from './note-image-utils';
 
 const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_COUNT = 100;
+const MAX_TOTAL_IMPORT_BYTES = 200 * 1024 * 1024;
 
 export interface ImportNoteImagesResult {
     saved: number;
@@ -17,10 +22,26 @@ export interface ImportNoteImagesResult {
     total: number;
 }
 
+function describeHosts(targets: string[]): string {
+    const hosts = new Set<string>();
+    for (const target of targets) {
+        if (target.toLowerCase().startsWith('data:')) continue;
+        try {
+            hosts.add(new URL(target).host);
+        } catch {
+            // Ignore malformed URLs; they will fail validation later.
+        }
+    }
+    const list = [...hosts];
+    if (list.length === 0) return '';
+    return list.length <= 3 ? list.join(', ') : `${list.slice(0, 3).join(', ')} +${list.length - 3}`;
+}
+
 /**
  * Downloads external (http/https) and decodes Base64 inline images referenced
  * in a note into the vault's attachment folder, then rewrites the note to use
- * local embeds. Runs only on explicit user action.
+ * local embeds. Runs only on explicit user action. Bounded by image count and
+ * total byte budget; actual image bytes are validated before saving.
  */
 export async function importNoteImages(
     app: App,
@@ -38,20 +59,26 @@ export async function importNoteImages(
         return { saved: 0, failed: 0, total: 0 };
     }
 
-    notify(msg.importImagesRunning);
-    const links = new Map<string, string>();
+    const work = targets.slice(0, MAX_REMOTE_IMAGE_COUNT);
+    notify(msg.importImagesRunning(work.length, describeHosts(work)));
+    const replacements = new Map<string, ImageLinkReplacement>();
     const now = new Date();
     let saved = 0;
-    let failed = 0;
+    let failed = targets.length - work.length;
+    let totalBytes = 0;
 
-    for (let i = 0; i < targets.length; i++) {
-        const target = targets[i];
+    for (let i = 0; i < work.length; i++) {
+        const target = work[i];
         try {
             let bytes: ArrayBuffer | null = null;
             let contentType = '';
             if (target.toLowerCase().startsWith('data:')) {
                 const parsed = parseDataImageUri(target);
                 if (!parsed) {
+                    failed++;
+                    continue;
+                }
+                if (estimateBase64Bytes(parsed.base64) > MAX_REMOTE_IMAGE_BYTES) {
                     failed++;
                     continue;
                 }
@@ -81,20 +108,42 @@ export async function importNoteImages(
                 bytes = res.arrayBuffer;
             }
 
-            const plan = planRemoteImageName(target, contentType, i + 1, now);
+            const actualExt = detectImageExtFromBytes(bytes);
+            if (!actualExt) {
+                failed++;
+                continue;
+            }
+            if (totalBytes + bytes.byteLength > MAX_TOTAL_IMPORT_BYTES) {
+                failed++;
+                continue;
+            }
+            totalBytes += bytes.byteLength;
+
+            const plan = planRemoteImageName(target, contentType, i + 1, now, actualExt);
             const path = await app.fileManager.getAvailablePathForAttachment(`${plan.base}.${plan.ext}`, note.path);
             const created = await app.vault.createBinary(path, bytes);
-            const link = app.fileManager.generateMarkdownLink(created, note.path);
-            links.set(target, link);
+            const markdownDest = app.metadataCache.fileToLinktext(created, note.path) || created.path;
+            const htmlSrc = app.vault.getResourcePath(created);
+            replacements.set(target, { markdown: markdownDest, html: htmlSrc });
             saved++;
         } catch {
             failed++;
         }
     }
 
-    if (links.size > 0) {
-        await app.vault.process(note, data => replaceExternalImageTargets(data, links).content);
+    let missing = 0;
+    if (replacements.size > 0) {
+        try {
+            await app.vault.process(note, data => {
+                const res = replaceExternalImageTargets(data, replacements);
+                missing = res.missing;
+                return res.content;
+            });
+        } catch {
+            notify(msg.importImagesNoteChanged);
+            return { saved, failed, total: targets.length };
+        }
     }
-    notify(msg.importImagesDone(saved, failed));
+    notify(msg.importImagesDone(saved, failed, missing));
     return { saved, failed, total: targets.length };
 }

@@ -3186,6 +3186,13 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
     overflow-y: auto;
 }
 
+.flashview-library-unused-note {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-m);
+    background: var(--background-primary-alt);
+}
+
 .flashview-library-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));

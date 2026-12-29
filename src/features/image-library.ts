@@ -2,7 +2,6 @@ import { App, ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import { getMessages } from '../i18n';
 import { formatBytesCompact } from './batch-utils';
 import { confirmDialog } from './modals';
-import { findImageBacklinks } from './vault-actions';
 
 export const VIEW_TYPE_IMAGE_LIBRARY = 'flashview-image-library';
 
@@ -11,6 +10,21 @@ const LIBRARY_IMAGE_EXTS = new Set([
 ]);
 
 export type LibraryFilter = 'all' | 'unused';
+
+/**
+ * Safety gate run right before trashing a selected image. The link index must
+ * be resolved and the freshly re-read reference count must be zero; otherwise
+ * the image is skipped ("skip-referenced") or reported missing.
+ */
+export function canTrashImage(
+    indexReady: boolean,
+    exists: boolean,
+    referenceCount: number
+): 'trash' | 'skip-referenced' | 'missing' {
+    if (!exists) return 'missing';
+    if (!indexReady || referenceCount > 0) return 'skip-referenced';
+    return 'trash';
+}
 type LibrarySort = 'newest' | 'oldest' | 'largest' | 'name';
 
 export interface ImageLibraryHost {
@@ -26,6 +40,15 @@ export interface ImageLibraryPreset {
 }
 
 const THUMB_CONCURRENCY = 2;
+const MAX_THUMB_CACHE = 300;
+
+interface ThumbJob {
+    file: TFile;
+    imgBox: HTMLElement;
+    token: number;
+    mtime: number;
+    size: number;
+}
 
 export class ImageLibraryView extends ItemView {
     private allFiles: TFile[] = [];
@@ -38,9 +61,11 @@ export class ImageLibraryView extends ItemView {
     private sort: LibrarySort = 'newest';
     private refreshTimer: number | null = null;
     private observer: IntersectionObserver | null = null;
-    private loadQueue: Array<{ file: TFile; imgBox: HTMLElement; token: number }> = [];
+    private loadQueue: ThumbJob[] = [];
     private activeLoads = 0;
     private renderToken = 0;
+    /** True once the metadata cache has resolved initial links; unused detection waits for it. */
+    private indexReady = false;
 
     private countEl: HTMLElement | null = null;
     private selectedEl: HTMLElement | null = null;
@@ -79,18 +104,27 @@ export class ImageLibraryView extends ItemView {
         this.registerEvent(vault.on('delete', file => {
             if (file instanceof TFile && this.isImageFile(file)) {
                 this.selected.delete(file.path);
-                this.thumbCache.delete(file.path);
+                this.invalidateThumbs(file.path);
                 this.scheduleRefresh();
             }
         }));
         this.registerEvent(vault.on('rename', (file, oldPath) => {
             if (file instanceof TFile && this.isImageFile(file)) {
                 if (this.selected.delete(oldPath)) this.selected.add(file.path);
-                this.thumbCache.delete(oldPath);
+                this.invalidateThumbs(oldPath);
                 this.scheduleRefresh();
             }
         }));
-        this.registerEvent(this.host.app.metadataCache.on('resolved', () => this.scheduleRefresh()));
+        this.registerEvent(vault.on('modify', file => {
+            if (file instanceof TFile && this.isImageFile(file)) {
+                this.invalidateThumbs(file.path);
+                this.scheduleRefresh();
+            }
+        }));
+        this.registerEvent(this.host.app.metadataCache.on('resolved', () => {
+            this.indexReady = true;
+            this.scheduleRefresh();
+        }));
         this.refresh();
     }
 
@@ -99,7 +133,13 @@ export class ImageLibraryView extends ItemView {
             window.clearTimeout(this.refreshTimer);
             this.refreshTimer = null;
         }
+        this.renderToken++;
         this.teardownLoads();
+        this.thumbCache.clear();
+        this.selected.clear();
+        this.unusedMap.clear();
+        this.allFiles = [];
+        this.shownFiles = [];
         this.contentEl.empty();
     }
 
@@ -109,11 +149,45 @@ export class ImageLibraryView extends ItemView {
         if (preset.query !== undefined) this.query = preset.query;
         if (this.filterSelect) this.filterSelect.value = this.filter;
         if (this.searchInput) this.searchInput.value = this.query;
+        this.shownFiles = this.computeShown();
+        this.pruneSelectionToShown();
         this.refresh();
     }
 
     private isImageFile(file: TFile): boolean {
         return LIBRARY_IMAGE_EXTS.has(file.extension.toLowerCase());
+    }
+
+    private thumbKey(file: TFile): string {
+        return `${file.path}|${file.stat.mtime}|${file.stat.size}`;
+    }
+
+    private getCachedThumb(file: TFile): string | undefined {
+        const key = this.thumbKey(file);
+        const cached = this.thumbCache.get(key);
+        if (cached === undefined) return undefined;
+        // Move to the end so the Map behaves as an LRU list.
+        this.thumbCache.delete(key);
+        this.thumbCache.set(key, cached);
+        return cached;
+    }
+
+    private setCachedThumb(file: TFile, url: string): void {
+        const key = this.thumbKey(file);
+        if (this.thumbCache.has(key)) this.thumbCache.delete(key);
+        this.thumbCache.set(key, url);
+        while (this.thumbCache.size > MAX_THUMB_CACHE) {
+            const oldest = this.thumbCache.keys().next();
+            if (oldest.done) break;
+            this.thumbCache.delete(oldest.value);
+        }
+    }
+
+    private invalidateThumbs(path: string): void {
+        const prefix = `${path}|`;
+        for (const key of [...this.thumbCache.keys()]) {
+            if (key.startsWith(prefix)) this.thumbCache.delete(key);
+        }
     }
 
     private scheduleRefresh(): void {
@@ -122,6 +196,37 @@ export class ImageLibraryView extends ItemView {
             this.refreshTimer = null;
             this.refresh();
         }, 350);
+    }
+
+    private detectIndexReady(): boolean {
+        if (this.indexReady) return true;
+        const cache = this.host.app.metadataCache;
+        const resolved = cache?.resolvedLinks ?? {};
+        const markdownFiles = this.host.app.vault.getMarkdownFiles();
+        if (markdownFiles.length === 0) {
+            this.indexReady = true;
+            return true;
+        }
+        // The cache exposes an entry (possibly empty) for every Markdown file once resolved.
+        if (Object.keys(resolved).length > 0 && markdownFiles.every(f => Object.prototype.hasOwnProperty.call(resolved, f.path))) {
+            this.indexReady = true;
+            return true;
+        }
+        return false;
+    }
+
+    /** Builds reference counts for every target path in a single pass over resolvedLinks. */
+    private buildBacklinkCounts(): Map<string, number> {
+        const counts = new Map<string, number>();
+        const resolved = this.host.app.metadataCache?.resolvedLinks ?? {};
+        for (const targets of Object.values(resolved)) {
+            if (!targets) continue;
+            for (const [target, n] of Object.entries(targets)) {
+                if (!n || n <= 0) continue;
+                counts.set(target, (counts.get(target) ?? 0) + n);
+            }
+        }
+        return counts;
     }
 
     private buildUi(): void {
@@ -151,6 +256,8 @@ export class ImageLibraryView extends ItemView {
         searchInput.value = this.query;
         searchInput.addEventListener('input', () => {
             this.query = searchInput.value;
+            this.shownFiles = this.computeShown();
+            this.pruneSelectionToShown();
             this.render();
         });
         this.searchInput = searchInput;
@@ -164,6 +271,8 @@ export class ImageLibraryView extends ItemView {
         filterSelect.value = this.filter;
         filterSelect.addEventListener('change', () => {
             this.filter = filterSelect.value === 'unused' ? 'unused' : 'all';
+            this.shownFiles = this.computeShown();
+            this.pruneSelectionToShown();
             this.render();
         });
         this.filterSelect = filterSelect;
@@ -226,20 +335,31 @@ export class ImageLibraryView extends ItemView {
         return btn;
     }
 
+    private pruneSelectionToShown(): void {
+        const shown = new Set(this.shownFiles.map(f => f.path));
+        for (const path of [...this.selected]) {
+            if (!shown.has(path)) this.selected.delete(path);
+        }
+    }
+
     private refresh(): void {
         if (!this.bodyEl) return;
         const vault = this.host.app.vault;
         this.allFiles = vault.getFiles().filter(f => this.isImageFile(f));
+        this.detectIndexReady();
+        const counts = this.buildBacklinkCounts();
         this.unusedMap.clear();
         for (const file of this.allFiles) {
-            this.unusedMap.set(file.path, findImageBacklinks(this.host.app, file).length === 0);
+            // Unused is a candidate flag only: it requires a resolved link index.
+            this.unusedMap.set(file.path, this.indexReady && (counts.get(file.path) ?? 0) === 0);
         }
         const validPaths = new Set(this.allFiles.map(f => f.path));
         for (const path of [...this.selected]) {
             if (!validPaths.has(path)) this.selected.delete(path);
         }
-        for (const path of [...this.thumbCache.keys()]) {
-            if (!validPaths.has(path)) this.thumbCache.delete(path);
+        for (const key of [...this.thumbCache.keys()]) {
+            const path = key.slice(0, key.indexOf('|'));
+            if (!validPaths.has(path)) this.thumbCache.delete(key);
         }
         this.render();
     }
@@ -275,6 +395,7 @@ export class ImageLibraryView extends ItemView {
         this.renderToken++;
         this.teardownLoads();
         this.shownFiles = this.computeShown();
+        this.pruneSelectionToShown();
 
         const totalSize = this.shownFiles.reduce((sum, f) => sum + (f.stat.size || 0), 0);
         this.countEl?.setText(`${msg.libraryCount(this.shownFiles.length, this.allFiles.length)} · ${formatBytesCompact(totalSize)}`);
@@ -283,7 +404,15 @@ export class ImageLibraryView extends ItemView {
         const body = this.bodyEl;
         body.empty();
 
+        if (this.filter === 'unused') {
+            body.createDiv({
+                cls: 'flashview-modal-note flashview-library-unused-note',
+                text: this.indexReady ? msg.libraryUnusedNote : msg.libraryIndexing
+            });
+        }
+
         if (this.shownFiles.length === 0) {
+            if (this.filter === 'unused' && !this.indexReady) return;
             body.createDiv({ cls: 'flashview-library-empty', text: msg.libraryEmpty });
             return;
         }
@@ -319,7 +448,7 @@ export class ImageLibraryView extends ItemView {
             });
             thumbBox.addEventListener('click', () => this.host.openInLightbox(file));
 
-            const cached = this.thumbCache.get(file.path);
+            const cached = this.getCachedThumb(file);
             if (cached) {
                 this.mountThumb(thumbBox, cached, file.name);
             } else {
@@ -358,7 +487,7 @@ export class ImageLibraryView extends ItemView {
     }
 
     private enqueueThumb(file: TFile, imgBox: HTMLElement, token: number): void {
-        this.loadQueue.push({ file, imgBox, token });
+        this.loadQueue.push({ file, imgBox, token, mtime: file.stat.mtime, size: file.stat.size });
         this.pumpThumbs();
     }
 
@@ -367,7 +496,8 @@ export class ImageLibraryView extends ItemView {
             const job = this.loadQueue.shift();
             if (!job) return;
             if (job.token !== this.renderToken) continue;
-            const cached = this.thumbCache.get(job.file.path);
+            if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) continue;
+            const cached = this.getCachedThumb(job.file);
             if (cached) {
                 this.mountThumb(job.imgBox, cached, job.file.name);
                 continue;
@@ -376,7 +506,8 @@ export class ImageLibraryView extends ItemView {
             void this.host.resolveThumb(job.file)
                 .then(url => {
                     if (!url) return;
-                    this.thumbCache.set(job.file.path, url);
+                    if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) return;
+                    this.setCachedThumb(job.file, url);
                     if (job.token === this.renderToken && job.imgBox.isConnected) {
                         this.mountThumb(job.imgBox, url, job.file.name);
                     }
@@ -441,12 +572,12 @@ export class ImageLibraryView extends ItemView {
 
     private syncTileSelection(): void {
         this.gridEl?.querySelectorAll('.flashview-library-tile').forEach(el => {
-            if (!el.instanceOf(HTMLElement)) return;
+            if (!(el instanceof HTMLElement)) return;
             const path = el.getAttribute('data-path') ?? '';
             const isSelected = this.selected.has(path);
             el.toggleClass('is-selected', isSelected);
             const check = el.querySelector('input.flashview-library-check');
-            if (check && check.instanceOf(HTMLInputElement)) check.checked = isSelected;
+            if (check instanceof HTMLInputElement) check.checked = isSelected;
         });
     }
 
@@ -454,27 +585,50 @@ export class ImageLibraryView extends ItemView {
         const msg = getMessages();
         const files = this.selectedFiles();
         if (files.length === 0) return;
+        const shownSet = new Set(this.shownFiles.map(f => f.path));
+        const hidden = files.filter(f => !shownSet.has(f.path)).length;
+        const sample = files.slice(0, 6).map(f => f.path).join(', ') + (files.length > 6 ? `, +${files.length - 6}` : '');
         const confirmed = await confirmDialog(this.host.app, {
             title: msg.trashConfirmTitle,
-            body: msg.libraryConfirmDeleteBody(files.length),
+            body: msg.libraryConfirmDeleteBody(files.length, sample, hidden),
             confirmText: msg.trashConfirmBtn,
             danger: true
         });
         if (!confirmed) return;
 
+        // References are re-checked right before trashing: the link index must be
+        // ready and a reference may have been added while the dialog was open.
+        this.detectIndexReady();
+        const counts = this.buildBacklinkCounts();
         let trashed = 0;
         let failed = 0;
+        let skippedReferenced = 0;
         for (const file of files) {
+            const fresh = this.host.app.vault.getAbstractFileByPath(file.path);
+            const existing = fresh instanceof TFile && fresh === file ? fresh : null;
+            const decision = canTrashImage(this.indexReady, existing !== null, counts.get(file.path) ?? 0);
+            if (decision === 'missing') {
+                failed++;
+                this.selected.delete(file.path);
+                continue;
+            }
+            if (decision === 'skip-referenced') {
+                skippedReferenced++;
+                this.selected.delete(file.path);
+                continue;
+            }
+            if (!existing) continue;
             try {
-                await this.host.app.fileManager.trashFile(file);
+                await this.host.app.fileManager.trashFile(existing);
                 trashed++;
                 this.selected.delete(file.path);
-                this.thumbCache.delete(file.path);
+                this.invalidateThumbs(file.path);
             } catch {
                 failed++;
             }
         }
         if (trashed > 0) new Notice(msg.libraryMovedToTrash(trashed), 4000);
+        if (skippedReferenced > 0) new Notice(msg.librarySkipReferenced(skippedReferenced), 6000);
         if (failed > 0) new Notice(msg.libraryTrashFailed(failed), 5000);
         this.refresh();
     }

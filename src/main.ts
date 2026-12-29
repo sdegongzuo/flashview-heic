@@ -28,7 +28,7 @@ import {
 } from './features/vault-actions';
 import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { BatchProcessModal, BatchScope } from './features/batch-process';
-import { clampEmbedWidth, readEmbedWidth, updateEmbedWidthInEditor } from './features/embed-width';
+import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrences, readEmbedWidth, updateEmbedWidthInEditor } from './features/embed-width';
 import {
     ImageLibraryHost,
     ImageLibraryPreset,
@@ -1047,9 +1047,12 @@ interface ResizeDragState {
     startWidth: number;
     naturalWidth: number;
     width: number;
-    lineHint: number | undefined;
+    lineHint: number;
+    occurrenceIndex: number;
     moved: boolean;
 }
+
+type EmbedWidthTarget = { line: number; occurrenceIndex: number };
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
     png: 'image/png',
@@ -1224,7 +1227,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             const newKey = this.cacheKey(f);
             // Only re-render embeds whose rendered file version actually changed.
             activeDocument.querySelectorAll('.internal-embed').forEach(el => {
-                if (!el.instanceOf(HTMLElement)) return;
+                if (!(el.instanceOf(HTMLElement))) return;
                 const rawSrc = el.getAttribute('src');
                 if (!rawSrc) return;
                 const src = rawSrc.split('|')[0].trim();
@@ -1359,18 +1362,17 @@ export default class FlashViewHeicPlugin extends Plugin {
                     }
                     return;
                 }
-                if (!child.instanceOf(HTMLElement)) return;
+                if (!(child.instanceOf(HTMLElement))) return;
                 if (child.hasClass('heic-own')) return;
                 if (child.hasClass('heic-hidden')) return;
                 child.addClass('heic-hidden');
             });
         }
 
-        if (this.settings.autoInvertWhiteInDark) {
-            root.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
-                if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
-            });
-        }
+        // Always run so turning the setting off clears previously inverted images.
+        root.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
+            if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
+        });
     }
 
     private applySize(embed: HTMLElement, visual: HTMLElement) {
@@ -2890,7 +2892,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         let seq = 0;
 
         nodes.forEach(rawNode => {
-            if (!rawNode.instanceOf(HTMLElement)) return;
+            if (!(rawNode.instanceOf(HTMLElement))) return;
             if (rawNode.closest('.heic-lightbox')) return;
             if (!this.isElementVisible(rawNode)) return;
 
@@ -3547,11 +3549,11 @@ export default class FlashViewHeicPlugin extends Plugin {
                 setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
             }
         });
-        if (this.settings.autoInvertWhiteInDark) {
-            activeDocument.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
-                if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
-            });
-        }
+        // Always run: applyStandardAutoInvert removes the class when the setting is off
+        // or the theme switched to light, so stale inversions are cleared on toggle/css-change.
+        activeDocument.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
+            if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
+        });
     }
 
     /* ---- Image tools: menus, width resize, library, batch, import -------- */
@@ -3617,7 +3619,7 @@ export default class FlashViewHeicPlugin extends Plugin {
 
         // 5. Dark-mode auto invert re-evaluation on theme switch
         this.registerEvent(this.app.workspace.on('css-change', () => {
-            if (this.settings.autoInvertWhiteInDark) this.refreshRenderedImages();
+            this.refreshRenderedImages();
         }));
     }
 
@@ -3664,8 +3666,58 @@ export default class FlashViewHeicPlugin extends Plugin {
         return 300;
     }
 
-    private applyEmbedWidthToEditor(editor: Editor, file: TFile, width: number | null, lineHint: number | undefined, notify: boolean): void {
-        const outcome = updateEmbedWidthInEditor(editor, { path: file.path, name: file.name }, width, lineHint);
+    /**
+     * Maps a rendered embed element back to its source occurrence so width edits
+     * never touch a different embed of the same image. A single occurrence in
+     * the note is unambiguous; with several occurrences only Reading view has a
+     * reliable 1:1 DOM-to-source order, otherwise the result is "ambiguous".
+     */
+    private resolveEmbedWidthTarget(embed: HTMLElement, view: MarkdownView, file: TFile): EmbedWidthTarget | 'ambiguous' | null {
+        const ref = { path: file.path, name: file.name };
+        const occurrences: EmbedOccurrence[] = findEmbedOccurrences(view.editor.getValue(), ref);
+        if (occurrences.length === 0) return null;
+        if (occurrences.length === 1) {
+            return { line: occurrences[0].line, occurrenceIndex: occurrences[0].indexOnLine };
+        }
+        let mode = '';
+        try {
+            mode = view.getMode();
+        } catch {
+            mode = '';
+        }
+        if (mode === 'preview') {
+            const preview = view.containerEl.querySelector('.markdown-preview-view');
+            if (preview) {
+                const sourcePath = view.file?.path;
+                const domEmbeds = Array.from(preview.querySelectorAll('.internal-embed')).filter(el => {
+                    if (!(el.instanceOf(HTMLElement))) return false;
+                    if (el.closest('.markdown-embed')) return false;
+                    const resolved = this.resolveFileForEmbedElement(el, sourcePath);
+                    return !!resolved && resolved.path === file.path;
+                });
+                const ordinal = domEmbeds.indexOf(embed);
+                if (ordinal >= 0 && domEmbeds.length === occurrences.length) {
+                    return { line: occurrences[ordinal].line, occurrenceIndex: occurrences[ordinal].indexOnLine };
+                }
+            }
+        }
+        return 'ambiguous';
+    }
+
+    private notifyAmbiguousWidth(): void {
+        new Notice(getMessages().noticeWidthAmbiguous);
+    }
+
+    private applyEmbedWidthToEditor(
+        editor: Editor,
+        file: TFile,
+        width: number | null,
+        target: EmbedWidthTarget | null,
+        notify: boolean
+    ): void {
+        const outcome = target
+            ? updateEmbedWidthInEditor(editor, { path: file.path, name: file.name }, width, target.line, target.occurrenceIndex)
+            : updateEmbedWidthInEditor(editor, { path: file.path, name: file.name }, width);
         if (!notify) return;
         const msg = getMessages();
         if (outcome === 'not-found') {
@@ -3691,6 +3743,13 @@ export default class FlashViewHeicPlugin extends Plugin {
         event.preventDefault();
         event.stopPropagation();
 
+        const widthTarget = this.resolveEmbedWidthTarget(embed, view, file);
+        if (widthTarget === 'ambiguous') {
+            this.notifyAmbiguousWidth();
+            return;
+        }
+        if (!widthTarget) return;
+
         const natural = this.getEmbedNaturalWidth(embed);
         const current = this.getEmbedCurrentWidth(embed);
         const baseWidth = current > 0 ? current : (natural > 0 ? natural : 300);
@@ -3699,7 +3758,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         const next = clampEmbedWidth(baseWidth + step * delta);
         if (next === baseWidth) return;
         const width = natural > 0 && next === natural ? null : next;
-        this.applyEmbedWidthToEditor(view.editor, file, width, view.editor.getCursor().line, false);
+        this.applyEmbedWidthToEditor(view.editor, file, width, widthTarget, false);
     }
 
     private handleEmbedResizeHover(event: PointerEvent): void {
@@ -3742,6 +3801,13 @@ export default class FlashViewHeicPlugin extends Plugin {
         const file = this.resolveFileForEmbedElement(embed, view.file.path);
         if (!file || !this.isAnyImagePath(file.path)) return;
 
+        const widthTarget = this.resolveEmbedWidthTarget(embed, view, file);
+        if (widthTarget === 'ambiguous') {
+            this.notifyAmbiguousWidth();
+            return;
+        }
+        if (!widthTarget) return;
+
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
@@ -3756,7 +3822,8 @@ export default class FlashViewHeicPlugin extends Plugin {
             startWidth,
             naturalWidth: this.getEmbedNaturalWidth(embed),
             width: startWidth,
-            lineHint: view.editor.getCursor().line,
+            lineHint: widthTarget.line,
+            occurrenceIndex: widthTarget.occurrenceIndex,
             moved: false
         };
         embed.addClass('heic-resizing');
@@ -3815,7 +3882,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         if (drag.naturalWidth > 0 && Math.abs(width - drag.naturalWidth) <= Math.max(2, Math.round(drag.naturalWidth * 0.01))) {
             width = null;
         }
-        this.applyEmbedWidthToEditor(drag.editor, drag.file, width, drag.lineHint, true);
+        this.applyEmbedWidthToEditor(drag.editor, drag.file, width, { line: drag.lineHint, occurrenceIndex: drag.occurrenceIndex }, true);
     }
 
     private cancelEmbedResize(): void {
@@ -3854,6 +3921,8 @@ export default class FlashViewHeicPlugin extends Plugin {
         const msg = getMessages();
         const sourcePath = info?.file?.path;
         const target = this.lastContextTarget;
+        // Consume the recorded target so a stale element never drives a later menu.
+        this.lastContextTarget = null;
         let embed: HTMLElement | null = null;
         let img: HTMLImageElement | null = null;
         if (target instanceof Element) {
@@ -3873,9 +3942,24 @@ export default class FlashViewHeicPlugin extends Plugin {
         if (file && this.isAnyImagePath(file.path)) {
             const imageFile = file;
             const cursorLine = editor.getCursor().line;
-            const lineText = editor.getLine(cursorLine) ?? '';
-            const current = readEmbedWidth(lineText, { path: imageFile.path, name: imageFile.name });
+            let widthTarget: EmbedWidthTarget | 'ambiguous' | null = null;
+            if (embed) {
+                const embedView = this.findMarkdownViewForElement(embed);
+                if (embedView) widthTarget = this.resolveEmbedWidthTarget(embed, embedView, imageFile);
+            }
+            const targetLine = typeof widthTarget === 'object' && widthTarget !== null ? widthTarget.line : cursorLine;
+            const lineText = editor.getLine(targetLine) ?? '';
+            const current = widthTarget === 'ambiguous'
+                ? { matched: false, width: null as number | null }
+                : readEmbedWidth(lineText, { path: imageFile.path, name: imageFile.name });
             const naturalWidth = embed ? this.getEmbedNaturalWidth(embed) : 0;
+            const applyWidth = (value: number | null) => {
+                if (widthTarget === 'ambiguous') {
+                    this.notifyAmbiguousWidth();
+                    return;
+                }
+                this.applyEmbedWidthToEditor(editor, imageFile, value, widthTarget, true);
+            };
 
             menu.addItem(item => item
                 .setTitle(msg.menuOpenInLightbox)
@@ -3889,17 +3973,17 @@ export default class FlashViewHeicPlugin extends Plugin {
                     menu.addItem(item => item
                         .setTitle(msg.menuWidthPercent(pct))
                         .setChecked(current.matched && current.width === px)
-                        .onClick(() => this.applyEmbedWidthToEditor(editor, imageFile, px, cursorLine, true)));
+                        .onClick(() => applyWidth(px)));
                 }
             }
             menu.addItem(item => item
                 .setTitle(msg.menuWidthReset)
                 .setChecked(current.matched && current.width === null)
-                .onClick(() => this.applyEmbedWidthToEditor(editor, imageFile, null, cursorLine, true)));
+                .onClick(() => applyWidth(null)));
             menu.addItem(item => item
                 .setTitle(msg.menuWidthCustom)
                 .onClick(() => {
-                    void this.promptCustomWidth(editor, imageFile, current.width ?? (naturalWidth > 0 ? naturalWidth : undefined), cursorLine);
+                    void this.promptCustomWidth(editor, imageFile, current.width ?? (naturalWidth > 0 ? naturalWidth : undefined), widthTarget);
                 }));
             menu.addSeparator();
             menu.addItem(item => item
@@ -3986,7 +4070,12 @@ export default class FlashViewHeicPlugin extends Plugin {
         this.launchLightbox([item], 0, 'folder');
     }
 
-    private async promptCustomWidth(editor: Editor, file: TFile, initial: number | undefined, lineHint: number): Promise<void> {
+    private async promptCustomWidth(
+        editor: Editor,
+        file: TFile,
+        initial: number | undefined,
+        target: EmbedWidthTarget | 'ambiguous' | null
+    ): Promise<void> {
         const msg = getMessages();
         const value = await promptText(this.app, {
             title: msg.menuWidthCustomTitle,
@@ -3996,9 +4085,13 @@ export default class FlashViewHeicPlugin extends Plugin {
             confirmText: msg.dialogOk
         });
         if (value === null) return;
+        if (target === 'ambiguous') {
+            this.notifyAmbiguousWidth();
+            return;
+        }
         const trimmed = value.trim();
         if (!trimmed) {
-            this.applyEmbedWidthToEditor(editor, file, null, lineHint, true);
+            this.applyEmbedWidthToEditor(editor, file, null, target, true);
             return;
         }
         const parsed = Math.round(Number(trimmed));
@@ -4006,13 +4099,14 @@ export default class FlashViewHeicPlugin extends Plugin {
             new Notice(msg.noticeWidthFailed);
             return;
         }
-        this.applyEmbedWidthToEditor(editor, file, clampEmbedWidth(parsed), lineHint, true);
+        this.applyEmbedWidthToEditor(editor, file, clampEmbedWidth(parsed), target, true);
     }
 
     private async promptRenameImage(file: TFile): Promise<void> {
         const msg = getMessages();
         const value = await promptText(this.app, {
             title: msg.menuRenameImage,
+            description: file.path,
             initialValue: file.basename,
             confirmText: msg.renameConfirm
         });
@@ -4031,7 +4125,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         const msg = getMessages();
         const confirmed = await confirmDialog(this.app, {
             title: msg.trashConfirmTitle,
-            body: msg.libraryConfirmDeleteBody(1),
+            body: msg.libraryConfirmDeleteBody(1, file.path, 0),
             confirmText: msg.trashConfirmBtn,
             danger: true
         });
@@ -4058,10 +4152,34 @@ export default class FlashViewHeicPlugin extends Plugin {
             const base64 = arrayBufferToBase64(buffer);
             const mime = mimeForImageExtension(file.extension);
             await navigator.clipboard.writeText(`data:${mime};base64,${base64}`);
-            new Notice(msg.noticeCopied);
+            new Notice(msg.noticeBase64Copied);
         } catch {
             new Notice(msg.noticeCopyFailed);
         }
+    }
+
+    /** Copies the bytes behind a blob: URL into a data URL so it survives cache eviction. */
+    private blobUrlToDataUrl(url: string): Promise<string | null> {
+        return new Promise(resolve => {
+            try {
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', url, true);
+                xhr.responseType = 'arraybuffer';
+                xhr.onload = () => {
+                    const buf = xhr.response as ArrayBuffer | null;
+                    if (!buf || buf.byteLength === 0) {
+                        resolve(null);
+                        return;
+                    }
+                    const mime = (xhr.getResponseHeader('content-type') ?? 'image/png').split(';')[0].trim() || 'image/png';
+                    resolve(`data:${mime};base64,${arrayBufferToBase64(buf)}`);
+                };
+                xhr.onerror = () => resolve(null);
+                xhr.send();
+            } catch {
+                resolve(null);
+            }
+        });
     }
 
     private async openImageLibrary(preset?: ImageLibraryPreset): Promise<void> {
@@ -4090,7 +4208,9 @@ export default class FlashViewHeicPlugin extends Plugin {
         if (quick) return quick;
         try {
             const entry = await this.decodeHeicForLightbox(file, false);
-            return entry.url;
+            // The decoded entry is a blob: URL owned by the decode cache, which may
+            // revoke it at any time; copy the bytes into a stable data URL instead.
+            return await this.blobUrlToDataUrl(entry.url);
         } catch {
             return null;
         }

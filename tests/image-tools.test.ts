@@ -1,12 +1,51 @@
 import { describe, expect, it } from 'vitest';
-import { applyWidthToLine, findNearestEmbedLine, clampEmbedWidth, readEmbedWidth, updateEmbedWidthInEditor } from '../src/features/embed-width';
+import { applyWidthToLine, applyWidthToLineOccurrence, countEmbedsOnLine, findEmbedOccurrences, findNearestEmbedLine, clampEmbedWidth, readEmbedWidth, updateEmbedWidthInEditor } from '../src/features/embed-width';
 import { buildPastedBaseNames, extensionFromMime, resolvePasteTarget } from '../src/features/paste-utils';
-import { collectExternalImageTargets, replaceExternalImageTargets, parseDataImageUri, dataImageToBytes, planRemoteImageName, arrayBufferToBase64 } from '../src/features/note-image-utils';
+import { collectExternalImageTargets, replaceExternalImageTargets, parseDataImageUri, dataImageToBytes, planRemoteImageName, arrayBufferToBase64, detectImageExtFromBytes, estimateBase64Bytes, ImageLinkReplacement } from '../src/features/note-image-utils';
 import { isMostlyLightPixels } from '../src/features/auto-invert';
-import { planBatchOutput, isBatchEligibleExt } from '../src/features/batch-utils';
+import { planBatchOutput, isBatchEligibleExt, isAnimatedImageBytes, imageBytesMatchExt, bytesEqual, exceedsCanvasLimit, MAX_CANVAS_PIXELS } from '../src/features/batch-utils';
 
 const photo = { path: 'attachments/IMG_001.heic', name: 'IMG_001.heic' };
 const shot = { path: 'attachments/shot.png', name: 'shot.png' };
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function bytes(...arr: number[]): ArrayBuffer {
+    return new Uint8Array(arr).buffer;
+}
+
+function asciiBytes(text: string): number[] {
+    return text.split('').map(c => c.charCodeAt(0));
+}
+
+function concat(a: ArrayBuffer, b: ArrayBuffer): ArrayBuffer {
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(new Uint8Array(a), 0);
+    out.set(new Uint8Array(b), a.byteLength);
+    return out.buffer;
+}
+
+function chunkBytes(type: string, data: number[] = []): number[] {
+    const len = data.length;
+    return [(len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff, ...asciiBytes(type), ...data, 0, 0, 0, 0];
+}
+
+function webpChunk(type: string, data: number[]): number[] {
+    const len = data.length;
+    return [...asciiBytes(type), len & 0xff, (len >>> 8) & 0xff, (len >>> 16) & 0xff, (len >>> 24) & 0xff, ...data];
+}
+
+function riffWebp(...chunks: number[][]): ArrayBuffer {
+    const body = [...asciiBytes('WEBP'), ...chunks.flat()];
+    const len = body.length;
+    return bytes(...asciiBytes('RIFF'), len & 0xff, (len >>> 8) & 0xff, (len >>> 16) & 0xff, (len >>> 24) & 0xff, ...body);
+}
+
+function ftyp(brand: string, compat: string[] = []): ArrayBuffer {
+    const size = 16 + compat.length * 4;
+    const out = [size >>> 24, (size >>> 16) & 0xff, (size >>> 8) & 0xff, size & 0xff, ...asciiBytes('ftyp'), ...asciiBytes(brand), 0, 0, 0, 0];
+    for (const c of compat) out.push(...asciiBytes(c));
+    return bytes(...out);
+}
 
 function makePixels(fill: [number, number, number, number], count: number, extra?: Array<[number, number, number, number]>): Uint8ClampedArray {
     const data = new Uint8ClampedArray((count + (extra?.length ?? 0)) * 4);
@@ -73,6 +112,40 @@ describe('embed-width helpers', () => {
         expect(clampEmbedWidth(5)).toBe(40);
         expect(clampEmbedWidth(99999)).toBe(4000);
     });
+
+    it('targets a specific occurrence and lists embeds in document order', () => {
+        const line = '![[IMG_001.heic|300]] and ![shot|200](attachments/shot.png) and ![[IMG_001.heic]]';
+        expect(countEmbedsOnLine(line, photo)).toBe(2);
+        expect(countEmbedsOnLine(line, shot)).toBe(1);
+        expect(applyWidthToLineOccurrence(line, photo, 1, 640).line)
+            .toBe('![[IMG_001.heic|300]] and ![shot|200](attachments/shot.png) and ![[IMG_001.heic|640]]');
+        expect(applyWidthToLineOccurrence(line, photo, 0, null).line)
+            .toBe('![[IMG_001.heic]] and ![shot|200](attachments/shot.png) and ![[IMG_001.heic]]');
+        const doc = ['![[IMG_001.heic]]', 'text', '![[IMG_001.heic|300]] ![[IMG_001.heic|400]]'].join('\n');
+        expect(findEmbedOccurrences(doc, photo)).toEqual([
+            { line: 0, indexOnLine: 0 },
+            { line: 2, indexOnLine: 0 },
+            { line: 2, indexOnLine: 1 }
+        ]);
+    });
+
+    it('updates the exact hinted line and occurrence', () => {
+        const state = { lines: ['![[IMG_001.heic|300]]', 'middle', '![[IMG_001.heic|300]] ![[IMG_001.heic|400]]'] };
+        const editor = {
+            getValue: () => state.lines.join('\n'),
+            getCursor: () => ({ line: 0, ch: 0 }),
+            replaceRange: (replacement: string, from: { line: number }, to: { line: number }) => {
+                state.lines[from.line] = replacement;
+                expect(from.line).toBe(to.line);
+            }
+        };
+        expect(updateEmbedWidthInEditor(editor, photo, 500, 2, 1)).toBe('updated');
+        expect(state.lines[0]).toBe('![[IMG_001.heic|300]]');
+        expect(state.lines[2]).toBe('![[IMG_001.heic|300]] ![[IMG_001.heic|500]]');
+        expect(updateEmbedWidthInEditor(editor, photo, 600, 1, 0)).toBe('not-found');
+        expect(updateEmbedWidthInEditor(editor, photo, 600, 2, 5)).toBe('not-found');
+        expect(updateEmbedWidthInEditor(editor, photo, 600, 9)).toBe('not-found');
+    });
 });
 
 describe('paste naming and format helpers', () => {
@@ -117,28 +190,57 @@ describe('note image import helpers', () => {
         ]);
     });
 
-    it('replaces matched references with embed links and keeps others', () => {
+    it('ignores images in code blocks, inline code and escaped markers', () => {
         const content = [
-            'Before',
-            '![a](https://example.com/a.png "title")',
-            '<img alt="x" src="https://example.com/b.webp" />',
+            '![real](https://example.com/a.png)',
+            '`![inline](https://example.com/inline.png)`',
+            '\\![escaped](https://example.com/escaped.png)',
+            '```md',
+            '![fenced](https://example.com/fenced.png)',
+            '```',
+            '~~~',
+            '<img src="https://example.com/tilde.png">',
+            '~~~',
+            '![after](https://example.com/after.png)'
+        ].join('\n');
+        expect(collectExternalImageTargets(content).targets).toEqual([
+            'https://example.com/a.png',
+            'https://example.com/after.png'
+        ]);
+    });
+
+    it('replaces only destinations, preserving alt text, size markers and titles', () => {
+        const content = [
+            '![alt|300](https://example.com/a(1).png "my title")',
+            '<img alt="x" src="https://example.com/b.webp?x=1&amp;y=2" width="300" />',
             '![c](https://example.com/keep.png)',
             '![d](data:image/png;base64,AAAA)'
         ].join('\n');
-        const links = new Map<string, string>([
-            ['https://example.com/a.png', '[[a.png]]'],
-            ['https://example.com/b.webp', '[[b.webp|300]]'],
-            ['data:image/png;base64,AAAA', '[[c.png]]']
+        const links = new Map<string, ImageLinkReplacement>([
+            ['https://example.com/a(1).png', { markdown: 'a 1.png', html: 'app://a%201.png' }],
+            ['https://example.com/b.webp?x=1&amp;y=2', { markdown: 'b.webp', html: 'app://b.webp?a=1&b=2' }],
+            ['data:image/png;base64,AAAA', { markdown: 'c.png', html: 'app://c.png' }]
         ]);
         const res = replaceExternalImageTargets(content, links);
         expect(res.replaced).toBe(3);
+        expect(res.missing).toBe(0);
         expect(res.content).toBe([
-            'Before',
-            '![[a.png]]',
-            '![[b.webp|300]]',
+            '![alt|300](<a 1.png> "my title")',
+            '<img alt="x" src="app://b.webp?a=1&amp;b=2" width="300" />',
             '![c](https://example.com/keep.png)',
-            '![[c.png]]'
+            '![d](c.png)'
         ].join('\n'));
+    });
+
+    it('reports references that disappeared while downloading', () => {
+        const links = new Map<string, ImageLinkReplacement>([
+            ['https://example.com/a.png', { markdown: 'a.png', html: 'app://a.png' }],
+            ['https://example.com/gone.png', { markdown: 'gone.png', html: 'app://gone.png' }]
+        ]);
+        const res = replaceExternalImageTargets('![a](https://example.com/a.png)', links);
+        expect(res.replaced).toBe(1);
+        expect(res.missing).toBe(1);
+        expect(res.content).toBe('![a](a.png)');
     });
 
     it('parses data URIs, base64 and remote names', () => {
@@ -151,6 +253,19 @@ describe('note image import helpers', () => {
         expect(planRemoteImageName('https://example.com/', 'image/webp', 3, date)).toEqual({ base: 'web-image-2026-12-29-03', ext: 'webp' });
         expect(planRemoteImageName('https://example.com/blob', 'text/plain', 1, date)).toEqual({ base: 'blob', ext: 'png' });
         expect(arrayBufferToBase64(new Uint8Array([65, 66, 67]).buffer)).toBe('QUJD');
+    });
+
+    it('estimates Base64 sizes, detects real formats and prefers the detected extension', () => {
+        expect(estimateBase64Bytes('QUJD')).toBe(3);
+        expect(estimateBase64Bytes('QUJDRA==')).toBe(4);
+        expect(estimateBase64Bytes('')).toBe(0);
+        expect(detectImageExtFromBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).buffer)).toBe('png');
+        expect(detectImageExtFromBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer)).toBe('jpg');
+        expect(detectImageExtFromBytes(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>').buffer)).toBe('svg');
+        expect(detectImageExtFromBytes(new TextEncoder().encode('<html>not an image</html>').buffer)).toBe('');
+        const date = new Date(2026, 11, 29);
+        expect(planRemoteImageName('https://cdn.example.com/photo.jpg', 'image/jpeg', 1, date, 'png')).toEqual({ base: 'photo', ext: 'png' });
+        expect(planRemoteImageName('https://example.com/pic', 'image/jpeg', 1, date, 'webp')).toEqual({ base: 'pic', ext: 'webp' });
     });
 });
 
@@ -186,5 +301,40 @@ describe('batch helpers', () => {
         expect(planBatchOutput('bmp', 'resize')).toBeNull();
         expect(planBatchOutput('png', 'grayscale')).toEqual({ ext: 'png', mime: 'image/png' });
         expect(planBatchOutput('heic', 'to-webp')).toBeNull();
+    });
+
+    it('detects animated PNG, WebP and AVIF bytes', () => {
+        const apng = bytes(...PNG_SIG, ...chunkBytes('acTL', [0, 0, 0, 1, 0, 0, 0, 0]));
+        const staticPng = bytes(...PNG_SIG, ...chunkBytes('IDAT', [1, 2, 3]));
+        expect(isAnimatedImageBytes(apng, 'png')).toBe(true);
+        expect(isAnimatedImageBytes(staticPng, 'png')).toBe(false);
+
+        expect(isAnimatedImageBytes(riffWebp(webpChunk('VP8X', [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 'webp')).toBe(true);
+        expect(isAnimatedImageBytes(riffWebp(webpChunk('ANIM', [0, 0, 0, 0, 0, 0])), 'webp')).toBe(true);
+        expect(isAnimatedImageBytes(riffWebp(webpChunk('VP8 ', [1, 2, 3, 4])), 'webp')).toBe(false);
+
+        expect(isAnimatedImageBytes(ftyp('avis'), 'avif')).toBe(true);
+        expect(isAnimatedImageBytes(ftyp('mif1', ['avif']), 'avif')).toBe(false);
+        expect(isAnimatedImageBytes(concat(ftyp('mif1'), bytes(0, 0, 0, 16, ...asciiBytes('moov'), 0, 0, 0, 0, 0, 0, 0, 0)), 'avif')).toBe(true);
+    });
+
+    it('verifies encoded container signatures and canvas limits', () => {
+        expect(imageBytesMatchExt(bytes(...PNG_SIG), 'png')).toBe(true);
+        expect(imageBytesMatchExt(bytes(...PNG_SIG), 'jpg')).toBe(false);
+        expect(imageBytesMatchExt(bytes(0xff, 0xd8, 0xff, 0xe0), 'jpg')).toBe(true);
+        expect(imageBytesMatchExt(riffWebp(webpChunk('VP8 ', [1, 2, 3, 4])), 'webp')).toBe(true);
+        expect(imageBytesMatchExt(ftyp('avif'), 'avif')).toBe(true);
+        expect(imageBytesMatchExt(bytes(0x42, 0x4d, 0, 0), 'bmp')).toBe(true);
+        expect(imageBytesMatchExt(bytes(1, 2, 3, 4), 'png')).toBe(false);
+
+        expect(bytesEqual(bytes(1, 2, 3), bytes(1, 2, 3))).toBe(true);
+        expect(bytesEqual(bytes(1, 2, 3), bytes(1, 2, 4))).toBe(false);
+        expect(bytesEqual(bytes(1, 2), bytes(1, 2, 3))).toBe(false);
+
+        expect(MAX_CANVAS_PIXELS).toBe(64 * 1024 * 1024);
+        expect(exceedsCanvasLimit(1920, 1080)).toBe(false);
+        expect(exceedsCanvasLimit(20000, 100)).toBe(true);
+        expect(exceedsCanvasLimit(10000, 10000)).toBe(true);
+        expect(exceedsCanvasLimit(0, 100)).toBe(true);
     });
 });

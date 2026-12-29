@@ -2,6 +2,7 @@ import type { App, Editor, MarkdownFileInfo, MarkdownView } from 'obsidian';
 import { Notice } from 'obsidian';
 import { getMessages } from '../i18n';
 import type { FlashViewSettings } from '../settings';
+import { exceedsCanvasLimit, imageBytesMatchExt, isAnimatedImageBytes } from './batch-utils';
 import { buildPastedBaseNames, extensionFromMime, normalizeImageExt, resolvePasteTarget } from './paste-utils';
 
 export type PasteTargetInfo = MarkdownView | MarkdownFileInfo;
@@ -97,6 +98,7 @@ export async function reencodeImage(blob: Blob, options: ReencodeOptions): Promi
             width = Math.max(1, Math.round(width * ratio));
             height = Math.max(1, Math.round(height * ratio));
         }
+        if (exceedsCanvasLimit(width, height)) return null;
         const canvas = activeDocument.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
@@ -110,16 +112,31 @@ export async function reencodeImage(blob: Blob, options: ReencodeOptions): Promi
         ctx.drawImage(drawable.source, 0, 0, width, height);
         const out = await encodeCanvas(canvas, options.mime, options.quality);
         if (!out || out.size === 0) return null;
+        // Canvas falls back to PNG when the requested encoder is unavailable; never save that under the wrong extension.
+        const declared = (out.type || '').toLowerCase();
+        if (declared && declared !== options.mime) return null;
+        const expectedExt = options.mime === 'image/webp' ? 'webp' : options.mime === 'image/jpeg' ? 'jpg' : 'png';
+        const bytes = await out.arrayBuffer();
+        if (!imageBytesMatchExt(bytes, expectedExt)) return null;
         return out;
     } finally {
         drawable.close();
     }
 }
 
+interface InsertSnapshot {
+    notePath: string;
+    from: { line: number; ch: number };
+    to: { line: number; ch: number };
+    selectionText: string;
+}
+
 /**
  * Intercepts image paste / drop events in the Markdown editor, names the files
  * from a template, optionally re-encodes screenshot formats, saves them through
- * Obsidian's attachment settings and inserts embeds at the cursor.
+ * Obsidian's attachment settings and inserts embeds at the original cursor /
+ * selection. If the note or selection changed while files were being saved the
+ * insert is cancelled and the saved locations are reported instead.
  */
 export class ImagePasteHandler {
     constructor(private deps: ImagePasteDeps) {}
@@ -149,6 +166,7 @@ export class ImagePasteHandler {
     }
 
     private intercept(evt: Event, files: File[], editor: Editor, info: PasteTargetInfo): boolean {
+        if (evt.defaultPrevented) return false;
         const settings = this.deps.getSettings();
         const featureOn = settings.pasteImageRename || settings.pasteConvertFormat !== 'none' || settings.pasteMaxLongEdge > 0;
         if (!featureOn) return false;
@@ -158,8 +176,25 @@ export class ImagePasteHandler {
         evt.preventDefault();
         const sourcePath = info?.file?.path ?? this.deps.app.workspace.getActiveFile()?.path ?? '';
         const noteName = info?.file?.basename ?? 'Untitled';
-        void this.saveFiles(files, editor, sourcePath, noteName, settings);
+        const snapshot: InsertSnapshot = {
+            notePath: this.deps.app.workspace.getActiveFile()?.path ?? '',
+            from: editor.getCursor('from'),
+            to: editor.getCursor('to'),
+            selectionText: editor.getSelection()
+        };
+        void this.saveFiles(files, editor, sourcePath, noteName, settings, snapshot);
         return true;
+    }
+
+    private canInsert(editor: Editor, snapshot: InsertSnapshot): boolean {
+        const app = this.deps.app;
+        const activePath = app.workspace.getActiveFile()?.path ?? '';
+        if (activePath !== snapshot.notePath) return false;
+        const from = editor.getCursor('from');
+        const to = editor.getCursor('to');
+        if (from.line !== snapshot.from.line || from.ch !== snapshot.from.ch) return false;
+        if (to.line !== snapshot.to.line || to.ch !== snapshot.to.ch) return false;
+        return editor.getSelection() === snapshot.selectionText;
     }
 
     private async saveFiles(
@@ -167,7 +202,8 @@ export class ImagePasteHandler {
         editor: Editor,
         sourcePath: string,
         noteName: string,
-        settings: FlashViewSettings
+        settings: FlashViewSettings,
+        snapshot: InsertSnapshot
     ): Promise<void> {
         const msg = getMessages();
         const app = this.deps.app;
@@ -178,61 +214,82 @@ export class ImagePasteHandler {
 
         const embeds: string[] = [];
         const createdNames: string[] = [];
+        const createdPaths: string[] = [];
+        let failed = 0;
 
         for (let i = 0; i < files.length; i++) {
             const file = files[i];
-            const sourceExt = fileExt(file);
-            const plan = resolvePasteTarget(sourceExt, settings.pasteConvertFormat);
-            let outBlob: Blob = file;
-            let outExt = sourceExt;
-
             try {
-                if (plan.mime) {
-                    const converted = await reencodeImage(file, {
-                        mime: plan.mime,
-                        quality: settings.pasteConvertQuality / 100,
-                        maxLongEdge: settings.pasteMaxLongEdge
-                    });
-                    // Keep the original when re-encoding would not make the file smaller.
-                    if (converted && converted.size < file.size) {
-                        outBlob = converted;
-                        outExt = plan.ext;
-                    }
-                } else if (settings.pasteMaxLongEdge > 0 && !SKIP_RESIZE_EXTS.has(sourceExt)) {
-                    const mime: ReencodeOptions['mime'] =
-                        sourceExt === 'jpg' ? 'image/jpeg' :
-                        sourceExt === 'webp' ? 'image/webp' : 'image/png';
-                    const resized = await reencodeImage(file, {
-                        mime,
-                        quality: settings.pasteConvertQuality / 100,
-                        maxLongEdge: settings.pasteMaxLongEdge
-                    });
-                    if (resized) {
-                        outBlob = resized;
-                        outExt = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
-                    }
-                }
-            } catch {
-                // Fall back to the original bytes whenever re-encoding fails.
-                outBlob = file;
-                outExt = sourceExt;
-            }
+                const sourceExt = fileExt(file);
+                const plan = resolvePasteTarget(sourceExt, settings.pasteConvertFormat);
+                let outBlob: Blob = file;
+                let outExt = sourceExt;
 
-            const baseName = names[i] || `image-${i + 1}`;
-            const targetPath = await app.fileManager.getAvailablePathForAttachment(
-                `${baseName}.${outExt}`,
-                sourcePath || undefined
-            );
-            const buffer = await outBlob.arrayBuffer();
-            const created = await app.vault.createBinary(targetPath, buffer);
-            const link = app.fileManager.generateMarkdownLink(created, sourcePath || '');
-            embeds.push(`!${link}`);
-            createdNames.push(created.name);
+                const sourceBytes = await file.arrayBuffer();
+                // Animated images are never re-encoded (would drop frames silently).
+                const animated = isAnimatedImageBytes(sourceBytes, sourceExt);
+                try {
+                    if (plan.mime && !animated) {
+                        const converted = await reencodeImage(file, {
+                            mime: plan.mime,
+                            quality: settings.pasteConvertQuality / 100,
+                            maxLongEdge: settings.pasteMaxLongEdge
+                        });
+                        // Keep the original when re-encoding would not make the file smaller.
+                        if (converted && converted.size < file.size) {
+                            outBlob = converted;
+                            outExt = plan.ext;
+                        }
+                    } else if (settings.pasteMaxLongEdge > 0 && !SKIP_RESIZE_EXTS.has(sourceExt) && !animated) {
+                        const mime: ReencodeOptions['mime'] =
+                            sourceExt === 'jpg' ? 'image/jpeg' :
+                            sourceExt === 'webp' ? 'image/webp' : 'image/png';
+                        const resized = await reencodeImage(file, {
+                            mime,
+                            quality: settings.pasteConvertQuality / 100,
+                            maxLongEdge: settings.pasteMaxLongEdge
+                        });
+                        if (resized && resized.size < file.size) {
+                            outBlob = resized;
+                            outExt = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
+                        }
+                    }
+                } catch {
+                    // Fall back to the original bytes whenever re-encoding fails.
+                    outBlob = file;
+                    outExt = sourceExt;
+                }
+
+                const baseName = names[i] || `image-${i + 1}`;
+                const targetPath = await app.fileManager.getAvailablePathForAttachment(
+                    `${baseName}.${outExt}`,
+                    sourcePath || undefined
+                );
+                const buffer = await outBlob.arrayBuffer();
+                const created = await app.vault.createBinary(targetPath, buffer);
+                const link = app.fileManager.generateMarkdownLink(created, sourcePath || '');
+                embeds.push(`!${link}`);
+                createdNames.push(created.name);
+                createdPaths.push(created.path);
+            } catch {
+                failed++;
+            }
         }
 
-        if (embeds.length === 0) return;
+        if (createdNames.length === 0) {
+            if (failed > 0) new Notice(msg.pasteFailed, 5000);
+            return;
+        }
+
+        if (!this.canInsert(editor, snapshot)) {
+            new Notice(msg.pasteNotInserted(createdNames.length, failed, createdPaths[0] ?? createdNames[0]), 10000);
+            return;
+        }
+
         editor.replaceSelection(embeds.join('\n'));
-        if (createdNames.length === 1) {
+        if (failed > 0) {
+            new Notice(msg.pasteSavedPartial(createdNames.length, failed, createdNames[0]), 7000);
+        } else if (createdNames.length === 1) {
             new Notice(msg.pasteSaved(1, createdNames[0]));
         } else {
             new Notice(msg.pasteSaved(createdNames.length, createdNames[0]));

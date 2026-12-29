@@ -1,8 +1,18 @@
 import { extensionFromMime, normalizeImageExt, padSequence, formatTemplateDate } from './paste-utils';
 
+export interface ImageTargetOccurrence {
+    target: string;
+    /** UTF-16 range of the destination / src value in the original content. */
+    start: number;
+    end: number;
+    kind: 'markdown' | 'html';
+}
+
 export interface ExternalImageTargets {
     /** Unique http(s) / data:image targets in document order. */
     targets: string[];
+    /** Every occurrence (including duplicates) with its source range. */
+    occurrences: ImageTargetOccurrence[];
 }
 
 export function isExternalImageTarget(target: string): boolean {
@@ -10,67 +20,296 @@ export function isExternalImageTarget(target: string): boolean {
     return lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('data:image/');
 }
 
-function extractMarkdownDest(inner: string): string {
-    const trimmed = inner.trim();
-    if (trimmed.startsWith('<')) {
-        const close = trimmed.indexOf('>');
-        if (close > 1) return trimmed.slice(1, close);
+function computeFencedRanges(content: string): Array<[number, number]> {
+    const ranges: Array<[number, number]> = [];
+    let pos = 0;
+    let open: { char: string; len: number; start: number } | null = null;
+    while (pos <= content.length) {
+        let nl = content.indexOf('\n', pos);
+        if (nl < 0) nl = content.length;
+        let textEnd = nl;
+        if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
+        const text = content.slice(pos, textEnd);
+        if (!open) {
+            const m = /^ {0,3}(`{3,}|~{3,})/.exec(text);
+            if (m) open = { char: m[1][0], len: m[1].length, start: pos };
+        } else {
+            const closeRe = new RegExp('^ {0,3}' + (open.char === '`' ? '`' : '~') + '{' + open.len + ',}\\s*$');
+            if (closeRe.test(text)) {
+                ranges.push([open.start, nl]);
+                open = null;
+            }
+        }
+        if (nl === content.length) break;
+        pos = nl + 1;
     }
-    const ws = trimmed.search(/\s/);
-    return ws > 0 ? trimmed.slice(0, ws) : trimmed;
+    if (open) ranges.push([open.start, content.length]);
+    return ranges;
+}
+
+function computeInlineCodeRanges(content: string, fenced: Array<[number, number]>): Array<[number, number]> {
+    const ranges: Array<[number, number]> = [];
+    let i = 0;
+    while (i < content.length) {
+        let skipTo = -1;
+        for (const [s, e] of fenced) {
+            if (i >= s && i <= e) { skipTo = e + 1; break; }
+            if (s > i) break;
+        }
+        if (skipTo >= 0) { i = skipTo; continue; }
+        if (content[i] !== '`') { i++; continue; }
+        let run = 1;
+        while (content[i + run] === '`') run++;
+        let j = i + run;
+        let found = -1;
+        while (j < content.length) {
+            let fenceSkip = -1;
+            for (const [s, e] of fenced) {
+                if (j >= s && j <= e) { fenceSkip = e + 1; break; }
+                if (s > j) break;
+            }
+            if (fenceSkip >= 0) { j = fenceSkip; continue; }
+            if (content[j] === '`') {
+                let r = 1;
+                while (content[j + r] === '`') r++;
+                if (r === run) { found = j; break; }
+                j += r;
+                continue;
+            }
+            j++;
+        }
+        if (found >= 0) {
+            ranges.push([i, found + run]);
+            i = found + run;
+        } else {
+            i += run;
+        }
+    }
+    return ranges;
+}
+
+function parseMarkdownImage(content: string, start: number): { occurrence: ImageTargetOccurrence | null; end: number } | null {
+    const len = content.length;
+    let j = start + 2;
+    while (j < len) {
+        const c = content[j];
+        if (c === '\n' || c === '\r') return null;
+        if (c === '\\') { j += 2; continue; }
+        if (c === ']') break;
+        j++;
+    }
+    if (j >= len || content[j] !== ']' || content[j + 1] !== '(') return null;
+    let k = j + 2;
+    while (k < len && (content[k] === ' ' || content[k] === '\t')) k++;
+
+    let destStart: number;
+    let rawEnd: number;
+    let after: number;
+    if (content[k] === '<') {
+        destStart = k + 1;
+        let m = destStart;
+        while (m < len && content[m] !== '>' && content[m] !== '\n' && content[m] !== '\r') {
+            if (content[m] === '\\') m++;
+            m++;
+        }
+        if (m >= len || content[m] !== '>') return null;
+        rawEnd = m;
+        after = m + 1;
+    } else {
+        destStart = k;
+        let m = k;
+        let depth = 0;
+        while (m < len) {
+            const c = content[m];
+            if (c === '\n' || c === '\r') return null;
+            if (c === '\\' && m + 1 < len) { m += 2; continue; }
+            if (c === '(') { depth++; m++; continue; }
+            if (c === ')') {
+                if (depth === 0) break;
+                depth--;
+                m++;
+                continue;
+            }
+            if ((c === ' ' || c === '\t') && depth === 0) break;
+            m++;
+        }
+        rawEnd = m;
+        after = m;
+    }
+
+    let t = after;
+    while (t < len && (content[t] === ' ' || content[t] === '\t')) t++;
+    if (t < len && t > after && (content[t] === '"' || content[t] === "'" || content[t] === '(')) {
+        const open = content[t];
+        const close = open === '(' ? ')' : open;
+        let u = t + 1;
+        while (u < len && content[u] !== close && content[u] !== '\n' && content[u] !== '\r') {
+            if (content[u] === '\\') u++;
+            u++;
+        }
+        if (u >= len || content[u] !== close) return null;
+        t = u + 1;
+        while (t < len && (content[t] === ' ' || content[t] === '\t')) t++;
+    }
+    if (content[t] !== ')') return null;
+
+    let s = destStart;
+    let e = rawEnd;
+    while (s < e && /\s/.test(content[s])) s++;
+    while (e > s && /\s/.test(content[e - 1])) e--;
+    const target = content.slice(s, e);
+    const occurrence: ImageTargetOccurrence | null = isExternalImageTarget(target)
+        ? { target, start: s, end: e, kind: 'markdown' }
+        : null;
+    return { occurrence, end: t + 1 };
+}
+
+function parseHtmlImg(content: string, start: number): { occurrence: ImageTargetOccurrence | null; end: number } | null {
+    let i = start + 4;
+    let quote: string | null = null;
+    while (i < content.length) {
+        const c = content[i];
+        if (quote) {
+            if (c === quote) quote = null;
+            i++;
+            continue;
+        }
+        if (c === '"' || c === "'") { quote = c; i++; continue; }
+        if (c === '>') {
+            const tag = content.slice(start, i + 1);
+            const m = /\bsrc\s*=\s*(["'])([\s\S]*?)\1/i.exec(tag);
+            if (!m) return { occurrence: null, end: i + 1 };
+            const value = m[2];
+            let s = start + m.index + m[0].indexOf(m[1]) + 1;
+            let e = s + value.length;
+            while (s < e && /\s/.test(content[s])) s++;
+            while (e > s && /\s/.test(content[e - 1])) e--;
+            const target = content.slice(s, e);
+            const occurrence: ImageTargetOccurrence | null = isExternalImageTarget(target)
+                ? { target, start: s, end: e, kind: 'html' }
+                : null;
+            return { occurrence, end: i + 1 };
+        }
+        i++;
+    }
+    return null;
+}
+
+/**
+ * Scans real Markdown image syntax and HTML <img> tags, skipping fenced code
+ * blocks, inline code spans and escaped `\!` sequences. Only destination/src
+ * ranges are reported so replacements can preserve alt text, sizes and titles.
+ */
+function scanImageTargets(content: string): ImageTargetOccurrence[] {
+    const fenced = computeFencedRanges(content);
+    const inline = computeInlineCodeRanges(content, fenced);
+    const codeRanges = [...fenced, ...inline].sort((a, b) => a[0] - b[0]);
+    let rangeIdx = 0;
+    const codeRangeEnd = (pos: number): number => {
+        while (rangeIdx < codeRanges.length && codeRanges[rangeIdx][1] < pos) rangeIdx++;
+        const r = codeRanges[rangeIdx];
+        return r && pos >= r[0] && pos <= r[1] ? r[1] : -1;
+    };
+
+    const occurrences: ImageTargetOccurrence[] = [];
+    const len = content.length;
+    let i = 0;
+    while (i < len) {
+        const end = codeRangeEnd(i);
+        if (end >= 0) { i = end + 1; continue; }
+        const ch = content[i];
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === '!' && content[i + 1] === '[') {
+            const parsed = parseMarkdownImage(content, i);
+            if (parsed) {
+                if (parsed.occurrence) occurrences.push(parsed.occurrence);
+                i = parsed.end;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (ch === '<' && /^<img(?=[\s/>])/i.test(content.slice(i, i + 5))) {
+            const parsed = parseHtmlImg(content, i);
+            if (parsed) {
+                if (parsed.occurrence) occurrences.push(parsed.occurrence);
+                i = parsed.end;
+                continue;
+            }
+        }
+        i++;
+    }
+    return occurrences;
 }
 
 /**
  * Lists external (http/https) and Base64 (data:image/...) targets referenced by
- * Markdown image syntax or raw HTML <img> tags.
+ * real Markdown image syntax or raw HTML <img> tags outside code regions.
  */
 export function collectExternalImageTargets(content: string): ExternalImageTargets {
+    const occurrences = scanImageTargets(content);
     const seen = new Set<string>();
-    const found: Array<{ index: number; target: string }> = [];
-    const push = (index: number, raw: string) => {
-        const target = raw.trim();
-        if (!target || seen.has(target) || !isExternalImageTarget(target)) return;
-        seen.add(target);
-        found.push({ index, target });
-    };
+    const targets: string[] = [];
+    for (const occ of occurrences) {
+        if (seen.has(occ.target)) continue;
+        seen.add(occ.target);
+        targets.push(occ.target);
+    }
+    return { targets, occurrences };
+}
 
-    for (const match of content.matchAll(/!\[[^\]\n]*\]\(([^)\n]+)\)/g)) {
-        push(match.index ?? 0, extractMarkdownDest(match[1]));
-    }
-    for (const match of content.matchAll(/<img\b[^>]*\bsrc\s*=\s*(["'])([\s\S]*?)\1[^>]*>/gi)) {
-        push(match.index ?? 0, match[2]);
-    }
-    found.sort((a, b) => a.index - b.index);
-    return { targets: found.map(item => item.target) };
+export interface ImageLinkReplacement {
+    /** Destination to place inside ![alt](...). */
+    markdown: string;
+    /** Value to place inside <img src="...">. */
+    html: string;
+}
+
+function formatMarkdownDest(dest: string): string {
+    if (dest.startsWith('<')) return dest;
+    if (/[\s()<>]/.test(dest)) return `<${dest.replace(/[<>\r\n]/g, '')}>`;
+    return dest;
+}
+
+function escapeHtmlAttr(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
 }
 
 /**
- * Replaces external / Base64 image references with embed links. `links` maps
- * the original target to the generated Obsidian link (e.g. "[[saved.png]]").
+ * Replaces only the destination/src range of real image references so alt
+ * text, width markers and titles are preserved. Content inside code blocks,
+ * inline code and escaped syntax is left untouched. Reports links that no
+ * longer had any matching occurrence (references removed while downloading).
  */
 export function replaceExternalImageTargets(
     content: string,
-    links: Map<string, string>
-): { content: string; replaced: number } {
-    if (links.size === 0) return { content, replaced: 0 };
+    links: Map<string, ImageLinkReplacement>
+): { content: string; replaced: number; missing: number } {
+    if (links.size === 0) return { content, replaced: 0, missing: 0 };
+    const occurrences = scanImageTargets(content);
+    let out = '';
+    let cursor = 0;
     let replaced = 0;
-
-    let next = content.replace(/!\[[^\]\n]*\]\(([^)\n]+)\)/g, (full, inner: string) => {
-        const dest = extractMarkdownDest(inner);
-        const link = links.get(dest.trim());
-        if (!link) return full;
+    const replacedTargets = new Set<string>();
+    for (const occ of occurrences) {
+        const link = links.get(occ.target);
+        if (!link) continue;
+        out += content.slice(cursor, occ.start);
+        out += occ.kind === 'markdown' ? formatMarkdownDest(link.markdown) : escapeHtmlAttr(link.html);
+        cursor = occ.end;
         replaced++;
-        return `!${link}`;
-    });
-
-    next = next.replace(/<img\b[^>]*\bsrc\s*=\s*(["'])([\s\S]*?)\1[^>]*>/gi, (full, _quote: string, src: string) => {
-        const link = links.get(src.trim());
-        if (!link) return full;
-        replaced++;
-        return `!${link}`;
-    });
-
-    return { content: next, replaced };
+        replacedTargets.add(occ.target);
+    }
+    out += content.slice(cursor);
+    let missing = 0;
+    for (const key of links.keys()) {
+        if (!replacedTargets.has(key)) missing++;
+    }
+    return { content: out, replaced, missing };
 }
 
 export interface ParsedDataImage {
@@ -82,6 +321,16 @@ export function parseDataImageUri(uri: string): ParsedDataImage | null {
     const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(uri.trim());
     if (!match) return null;
     return { mime: match[1].toLowerCase(), base64: match[2].replace(/\s+/g, '') };
+}
+
+/** Estimated decoded size of a Base64 payload without allocating it. */
+export function estimateBase64Bytes(base64: string): number {
+    const clean = base64.replace(/\s+/g, '');
+    if (clean.length === 0) return 0;
+    let padding = 0;
+    if (clean.endsWith('==')) padding = 2;
+    else if (clean.endsWith('=')) padding = 1;
+    return Math.floor((clean.length * 3) / 4) - padding;
 }
 
 export function dataImageToBytes(base64: string): Uint8Array | null {
@@ -97,22 +346,62 @@ export function dataImageToBytes(base64: string): Uint8Array | null {
     }
 }
 
-const REMOTE_EXTS = new Set(['png', 'jpg', 'webp', 'gif', 'avif', 'bmp', 'svg', 'tif', 'ico']);
+const REMOTE_EXTS = new Set(['png', 'jpg', 'webp', 'gif', 'avif', 'bmp', 'svg', 'tif', 'ico', 'heic', 'heif']);
 
 export interface RemoteNamePlan {
     base: string;
     ext: string;
 }
 
+/** Detects the real image format from magic bytes (or SVG text) of a buffer. */
+export function detectImageExtFromBytes(bytes: ArrayBuffer): string {
+    const v = new Uint8Array(bytes);
+    const at = (off: number, text: string): boolean => {
+        if (off + text.length > v.length) return false;
+        for (let i = 0; i < text.length; i++) {
+            if (v[off + i] !== text.charCodeAt(i)) return false;
+        }
+        return true;
+    };
+    if (v.length >= 8 && v[0] === 0x89 && v[1] === 0x50 && v[2] === 0x4e && v[3] === 0x47
+        && v[4] === 0x0d && v[5] === 0x0a && v[6] === 0x1a && v[7] === 0x0a) return 'png';
+    if (v.length >= 3 && v[0] === 0xff && v[1] === 0xd8 && v[2] === 0xff) return 'jpg';
+    if (at(0, 'GIF87a') || at(0, 'GIF89a')) return 'gif';
+    if (at(0, 'RIFF') && at(8, 'WEBP')) return 'webp';
+    if (v.length >= 2 && v[0] === 0x42 && v[1] === 0x4d) return 'bmp';
+    if (at(4, 'ftyp') && v.length >= 12) {
+        const brand = String.fromCharCode(v[8], v[9], v[10], v[11]);
+        if (brand === 'avif' || brand === 'avis') return 'avif';
+        if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx' || brand === 'mif1' || brand === 'msf1') return 'heic';
+    }
+    if ((v.length >= 4 && v[0] === 0x49 && v[1] === 0x49 && v[2] === 0x2a && v[3] === 0x00)
+        || (v.length >= 4 && v[0] === 0x4d && v[1] === 0x4d && v[2] === 0x00 && v[3] === 0x2a)) return 'tif';
+    if (v.length >= 4 && v[0] === 0x00 && v[1] === 0x00 && v[2] === 0x01 && v[3] === 0x00) return 'ico';
+    try {
+        const head = new TextDecoder('utf-8', { fatal: false })
+            .decode(v.subarray(0, Math.min(v.length, 1024)))
+            .trimStart()
+            .toLowerCase();
+        if (head.startsWith('<svg') || ((head.startsWith('<?xml') || head.startsWith('<!--')) && head.includes('<svg'))) {
+            return 'svg';
+        }
+    } catch {
+        // Ignore decoder failures.
+    }
+    return '';
+}
+
 /**
  * Derives a safe filename (base + extension) from a remote URL or content-type.
+ * When the real bytes were detected, that extension wins over the URL suffix.
  * Falls back to `web-image-<date>-<seq>` when the URL has no usable name.
  */
 export function planRemoteImageName(
     url: string,
     contentType: string,
     index: number,
-    date: Date
+    date: Date,
+    actualExt?: string
 ): RemoteNamePlan {
     let pathname = '';
     try {
@@ -131,7 +420,9 @@ export function planRemoteImageName(
     const rawBase = dot > 0 ? decoded.slice(0, dot) : decoded;
     const rawExt = dot > 0 ? normalizeImageExt(decoded.slice(dot + 1)) : '';
     const base = rawBase.replace(/[\\/:*?"<>|]/g, '').replace(/[.\s]+$/, '').trim();
-    let ext = REMOTE_EXTS.has(rawExt) ? rawExt : '';
+    const detected = actualExt ? normalizeImageExt(actualExt) : '';
+    let ext = REMOTE_EXTS.has(detected) ? detected : '';
+    if (!ext) ext = REMOTE_EXTS.has(rawExt) ? rawExt : '';
     if (!ext) {
         const fromMime = extensionFromMime(contentType);
         ext = REMOTE_EXTS.has(fromMime) ? fromMime : 'png';
