@@ -32,6 +32,10 @@ export interface BatchResult {
     busy?: boolean;
     /** Number of files whose original bytes/path could not be fully restored after a failed write. */
     rollbackFailed?: number;
+    /** Number of files skipped because no recovery backup could be created. */
+    backupFailed?: number;
+    /** Hidden recovery backups that remain on disk after a failed write. */
+    backupsKept?: string[];
 }
 
 let batchRunning = false;
@@ -249,43 +253,114 @@ async function sameFileContent(app: App, file: TFile, expected: ArrayBuffer): Pr
     }
 }
 
-export type BatchCommitResult = 'ok' | 'skipped' | 'rollback-failed';
+export type BatchCommitResult = 'ok' | 'skipped' | 'backup-failed' | 'rollback-failed';
 
-/** Restores the original bytes after a failed write, if they were changed. */
-async function restoreOriginalBytes(app: App, file: TFile, input: ArrayBuffer): Promise<boolean> {
+/** Receives the vault path of every recovery backup that was kept on disk. */
+export type BackupReporter = (path: string) => void;
+
+function backupPrefix(file: TFile): string {
+    return file.parent && !file.parent.isRoot()
+        ? `${file.parent.path}/.flashview-backups/`
+        : '.flashview-backups/';
+}
+
+function backupStamp(): string {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Writes a recovery copy into a hidden backup folder before touching the file. */
+async function createBackupBytes(app: App, file: TFile, data: ArrayBuffer, label: string): Promise<string | null> {
+    const path = `${backupPrefix(file)}${file.basename}.${backupStamp()}.${label}.bak`;
     try {
-        const current = await app.vault.readBinary(file);
-        if (bytesEqual(current, input)) return true;
-        await app.vault.modifyBinary(file, input);
-        return true;
+        const created = await app.vault.createBinary(path, data.slice(0));
+        return created?.path ?? path;
     } catch {
-        return false;
+        return null;
     }
+}
+
+async function removeBackup(app: App, path: string): Promise<void> {
+    try {
+        await app.vault.adapter.remove(path);
+    } catch {
+        // A leftover hidden backup is harmless compared with losing data.
+    }
+}
+
+interface RecoveryResult {
+    restored: boolean;
+    /** Recovery copies that remain on disk and must be reported to the user. */
+    kept: string[];
+}
+
+/**
+ * Best-effort recovery after a failed in-place write. The current bytes on disk
+ * (truncated output or an external write) are copied aside before the original
+ * bytes are written back; if they cannot be preserved the file is not
+ * overwritten and the original backup stays on disk.
+ */
+async function recoverFailedWrite(
+    app: App,
+    file: TFile,
+    input: ArrayBuffer,
+    originalBackup: string
+): Promise<RecoveryResult> {
+    let current: ArrayBuffer | null;
+    try {
+        current = await app.vault.readBinary(file);
+    } catch {
+        current = null;
+    }
+    if (current === null) {
+        return { restored: false, kept: [originalBackup] };
+    }
+    if (bytesEqual(current, input)) {
+        await removeBackup(app, originalBackup);
+        return { restored: true, kept: [] };
+    }
+    const preserved = await createBackupBytes(app, file, current, 'current');
+    if (!preserved) {
+        return { restored: false, kept: [originalBackup] };
+    }
+    try {
+        await app.vault.modifyBinary(file, input);
+    } catch {
+        return { restored: false, kept: [originalBackup, preserved] };
+    }
+    await removeBackup(app, originalBackup);
+    return { restored: true, kept: [preserved] };
 }
 
 /**
  * Writes one processed result back to the vault. The original bytes are
  * re-read and compared right before writing, so concurrent edits are skipped
- * instead of overwritten. Same-extension results overwrite in place and restore
- * the original bytes if the write fails; format changes rename first, re-check
- * identity and bytes after the rename await (external changes abort the write
- * and rename back), and roll back path plus bytes when the write fails.
+ * instead of overwritten. A recovery copy is created first; when it cannot be
+ * created the file is skipped untouched. Same-extension results overwrite in
+ * place and restore the original bytes if the write fails; format changes
+ * rename first, re-check identity and bytes after the rename await (external
+ * changes abort the write and rename back), and roll back path plus bytes when
+ * the write fails. Any on-disk copy that had to be kept is reported.
  */
 export async function commitProcessedImage(
     app: App,
     file: TFile,
     input: ArrayBuffer,
-    out: { bytes: ArrayBuffer; newExt: string }
+    out: { bytes: ArrayBuffer; newExt: string },
+    reportBackup?: BackupReporter
 ): Promise<BatchCommitResult> {
     const sameExt = normalizeExt(file.extension) === out.newExt;
     if (sameExt) {
         if (!(await sameFileContent(app, file, input))) return 'skipped';
+        const backup = await createBackupBytes(app, file, input, 'original');
+        if (!backup) return 'backup-failed';
         try {
             await app.vault.modifyBinary(file, out.bytes);
+            await removeBackup(app, backup);
             return 'ok';
         } catch (err) {
-            // A failed write may have truncated or partly replaced the file.
-            if (!(await restoreOriginalBytes(app, file, input))) return 'rollback-failed';
+            const recovery = await recoverFailedWrite(app, file, input, backup);
+            for (const path of recovery.kept) reportBackup?.(path);
+            if (!recovery.restored) return 'rollback-failed';
             throw err;
         }
     }
@@ -294,7 +369,14 @@ export async function commitProcessedImage(
     const existing = app.vault.getAbstractFileByPath(newPath);
     if ((existing && existing !== file) || !(await sameFileContent(app, file, input))) return 'skipped';
     const oldPath = file.path;
-    await app.fileManager.renameFile(file, newPath);
+    const backup = await createBackupBytes(app, file, input, 'original');
+    if (!backup) return 'backup-failed';
+    try {
+        await app.fileManager.renameFile(file, newPath);
+    } catch (err) {
+        await removeBackup(app, backup);
+        throw err;
+    }
     // The rename itself is asynchronous; a sync plugin or the user may have
     // written new bytes meanwhile. Abort without touching the external content.
     const stillOurs = file.path === newPath
@@ -304,24 +386,36 @@ export async function commitProcessedImage(
         try {
             if (file.path !== oldPath) await app.fileManager.renameFile(file, oldPath);
         } catch {
+            reportBackup?.(backup);
             return 'rollback-failed';
         }
+        if (file.path !== oldPath) {
+            reportBackup?.(backup);
+            return 'rollback-failed';
+        }
+        await removeBackup(app, backup);
         return 'skipped';
     }
     try {
         await app.vault.modifyBinary(file, out.bytes);
+        await removeBackup(app, backup);
         return 'ok';
     } catch (err) {
-        let restored = true;
         try {
             if (file.path !== oldPath) {
                 await app.fileManager.renameFile(file, oldPath);
             }
         } catch {
-            restored = false;
+            reportBackup?.(backup);
+            return 'rollback-failed';
         }
-        if (restored) restored = await restoreOriginalBytes(app, file, input);
-        if (!restored) return 'rollback-failed';
+        if (file.path !== oldPath) {
+            reportBackup?.(backup);
+            return 'rollback-failed';
+        }
+        const recovery = await recoverFailedWrite(app, file, input, backup);
+        for (const path of recovery.kept) reportBackup?.(path);
+        if (!recovery.restored) return 'rollback-failed';
         throw err;
     }
 }
@@ -362,7 +456,9 @@ export async function runBatch(
                     if (!out) {
                         result.skipped++;
                     } else {
-                        const commit = await commitProcessedImage(app, file, input, out);
+                        const commit = await commitProcessedImage(app, file, input, out, path => {
+                            (result.backupsKept ??= []).push(path);
+                        });
                         if (commit === 'ok') {
                             result.ok++;
                             if (out.bytes.byteLength < input.byteLength) {
@@ -370,6 +466,9 @@ export async function runBatch(
                             }
                         } else if (commit === 'skipped') {
                             result.skipped++;
+                        } else if (commit === 'backup-failed') {
+                            result.skipped++;
+                            result.backupFailed = (result.backupFailed ?? 0) + 1;
                         } else {
                             result.rollbackFailed = (result.rollbackFailed ?? 0) + 1;
                             result.failed++;
@@ -396,8 +495,14 @@ export function showBatchResult(result: BatchResult): void {
     }
     const saved = result.savedBytes > 0 ? formatBytesCompact(result.savedBytes) : '';
     new Notice(msg.batchDone(result.ok, result.skipped, result.failed, saved), 6000);
+    if ((result.backupFailed ?? 0) > 0) {
+        new Notice(msg.batchBackupFailed(result.backupFailed ?? 0), 8000);
+    }
     if ((result.rollbackFailed ?? 0) > 0) {
         new Notice(msg.batchRollbackFailed(result.rollbackFailed ?? 0), 8000);
+    }
+    if (result.backupsKept && result.backupsKept.length > 0) {
+        new Notice(msg.batchBackupsKept(result.backupsKept), 12000);
     }
 }
 

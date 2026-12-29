@@ -28,7 +28,7 @@ import {
 } from './features/vault-actions';
 import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { BatchProcessModal, BatchScope } from './features/batch-process';
-import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrenceAtCursor, findEmbedOccurrences, readEmbedWidthAt, updateEmbedWidthInEditor } from './features/embed-width';
+import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrenceAtCursor, findEmbedOccurrences, findImageSyntaxAtCursor, readEmbedWidthAt, updateEmbedWidthInEditor } from './features/embed-width';
 import {
     ImageLibraryHost,
     ImageLibraryPreset,
@@ -3894,27 +3894,14 @@ export default class FlashViewHeicPlugin extends Plugin {
     }
 
     private resolveImageFileAtCursor(editor: Editor, sourcePath?: string): TFile | null {
-        const line = editor.getLine(editor.getCursor().line) ?? '';
-        const wiki = /!\[\[([^\]\n]+)\]\]/.exec(line);
-        if (wiki) {
-            const target = wiki[1].split('|')[0].trim().split('#')[0];
-            const resolved = this.resolveImageFile(target, sourcePath);
-            if (resolved && this.isAnyImagePath(resolved.path)) return resolved;
-        }
-        const md = /!\[[^\]\n]*\]\(([^)\n]+)\)/.exec(line);
-        if (md) {
-            let dest = md[1].trim();
-            if (dest.startsWith('<')) {
-                const close = dest.indexOf('>');
-                if (close > 1) dest = dest.slice(1, close);
-            } else {
-                const ws = dest.search(/\s/);
-                if (ws > 0) dest = dest.slice(0, ws);
-            }
-            const resolved = this.resolveImageFile(dest, sourcePath);
-            if (resolved && this.isAnyImagePath(resolved.path)) return resolved;
-        }
-        return null;
+        const cursor = editor.getCursor();
+        const line = editor.getLine(cursor.line) ?? '';
+        // Pick the image syntax under the cursor first; never assume the first
+        // image on the line when the cursor is on another one (or ambiguous).
+        const syntax = findImageSyntaxAtCursor(line, cursor.ch);
+        if (!syntax) return null;
+        const resolved = this.resolveImageFile(syntax.target, sourcePath);
+        return resolved && this.isAnyImagePath(resolved.path) ? resolved : null;
     }
 
     private populateEditorImageMenu(menu: Menu, editor: Editor, info: MarkdownView | MarkdownFileInfo): void {

@@ -26,6 +26,56 @@ export function canTrashImage(
     return 'trash';
 }
 
+/**
+ * Tracks whether Obsidian's link index is safe to use for unused-image
+ * deletion. Readiness from the initial cache coverage check (or a 'resolved'
+ * event) is invalidated whenever a Markdown note changes; it only becomes
+ * ready again after the next 'resolved' event, so stale resolvedLinks can
+ * never authorize a delete.
+ */
+export class LinkIndexState {
+    private resolved = false;
+    private dirty = false;
+
+    /** A Markdown note changed (create / modify / delete / rename / cache update). */
+    invalidate(): void {
+        this.dirty = true;
+    }
+
+    /** Obsidian finished resolving links after the last change. */
+    markResolved(): void {
+        this.dirty = false;
+        this.resolved = true;
+    }
+
+    isReady(app: App): boolean {
+        if (this.dirty) return false;
+        if (this.resolved) return true;
+        const cache = app.metadataCache;
+        const resolvedLinks = cache?.resolvedLinks ?? {};
+        const markdownFiles = app.vault.getMarkdownFiles();
+        if (markdownFiles.length === 0) {
+            this.resolved = true;
+            return true;
+        }
+        // The cache exposes an entry (possibly empty) for every Markdown file once resolved.
+        if (Object.keys(resolvedLinks).length > 0 && markdownFiles.every(f => Object.prototype.hasOwnProperty.call(resolvedLinks, f.path))) {
+            this.resolved = true;
+            return true;
+        }
+        return false;
+    }
+}
+
+function isMarkdownFile(file: { extension?: string; name?: string } | null | undefined): boolean {
+    const ext = file?.extension ?? (file?.name ?? '').split('.').pop() ?? '';
+    return ext.toLowerCase() === 'md';
+}
+
+function isMarkdownPath(path: string): boolean {
+    return path.toLowerCase().endsWith('.md');
+}
+
 export interface TrashUnreferencedDeps {
     /** Re-checks whether the link index is resolved; called before every file. */
     refreshIndex: () => boolean;
@@ -112,7 +162,9 @@ export class ImageLibraryView extends ItemView {
     private loadQueue: ThumbJob[] = [];
     private activeLoads = 0;
     private renderToken = 0;
-    /** True once the metadata cache has resolved initial links; unused detection waits for it. */
+    /** Link index gate: invalidated by Markdown changes, restored only on 'resolved'. */
+    private indexState = new LinkIndexState();
+    /** Cached result of indexState.isReady() for render/delete checks. */
     private indexReady = false;
 
     private countEl: HTMLElement | null = null;
@@ -146,10 +198,17 @@ export class ImageLibraryView extends ItemView {
     async onOpen(): Promise<void> {
         this.buildUi();
         const vault = this.host.app.vault;
+        const invalidateIndex = (): void => {
+            this.indexState.invalidate();
+            this.indexReady = false;
+            this.scheduleRefresh();
+        };
         this.registerEvent(vault.on('create', file => {
+            if (isMarkdownFile(file)) invalidateIndex();
             if (file instanceof TFile && this.isImageFile(file)) this.scheduleRefresh();
         }));
         this.registerEvent(vault.on('delete', file => {
+            if (isMarkdownFile(file)) invalidateIndex();
             if (file instanceof TFile && this.isImageFile(file)) {
                 this.selected.delete(file.path);
                 this.invalidateThumbs(file.path);
@@ -157,6 +216,7 @@ export class ImageLibraryView extends ItemView {
             }
         }));
         this.registerEvent(vault.on('rename', (file, oldPath) => {
+            if (isMarkdownFile(file) || isMarkdownPath(oldPath)) invalidateIndex();
             if (file instanceof TFile && this.isImageFile(file)) {
                 if (this.selected.delete(oldPath)) this.selected.add(file.path);
                 this.invalidateThumbs(oldPath);
@@ -164,12 +224,17 @@ export class ImageLibraryView extends ItemView {
             }
         }));
         this.registerEvent(vault.on('modify', file => {
+            if (isMarkdownFile(file)) invalidateIndex();
             if (file instanceof TFile && this.isImageFile(file)) {
                 this.invalidateThumbs(file.path);
                 this.scheduleRefresh();
             }
         }));
+        this.registerEvent(this.host.app.metadataCache.on('changed', file => {
+            if (isMarkdownFile(file)) invalidateIndex();
+        }));
         this.registerEvent(this.host.app.metadataCache.on('resolved', () => {
+            this.indexState.markResolved();
             this.indexReady = true;
             this.scheduleRefresh();
         }));
@@ -247,20 +312,8 @@ export class ImageLibraryView extends ItemView {
     }
 
     private detectIndexReady(): boolean {
-        if (this.indexReady) return true;
-        const cache = this.host.app.metadataCache;
-        const resolved = cache?.resolvedLinks ?? {};
-        const markdownFiles = this.host.app.vault.getMarkdownFiles();
-        if (markdownFiles.length === 0) {
-            this.indexReady = true;
-            return true;
-        }
-        // The cache exposes an entry (possibly empty) for every Markdown file once resolved.
-        if (Object.keys(resolved).length > 0 && markdownFiles.every(f => Object.prototype.hasOwnProperty.call(resolved, f.path))) {
-            this.indexReady = true;
-            return true;
-        }
-        return false;
+        this.indexReady = this.indexState.isReady(this.host.app);
+        return this.indexReady;
     }
 
     /** Builds reference counts for every target path in a single pass over resolvedLinks. */

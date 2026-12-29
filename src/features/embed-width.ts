@@ -280,6 +280,37 @@ export function findEmbedOccurrenceAtCursor(
     return atCursor.length === 1 ? atCursor[0] : 'ambiguous';
 }
 
+export interface ImageSyntaxAtCursor {
+    /** Wiki target (alias/anchor stripped) or Markdown destination. */
+    target: string;
+    startCh: number;
+    endCh: number;
+}
+
+/**
+ * Finds the image syntax under the source-mode cursor on one line. A single
+ * image syntax on the line is returned even when the cursor is elsewhere on
+ * that line; with several on the line only the one containing `cursorCh`
+ * matches, otherwise null is returned instead of guessing.
+ */
+export function findImageSyntaxAtCursor(line: string, cursorCh: number): ImageSyntaxAtCursor | null {
+    const matches: ImageSyntaxAtCursor[] = [];
+    const re = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+        const startCh = m.index;
+        const endCh = m.index + m[0].length - 1;
+        const target = m[1] !== undefined
+            ? m[1].split('|')[0].trim().split('#')[0]
+            : extractMarkdownDest(m[3] ?? '');
+        matches.push({ target, startCh, endCh });
+        if (m[0].length === 0) re.lastIndex++;
+    }
+    const hit = matches.find(x => cursorCh >= x.startCh && cursorCh <= x.endCh);
+    if (hit) return hit;
+    return matches.length === 1 ? matches[0] : null;
+}
+
 /** True when the line contains an embed pointing at `file` (any alias). */
 export function lineTargetsFile(line: string, file: EmbedFileRef): boolean {
     return applyWidthToLine(line, file, null).matched;

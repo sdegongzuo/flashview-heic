@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyWidthToLine, applyWidthToLineOccurrence, countEmbedsOnLine, findEmbedOccurrenceAtCursor, findEmbedOccurrences, findNearestEmbedLine, clampEmbedWidth, readEmbedWidth, readEmbedWidthAt, updateEmbedWidthInEditor } from '../src/features/embed-width';
+import { applyWidthToLine, applyWidthToLineOccurrence, countEmbedsOnLine, findEmbedOccurrenceAtCursor, findEmbedOccurrences, findImageSyntaxAtCursor, findNearestEmbedLine, clampEmbedWidth, readEmbedWidth, readEmbedWidthAt, updateEmbedWidthInEditor } from '../src/features/embed-width';
 import { buildPastedBaseNames, extensionFromMime, resolvePasteTarget } from '../src/features/paste-utils';
 import { collectExternalImageTargets, replaceExternalImageTargets, parseDataImageUri, dataImageToBytes, planRemoteImageName, arrayBufferToBase64, detectImageExtFromBytes, estimateBase64Bytes, ImageLinkReplacement } from '../src/features/note-image-utils';
 import { isMostlyLightPixels } from '../src/features/auto-invert';
@@ -146,6 +146,25 @@ describe('embed-width helpers', () => {
         expect(readEmbedWidthAt('![[IMG_001.heic|300]] ![[IMG_001.heic|400]]', photo, 0)).toEqual({ matched: true, width: 300 });
         expect(readEmbedWidthAt('![[IMG_001.heic|300]] ![[IMG_001.heic|400]]', photo, 1)).toEqual({ matched: true, width: 400 });
         expect(readEmbedWidthAt('![[IMG_001.heic|300]]', photo, 1)).toEqual({ matched: false, width: null });
+    });
+
+    it('picks the image syntax under the source cursor when images differ', () => {
+        const line = '![[IMG_001.heic|300]] text ![alt](attachments/shot.png) ![[IMG_001.heic]]';
+        const second = line.indexOf('![alt]');
+        expect(findImageSyntaxAtCursor(line, 2)).toEqual({ target: 'IMG_001.heic', startCh: 0, endCh: 20 });
+        expect(findImageSyntaxAtCursor(line, second + 3)).toEqual({
+            target: 'attachments/shot.png',
+            startCh: second,
+            endCh: line.indexOf(')', second)
+        });
+        expect(findImageSyntaxAtCursor(line, line.length - 2)?.target).toBe('IMG_001.heic');
+        // Between two different image syntaxes on the same line: ambiguous.
+        expect(findImageSyntaxAtCursor('![[a.png]] ![[b.png]]', 10)).toBeNull();
+        expect(findImageSyntaxAtCursor('![[a.png]] ![[b.png]]', 12)?.target).toBe('b.png');
+        // A single syntax on the line still resolves when the cursor is elsewhere on it.
+        expect(findImageSyntaxAtCursor('see ![[a.png]] here', 0)?.target).toBe('a.png');
+        expect(findImageSyntaxAtCursor('![x](<a b.png>)', 5)?.target).toBe('a b.png');
+        expect(findImageSyntaxAtCursor('no images here', 3)).toBeNull();
     });
 
     it('updates the exact hinted line and occurrence', () => {
