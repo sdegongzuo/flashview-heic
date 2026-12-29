@@ -3216,7 +3216,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         let bmp: ImageBitmap | null = null;
         try {
             bmp = await createImageBitmap(new Blob([exif.jpeg], { type: 'image/jpeg' }));
-            const size = Math.min(192, Math.max(96, Math.round((this.settings.filmstripSize || 48) * 2)));
+            const size = Math.min(384, Math.max(96, Math.round((this.settings.filmstripSize || 48) * 2)));
             const canvas = activeDocument.createElement('canvas');
             canvas.width = size;
             canvas.height = size;
@@ -3306,7 +3306,8 @@ export default class FlashViewHeicPlugin extends Plugin {
             resolveHeicQuickThumb: file => this.extractQuickHeicThumbDataUrl(file),
             resolveImageInfo: file => this.resolveImageInfo(file),
             openExternalFile: file => this.openExternalFile(file),
-            revealInFolder: file => this.revealInFolder(file)
+            revealInFolder: file => this.revealInFolder(file),
+            saveSettings: () => this.saveSettings()
         };
     }
 

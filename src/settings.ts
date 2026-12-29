@@ -91,7 +91,7 @@ export class FlashViewSettingTab extends PluginSettingTab {
             .setName(msg.settingFilmstripSizeName)
             .setDesc(msg.settingFilmstripSizeDesc(this.plugin.settings.filmstripSize));
         thumbSizeSetting.addSlider(slider => slider
-            .setLimits(36, 96, 4)
+            .setLimits(36, 192, 4)
             .setValue(this.plugin.settings.filmstripSize)
             .setDynamicTooltip()
             .onChange(async value => {

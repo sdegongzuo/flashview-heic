@@ -1,7 +1,7 @@
 import { Platform, TFile, requestUrl, setIcon } from 'obsidian';
 import type { HeicExifInfo } from './decode/webcodecs-heic';
 import { getMessages } from './i18n';
-import { BackgroundMode, FlashViewSettings } from './settings';
+import { BackgroundMode, FilmstripPosition, FlashViewSettings } from './settings';
 
 export type { BackgroundMode, FlashViewSettings };
 export type HeicViewerSettings = FlashViewSettings;
@@ -57,6 +57,7 @@ export interface LightboxHost {
     resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null>;
     openExternalFile(file: TFile): void;
     revealInFolder(file: TFile): void;
+    saveSettings?: () => Promise<void> | void;
 }
 
 function formatFileSize(bytes: number): string {
@@ -113,11 +114,18 @@ export class ImageLightbox {
     private infoPanelEl: HTMLElement | null = null;
     private infoBodyEl: HTMLElement | null = null;
     private exportMenuEl: HTMLElement | null = null;
+    private filmstripMenuEl: HTMLElement | null = null;
+    private filmstripToggleBtn: HTMLButtonElement | null = null;
+    private filmstripPosBtns = new Map<FilmstripPosition, HTMLButtonElement>();
+    private filmstripSizeInput: HTMLInputElement | null = null;
+    private filmstripSizeValueEl: HTMLElement | null = null;
     private thumbEls: HTMLElement[] = [];
 
     private infoOpen = false;
     private infoToken = 0;
     private exportOpen = false;
+    private filmstripMenuOpen = false;
+    private filmstripDirty = false;
     private shareReady: { itemId: string; blob: Blob; fileName: string } | null = null;
 
     private isMobile = false;
@@ -141,11 +149,15 @@ export class ImageLightbox {
     private background: LightboxBackground = 'default';
     private invert = false;
     private filmstripVisible: boolean;
+    private filmstripPosition: FilmstripPosition;
+    private filmstripSize: number;
     private chromeHidden = false;
-    private topBarElevated = false;
+    private titleHovered = false;
+    private controlsHovered = false;
 
     private toastTimer: number | null = null;
-    private peekHideTimer: number | null = null;
+    private titleHideTimer: number | null = null;
+    private controlsHideTimer: number | null = null;
     private singleTapTimer: number | null = null;
     private lastTap: { x: number; y: number; time: number } | null = null;
 
@@ -194,7 +206,9 @@ export class ImageLightbox {
             case 'Escape':
                 event.preventDefault();
                 event.stopPropagation();
-                if (this.exportOpen) {
+                if (this.filmstripMenuOpen) {
+                    this.closeFilmstripMenu();
+                } else if (this.exportOpen) {
                     this.closeExportMenu();
                 } else if (this.infoOpen) {
                     this.toggleInfo(false);
@@ -302,6 +316,9 @@ export class ImageLightbox {
                 this.clampPan();
             }
             this.applyTransform(false);
+            if (this.filmstripMenuOpen) {
+                this.positionFilmstripMenu();
+            }
         }
     };
 
@@ -313,6 +330,8 @@ export class ImageLightbox {
         this.currentIndex = Math.max(0, Math.min(items.length - 1, initialIndex));
         this.invert = host.settings.invertColors;
         this.filmstripVisible = items.length > 1 && host.settings.showFilmstrip;
+        this.filmstripPosition = host.settings.filmstripPosition || 'bottom';
+        this.filmstripSize = Math.min(192, Math.max(36, Math.round(host.settings.filmstripSize || 48)));
         this.isMobile = Platform.isMobile || activeDocument.body.classList.contains('is-mobile');
 
         for (const item of items) {
@@ -322,14 +341,12 @@ export class ImageLightbox {
         }
 
         const supportsDialog = typeof HTMLDialogElement !== 'undefined';
-        const stripPos = host.settings.filmstripPosition || 'bottom';
-        const thumbSize = Math.min(96, Math.max(36, Math.round(host.settings.filmstripSize || 48)));
         this.root = activeDocument.createElement(supportsDialog ? 'dialog' : 'div');
         this.root.tabIndex = -1;
         this.root.addClass('heic-lightbox');
-        this.root.addClass(`heic-filmstrip-${stripPos}`);
+        this.root.addClass(`heic-filmstrip-${this.filmstripPosition}`);
         this.root.toggleClass('is-mobile', this.isMobile);
-        this.root.setCssProps({ '--heic-thumb-size': `${thumbSize}px` });
+        this.root.setCssProps({ '--heic-thumb-size': `${this.filmstripSize}px` });
         this.applyBackground();
 
         // 1. Compact translucent top bar (behind image by default on desktop; elevates on hover;
@@ -374,14 +391,17 @@ export class ImageLightbox {
 
         this.toastEl = this.root.createDiv({ cls: 'heic-lightbox-toast' });
 
-        // Floating photo info card and export/share popover
+        // Floating photo info card and popovers
         this.buildInfoPanel();
         this.root.addEventListener('pointerdown', event => {
-            if (!this.exportOpen) return;
             const target = event.target as Node | null;
             if (!target) return;
-            if (this.exportMenuEl?.contains(target) || this.exportBtn?.contains(target)) return;
-            this.closeExportMenu();
+            if (this.exportOpen && !this.exportMenuEl?.contains(target) && !this.exportBtn?.contains(target)) {
+                this.closeExportMenu();
+            }
+            if (this.filmstripMenuOpen && !this.filmstripMenuEl?.contains(target) && !this.filmstripBtn?.contains(target)) {
+                this.closeFilmstripMenu();
+            }
         }, true);
 
         this.applyChromeState();
@@ -421,10 +441,7 @@ export class ImageLightbox {
             window.clearTimeout(this.toastTimer);
             this.toastTimer = null;
         }
-        if (this.peekHideTimer !== null) {
-            window.clearTimeout(this.peekHideTimer);
-            this.peekHideTimer = null;
-        }
+        this.clearHoverHideTimers();
         if (this.singleTapTimer !== null) {
             window.clearTimeout(this.singleTapTimer);
             this.singleTapTimer = null;
@@ -432,6 +449,11 @@ export class ImageLightbox {
         this.infoToken++;
         this.infoOpen = false;
         this.closeExportMenu();
+        this.closeFilmstripMenu();
+        if (this.filmstripDirty) {
+            this.filmstripDirty = false;
+            void this.host.saveSettings?.();
+        }
         this.shareReady = null;
         for (const tempUrl of this.ownedTempUrls) {
             URL.revokeObjectURL(tempUrl);
@@ -754,21 +776,33 @@ export class ImageLightbox {
         if (this.items.length <= 1) return;
         this.filmstripVisible = !this.filmstripVisible;
         this.syncDockVisibility();
-        this.filmstripBtn?.toggleClass('is-active', this.filmstripVisible);
+        this.syncFilmstripButtonState();
+        this.syncFilmstripMenuState();
         if (this.scale > 1.001) {
             this.clampPan();
         }
         this.applyTransform(false);
+        if (this.filmstripMenuOpen) {
+            this.positionFilmstripMenu();
+        }
         if (this.filmstripVisible) {
             this.updateActiveThumbnail();
             this.populateNearbyHeicThumbnails();
         }
     }
 
-    private clearPeekHideTimer() {
-        if (this.peekHideTimer !== null) {
-            window.clearTimeout(this.peekHideTimer);
-            this.peekHideTimer = null;
+    private syncFilmstripButtonState() {
+        this.filmstripBtn?.toggleClass('is-active', this.filmstripVisible || this.filmstripMenuOpen);
+    }
+
+    private clearHoverHideTimers() {
+        if (this.titleHideTimer !== null) {
+            window.clearTimeout(this.titleHideTimer);
+            this.titleHideTimer = null;
+        }
+        if (this.controlsHideTimer !== null) {
+            window.clearTimeout(this.controlsHideTimer);
+            this.controlsHideTimer = null;
         }
     }
 
@@ -785,11 +819,8 @@ export class ImageLightbox {
 
     private applyChromeState() {
         this.root.toggleClass('is-chrome-hidden', this.chromeHidden);
-        this.topBarEl.toggleClass(
-            'is-elevated',
-            this.isMobile || this.topBarElevated || this.infoOpen || this.exportOpen
-        );
         this.syncDockVisibility();
+        this.updateTopBarOcclusion();
         if (this.toggleChromeBtn) {
             const msg = getMessages();
             setIcon(this.toggleChromeBtn, this.chromeHidden ? 'eye' : 'eye-off');
@@ -802,10 +833,12 @@ export class ImageLightbox {
     private toggleChromeHidden(showToast = false) {
         this.chromeHidden = !this.chromeHidden;
         if (this.chromeHidden) {
-            this.clearPeekHideTimer();
-            this.topBarElevated = false;
+            this.clearHoverHideTimers();
+            this.titleHovered = false;
+            this.controlsHovered = false;
             if (this.infoOpen) this.toggleInfo(false);
             if (this.exportOpen) this.closeExportMenu();
+            if (this.filmstripMenuOpen) this.closeFilmstripMenu();
         }
         this.applyChromeState();
         if (showToast) {
@@ -818,57 +851,167 @@ export class ImageLightbox {
         return (
             rect.width > 0 &&
             rect.height > 0 &&
-            x >= rect.left - 18 &&
-            x <= rect.right + 18 &&
+            x >= rect.left - 20 &&
+            x <= rect.right + 20 &&
             y >= 0 &&
-            y <= Math.max(56, rect.bottom + 10)
+            y <= Math.max(60, rect.bottom + 14)
         );
     }
 
+    private getDisplayedImageRect(): { left: number; top: number; right: number; bottom: number } | null {
+        const nw = this.imgEl.naturalWidth;
+        const nh = this.imgEl.naturalHeight;
+        if (nw <= 0 || nh <= 0 || this.imgEl.hasClass('is-invisible')) return null;
+        const boxW = this.imgEl.clientWidth;
+        const boxH = this.imgEl.clientHeight;
+        if (boxW <= 0 || boxH <= 0) return null;
+
+        const stageRect = this.stageEl.getBoundingClientRect();
+        const containScale = Math.min(boxW / nw, boxH / nh);
+        const baseW = nw * containScale;
+        const baseH = nh * containScale;
+        const normRot = ((this.rotation % 360) + 360) % 360;
+        const swap = normRot === 90 || normRot === 270;
+        const effScale = this.scale * this.computeRotationFitScale();
+        const drawnW = (swap ? baseH : baseW) * effScale;
+        const drawnH = (swap ? baseW : baseH) * effScale;
+
+        const cx = stageRect.left + stageRect.width / 2 + this.tx;
+        const cy = stageRect.top + stageRect.height / 2 + this.ty;
+        return {
+            left: cx - drawnW / 2,
+            top: cy - drawnH / 2,
+            right: cx + drawnW / 2,
+            bottom: cy + drawnH / 2
+        };
+    }
+
+    private rectsOverlap(
+        a: { left: number; top: number; right: number; bottom: number },
+        b: DOMRect,
+        gap = 8
+    ): boolean {
+        if (b.width <= 0 || b.height <= 0) return false;
+        return (
+            a.left < b.right + gap &&
+            a.right > b.left - gap &&
+            a.top < b.bottom + gap &&
+            a.bottom > b.top - gap
+        );
+    }
+
+    private updateTopBarOcclusion() {
+        if (!this.topBarEl || !this.stageEl || !this.imgEl) return;
+        if (this.isMobile || this.chromeHidden) {
+            this.topBarEl.removeClass('is-occluded');
+            this.titleGroupEl.removeClass('is-occluded');
+            this.controlsEl.removeClass('is-occluded');
+            return;
+        }
+
+        const imgRect = this.getDisplayedImageRect();
+        const split = this.topBarEl.hasClass('is-split');
+
+        if (split) {
+            this.topBarEl.removeClass('is-occluded');
+            const titleCollides = imgRect !== null && this.rectsOverlap(imgRect, this.titleGroupEl.getBoundingClientRect());
+            const controlsCollides = imgRect !== null && this.rectsOverlap(imgRect, this.controlsEl.getBoundingClientRect());
+            const titleOccluded = titleCollides && !this.titleHovered && !this.hasFilenameSelection();
+            const controlsOccluded = controlsCollides && !this.controlsHovered && !this.infoOpen && !this.exportOpen && !this.filmstripMenuOpen;
+            this.titleGroupEl.toggleClass('is-occluded', titleOccluded);
+            this.controlsEl.toggleClass('is-occluded', controlsOccluded);
+        } else {
+            this.titleGroupEl.removeClass('is-occluded');
+            this.controlsEl.removeClass('is-occluded');
+            const barCollides = imgRect !== null && this.rectsOverlap(imgRect, this.topBarEl.getBoundingClientRect());
+            const barOccluded = barCollides && !this.titleHovered && !this.controlsHovered && !this.hasFilenameSelection() && !this.infoOpen && !this.exportOpen && !this.filmstripMenuOpen;
+            this.topBarEl.toggleClass('is-occluded', barOccluded);
+        }
+    }
+
     private bindTopBarHoverElevate() {
+        const setTitleHover = (active: boolean) => {
+            if (active) {
+                if (this.titleHideTimer !== null) {
+                    window.clearTimeout(this.titleHideTimer);
+                    this.titleHideTimer = null;
+                }
+                if (!this.titleHovered) {
+                    this.titleHovered = true;
+                    this.updateTopBarOcclusion();
+                }
+            } else if (this.titleHovered && this.titleHideTimer === null) {
+                this.titleHideTimer = window.setTimeout(() => {
+                    this.titleHideTimer = null;
+                    if (!this.closed) {
+                        this.titleHovered = false;
+                        this.updateTopBarOcclusion();
+                    }
+                }, 220);
+            }
+        };
+
+        const setControlsHover = (active: boolean) => {
+            if (active) {
+                if (this.controlsHideTimer !== null) {
+                    window.clearTimeout(this.controlsHideTimer);
+                    this.controlsHideTimer = null;
+                }
+                if (!this.controlsHovered) {
+                    this.controlsHovered = true;
+                    this.updateTopBarOcclusion();
+                }
+            } else if (this.controlsHovered && this.controlsHideTimer === null) {
+                this.controlsHideTimer = window.setTimeout(() => {
+                    this.controlsHideTimer = null;
+                    if (!this.closed) {
+                        this.controlsHovered = false;
+                        this.updateTopBarOcclusion();
+                    }
+                }, 220);
+            }
+        };
+
         this.root.addEventListener('pointermove', event => {
             if (this.isMobile || this.chromeHidden || this.closed || event.pointerType === 'touch') return;
             const split = this.topBarEl.hasClass('is-split');
-            const nearBar = split
-                ? this.isNearRect(this.titleGroupEl.getBoundingClientRect(), event.clientX, event.clientY) ||
-                  this.isNearRect(this.controlsEl.getBoundingClientRect(), event.clientX, event.clientY)
-                : this.isNearRect(this.topBarEl.getBoundingClientRect(), event.clientX, event.clientY);
             const target = event.target as Node;
-            const inInteractive = this.topBarElevated && (
-                split
-                    ? this.titleGroupEl.contains(target) || this.controlsEl.contains(target)
-                    : this.topBarEl.contains(target)
-            );
 
-            if (nearBar || inInteractive || this.hasFilenameSelection()) {
-                this.clearPeekHideTimer();
-                if (!this.topBarElevated) {
-                    this.topBarElevated = true;
-                    this.applyChromeState();
+            if (split) {
+                const nearTitle =
+                    this.isNearRect(this.titleGroupEl.getBoundingClientRect(), event.clientX, event.clientY) ||
+                    (this.titleHovered && this.titleGroupEl.contains(target));
+                const nearControls =
+                    this.isNearRect(this.controlsEl.getBoundingClientRect(), event.clientX, event.clientY) ||
+                    (this.controlsHovered && this.controlsEl.contains(target));
+
+                if (nearTitle) {
+                    setTitleHover(true);
+                } else if (event.buttons === 0) {
+                    setTitleHover(false);
                 }
-            } else if (this.topBarElevated && event.buttons === 0) {
-                if (this.peekHideTimer === null) {
-                    this.peekHideTimer = window.setTimeout(() => {
-                        this.peekHideTimer = null;
-                        if (!this.closed && !this.hasFilenameSelection()) {
-                            this.topBarElevated = false;
-                            this.applyChromeState();
-                        }
-                    }, 180);
+
+                if (nearControls) {
+                    setControlsHover(true);
+                } else if (event.buttons === 0) {
+                    setControlsHover(false);
+                }
+            } else {
+                const nearBar =
+                    this.isNearRect(this.topBarEl.getBoundingClientRect(), event.clientX, event.clientY) ||
+                    (this.controlsHovered && this.topBarEl.contains(target));
+                if (nearBar) {
+                    setControlsHover(true);
+                } else if (event.buttons === 0) {
+                    setControlsHover(false);
                 }
             }
         });
 
         this.root.addEventListener('pointerleave', () => {
-            if (this.isMobile || !this.topBarElevated || this.closed) return;
-            this.clearPeekHideTimer();
-            this.peekHideTimer = window.setTimeout(() => {
-                this.peekHideTimer = null;
-                if (!this.closed && !this.hasFilenameSelection()) {
-                    this.topBarElevated = false;
-                    this.applyChromeState();
-                }
-            }, 180);
+            if (this.isMobile || this.closed) return;
+            setTitleHover(false);
+            setControlsHover(false);
         });
     }
 
@@ -931,8 +1074,8 @@ export class ImageLightbox {
         bar.createSpan({ cls: 'heic-lightbox-divider', attr: { 'aria-hidden': 'true' } });
 
         if (this.items.length > 1) {
-            this.filmstripBtn = this.button(bar, 'images', msg.toggleFilmstrip, () => this.toggleFilmstrip());
-            this.filmstripBtn.toggleClass('is-active', this.filmstripVisible);
+            this.filmstripBtn = this.button(bar, 'images', msg.toggleFilmstrip, () => this.toggleFilmstripMenu());
+            this.syncFilmstripButtonState();
         }
 
         this.toggleChromeBtn = this.button(bar, 'eye-off', msg.hideChromeShortcut, () => this.toggleChromeHidden(!this.isMobile));
@@ -996,10 +1139,10 @@ export class ImageLightbox {
         this.dockEl.addEventListener('click', event => event.stopPropagation());
 
         if (this.items.length > 1) {
-            const isVerticalStrip = this.host.settings.filmstripPosition === 'left' || this.host.settings.filmstripPosition === 'right';
             this.filmstripEl = this.dockEl.createDiv({ cls: 'heic-lightbox-filmstrip' });
             this.filmstripEl.addEventListener('wheel', event => {
                 event.stopPropagation();
+                const isVerticalStrip = this.filmstripPosition === 'left' || this.filmstripPosition === 'right';
                 if (!isVerticalStrip && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
                     event.preventDefault();
                     this.filmstripEl!.scrollLeft += event.deltaY;
@@ -1057,7 +1200,7 @@ export class ImageLightbox {
         });
         const activeTile = this.thumbEls[this.currentIndex];
         if (activeTile && this.filmstripVisible) {
-            const isVerticalStrip = this.host.settings.filmstripPosition === 'left' || this.host.settings.filmstripPosition === 'right';
+            const isVerticalStrip = this.filmstripPosition === 'left' || this.filmstripPosition === 'right';
             try {
                 activeTile.scrollIntoView(
                     isVerticalStrip
@@ -1211,6 +1354,7 @@ export class ImageLightbox {
             transition: animate ? 'transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none',
             transform: `translate(${this.tx}px, ${this.ty}px) scale(${effScale}) rotate(${this.rotation}deg)`
         });
+        this.updateTopBarOcclusion();
     }
 
     private isPointInsideDisplayedImage(clientX: number, clientY: number): boolean {
@@ -1566,6 +1710,7 @@ export class ImageLightbox {
     private toggleExportMenu(force?: boolean) {
         const open = force ?? !this.exportOpen;
         if (open) {
+            if (this.filmstripMenuOpen) this.closeFilmstripMenu();
             if (!this.exportMenuEl) this.buildExportMenu();
         }
         this.exportOpen = open;
@@ -1605,6 +1750,208 @@ export class ImageLightbox {
         this.exportMenuEl?.addClass('is-hidden');
         this.exportBtn?.removeClass('is-active');
         this.applyChromeState();
+    }
+
+    /* ---- Filmstrip Quick Settings Popover --------------------------------- */
+
+    private buildFilmstripMenu() {
+        const menu = this.root.createDiv({ cls: 'heic-lightbox-filmstrip-menu is-hidden' });
+        menu.addEventListener('pointerdown', event => event.stopPropagation());
+        menu.addEventListener('click', event => event.stopPropagation());
+
+        const msg = getMessages();
+
+        // Row 1: Visibility toggle
+        const toggleRow = menu.createDiv({ cls: 'heic-filmstrip-menu-row' });
+        toggleRow.createSpan({ cls: 'heic-filmstrip-menu-label', text: msg.filmstripVisibleLabel });
+        const toggleBtn = toggleRow.createEl('button', {
+            cls: 'heic-filmstrip-switch',
+            attr: { type: 'button', role: 'switch', 'aria-label': msg.filmstripVisibleLabel }
+        });
+        toggleBtn.createSpan({ cls: 'heic-filmstrip-switch-knob' });
+        toggleBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            toggleBtn.blur();
+            this.toggleFilmstrip();
+        });
+        this.filmstripToggleBtn = toggleBtn;
+
+        // Row 2: Position segmented control (Left / Bottom / Right)
+        const posSection = menu.createDiv({ cls: 'heic-filmstrip-menu-section' });
+        posSection.createDiv({ cls: 'heic-filmstrip-menu-label', text: msg.filmstripPositionLabel });
+        const posGroup = posSection.createDiv({ cls: 'heic-filmstrip-pos-group' });
+        const positions: Array<{ value: FilmstripPosition; icon: string; label: string }> = [
+            { value: 'left', icon: 'panel-left', label: msg.filmstripPosLeftShort },
+            { value: 'bottom', icon: 'panel-bottom', label: msg.filmstripPosBottomShort },
+            { value: 'right', icon: 'panel-right', label: msg.filmstripPosRightShort },
+        ];
+        this.filmstripPosBtns.clear();
+        for (const item of positions) {
+            const btn = posGroup.createEl('button', {
+                cls: 'heic-filmstrip-pos-btn',
+                attr: { type: 'button', 'aria-label': item.label }
+            });
+            setIcon(btn.createSpan({ cls: 'heic-filmstrip-pos-icon' }), item.icon);
+            btn.createSpan({ text: item.label });
+            btn.addEventListener('click', event => {
+                event.stopPropagation();
+                btn.blur();
+                this.setFilmstripPosition(item.value);
+            });
+            this.filmstripPosBtns.set(item.value, btn);
+        }
+
+        // Row 3: Thumbnail size slider (36..192 px)
+        const sizeSection = menu.createDiv({ cls: 'heic-filmstrip-menu-section' });
+        const sizeHeader = sizeSection.createDiv({ cls: 'heic-filmstrip-menu-row' });
+        sizeHeader.createSpan({ cls: 'heic-filmstrip-menu-label', text: msg.filmstripSizeLabel });
+        this.filmstripSizeValueEl = sizeHeader.createSpan({
+            cls: 'heic-filmstrip-size-value',
+            text: `${this.filmstripSize} px`
+        });
+
+        const slider = sizeSection.createEl('input', {
+            cls: 'heic-filmstrip-size-slider',
+            attr: {
+                type: 'range',
+                min: '36',
+                max: '192',
+                step: '4',
+                value: String(this.filmstripSize),
+                'aria-label': msg.filmstripSizeLabel
+            }
+        });
+        slider.addEventListener('input', () => {
+            this.setFilmstripSize(Number(slider.value), false);
+        });
+        slider.addEventListener('change', () => {
+            this.setFilmstripSize(Number(slider.value), true);
+        });
+        this.filmstripSizeInput = slider;
+
+        this.filmstripMenuEl = menu;
+        this.syncFilmstripMenuState();
+    }
+
+    private syncFilmstripMenuState() {
+        if (this.filmstripToggleBtn) {
+            this.filmstripToggleBtn.toggleClass('is-on', this.filmstripVisible);
+            this.filmstripToggleBtn.setAttribute('aria-checked', String(this.filmstripVisible));
+        }
+        for (const [pos, btn] of this.filmstripPosBtns) {
+            btn.toggleClass('is-active', pos === this.filmstripPosition);
+        }
+        if (this.filmstripSizeInput && Number(this.filmstripSizeInput.value) !== this.filmstripSize) {
+            this.filmstripSizeInput.value = String(this.filmstripSize);
+        }
+        if (this.filmstripSizeValueEl) {
+            this.filmstripSizeValueEl.setText(`${this.filmstripSize} px`);
+        }
+    }
+
+    private positionFilmstripMenu() {
+        if (!this.filmstripMenuEl) return;
+        const anchor = (this.filmstripBtn ?? this.controlsEl).getBoundingClientRect();
+        const menuWidth = this.filmstripMenuEl.offsetWidth || 236;
+        const menuHeight = this.filmstripMenuEl.offsetHeight || 176;
+        const rightDockReserve = (
+            !this.isMobile &&
+            this.root.hasClass('heic-filmstrip-right') &&
+            this.root.hasClass('has-dock-visible')
+        ) ? (this.dockEl?.offsetWidth || 0) : 0;
+        const maxLeft = activeWindow.innerWidth - rightDockReserve - menuWidth - 10;
+        const preferredLeft = anchor.left + anchor.width / 2 - menuWidth / 2;
+        const left = Math.max(10, Math.min(maxLeft, preferredLeft));
+        const top = Math.max(10, Math.min(activeWindow.innerHeight - menuHeight - 10, anchor.bottom + 8));
+        this.filmstripMenuEl.setCssProps({
+            '--heic-filmstrip-menu-top': `${top}px`,
+            '--heic-filmstrip-menu-left': `${left}px`
+        });
+    }
+
+    private toggleFilmstripMenu(force?: boolean) {
+        if (this.items.length <= 1) return;
+        const open = force ?? !this.filmstripMenuOpen;
+        if (open) {
+            if (this.exportOpen) this.closeExportMenu();
+            if (!this.filmstripMenuEl) this.buildFilmstripMenu();
+        }
+        this.filmstripMenuOpen = open;
+        this.filmstripMenuEl?.toggleClass('is-hidden', !open);
+        this.syncFilmstripButtonState();
+        this.syncFilmstripMenuState();
+        this.applyChromeState();
+        if (open) {
+            this.positionFilmstripMenu();
+        }
+    }
+
+    private closeFilmstripMenu() {
+        if (!this.filmstripMenuOpen) return;
+        this.filmstripMenuOpen = false;
+        this.filmstripMenuEl?.addClass('is-hidden');
+        this.syncFilmstripButtonState();
+        this.applyChromeState();
+    }
+
+    private setFilmstripPosition(pos: FilmstripPosition) {
+        const changed = this.filmstripPosition !== pos;
+        this.filmstripPosition = pos;
+        this.host.settings.filmstripPosition = pos;
+        this.root.removeClass('heic-filmstrip-bottom', 'heic-filmstrip-left', 'heic-filmstrip-right');
+        this.root.addClass(`heic-filmstrip-${pos}`);
+
+        if (!this.filmstripVisible) {
+            this.filmstripVisible = true;
+            this.syncDockVisibility();
+            this.syncFilmstripButtonState();
+            this.populateNearbyHeicThumbnails();
+        }
+
+        this.syncFilmstripMenuState();
+        if (this.scale > 1.001) {
+            this.clampPan();
+        }
+        this.applyTransform(false);
+        this.updateActiveThumbnail();
+        if (this.filmstripMenuOpen) {
+            this.positionFilmstripMenu();
+        }
+        if (changed) {
+            this.filmstripDirty = false;
+            void this.host.saveSettings?.();
+        }
+    }
+
+    private setFilmstripSize(rawSize: number, commit: boolean) {
+        const clamped = Math.min(192, Math.max(36, Math.round(rawSize)));
+        const changed = this.filmstripSize !== clamped;
+        this.filmstripSize = clamped;
+        this.host.settings.filmstripSize = clamped;
+        this.root.setCssProps({ '--heic-thumb-size': `${clamped}px` });
+
+        if (!this.filmstripVisible) {
+            this.filmstripVisible = true;
+            this.syncDockVisibility();
+            this.syncFilmstripButtonState();
+            this.populateNearbyHeicThumbnails();
+        }
+
+        this.syncFilmstripMenuState();
+        if (this.scale > 1.001) {
+            this.clampPan();
+        }
+        this.applyTransform(false);
+        if (this.filmstripMenuOpen) {
+            this.positionFilmstripMenu();
+        }
+        if (changed) {
+            this.filmstripDirty = true;
+        }
+        if (commit && this.filmstripDirty) {
+            this.filmstripDirty = false;
+            void this.host.saveSettings?.();
+        }
     }
 
     private async prepareShareBlob(): Promise<void> {
