@@ -93,6 +93,7 @@ const EN = {
 
     trashImageBtn: 'Move to trash (Delete)',
     trashConfirmTitle: 'Move image to trash?',
+    trashConfirmBody: (path: string) => `Move "${path}" to trash? Links in notes are not removed automatically.`,
     trashRemoveEmbeds: 'Also remove embed links in active note',
     trashConfirmBtn: 'Move to trash',
     trashCancelBtn: 'Cancel',
@@ -447,6 +448,7 @@ const ZH: MessageTable = {
 
     trashImageBtn: '移入回收站 (Delete)',
     trashConfirmTitle: '将这张图片移入回收站？',
+    trashConfirmBody: (path: string) => `将把「${path}」移入回收站？笔记中的链接不会被自动移除。`,
     trashRemoveEmbeds: '同时移除当前笔记中的嵌入链接',
     trashConfirmBtn: '移入回收站',
     trashCancelBtn: '取消',

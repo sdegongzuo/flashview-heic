@@ -4125,7 +4125,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         const msg = getMessages();
         const confirmed = await confirmDialog(this.app, {
             title: msg.trashConfirmTitle,
-            body: msg.libraryConfirmDeleteBody(1, file.path, 0),
+            body: msg.trashConfirmBody(file.path),
             confirmText: msg.trashConfirmBtn,
             danger: true
         });
