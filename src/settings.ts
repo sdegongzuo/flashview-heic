@@ -2,6 +2,7 @@ import { App, Plugin, PluginSettingTab, Setting } from 'obsidian';
 import { getMessages } from './i18n';
 
 export type BackgroundMode = 'transparent' | 'black' | 'white' | 'custom';
+export type TopBarLayout = 'split' | 'center';
 
 export interface FlashViewSettings {
     invertColors: boolean;
@@ -10,6 +11,7 @@ export interface FlashViewSettings {
     enableForAllImages: boolean;
     loopNavigation: boolean;
     showFilmstrip: boolean;
+    topBarLayout: TopBarLayout;
 }
 
 export const DEFAULT_SETTINGS: FlashViewSettings = {
@@ -19,6 +21,7 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     enableForAllImages: true,
     loopNavigation: true,
     showFilmstrip: true,
+    topBarLayout: 'split',
 };
 
 export interface SettingsHostPlugin extends Plugin {
@@ -63,6 +66,18 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.showFilmstrip)
                 .onChange(async value => {
                     this.plugin.settings.showFilmstrip = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingTopBarLayoutName)
+            .setDesc(msg.settingTopBarLayoutDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('split', msg.settingTopBarSplit)
+                .addOption('center', msg.settingTopBarCenter)
+                .setValue(this.plugin.settings.topBarLayout)
+                .onChange(async value => {
+                    this.plugin.settings.topBarLayout = value as TopBarLayout;
                     await this.plugin.saveSettings();
                 }));
 

@@ -47,6 +47,8 @@ type LightboxBackground = 'default' | 'black' | 'white';
 export class ImageLightbox {
     private root: HTMLElement;
     private topBarEl!: HTMLElement;
+    private titleGroupEl!: HTMLElement;
+    private controlsEl!: HTMLElement;
     private stageEl!: HTMLElement;
     private dockEl!: HTMLElement;
     private imgEl!: HTMLImageElement;
@@ -709,19 +711,33 @@ export class ImageLightbox {
         }
     }
 
+    private isNearRect(rect: DOMRect, x: number, y: number): boolean {
+        return (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            x >= rect.left - 18 &&
+            x <= rect.right + 18 &&
+            y >= 0 &&
+            y <= Math.max(56, rect.bottom + 10)
+        );
+    }
+
     private bindTopBarHoverElevate() {
         this.root.addEventListener('pointermove', event => {
             if (this.isMobile || this.chromeHidden || this.closed || event.pointerType === 'touch') return;
-            const barRect = this.topBarEl.getBoundingClientRect();
-            const nearBar =
-                barRect.width > 0 &&
-                event.clientX >= barRect.left - 24 &&
-                event.clientX <= barRect.right + 24 &&
-                event.clientY >= 0 &&
-                event.clientY <= Math.max(56, barRect.bottom + 10);
-            const inTopBar = this.topBarElevated && this.topBarEl.contains(event.target as Node);
+            const split = this.topBarEl.hasClass('is-split');
+            const nearBar = split
+                ? this.isNearRect(this.titleGroupEl.getBoundingClientRect(), event.clientX, event.clientY) ||
+                  this.isNearRect(this.controlsEl.getBoundingClientRect(), event.clientX, event.clientY)
+                : this.isNearRect(this.topBarEl.getBoundingClientRect(), event.clientX, event.clientY);
+            const target = event.target as Node;
+            const inInteractive = this.topBarElevated && (
+                split
+                    ? this.titleGroupEl.contains(target) || this.controlsEl.contains(target)
+                    : this.topBarEl.contains(target)
+            );
 
-            if (nearBar || inTopBar || this.hasFilenameSelection()) {
+            if (nearBar || inInteractive || this.hasFilenameSelection()) {
                 this.clearPeekHideTimer();
                 if (!this.topBarElevated) {
                     this.topBarElevated = true;
@@ -754,12 +770,20 @@ export class ImageLightbox {
     }
 
     private buildTopBar() {
-        this.topBarEl = this.root.createDiv({ cls: 'heic-lightbox-topbar' });
-        this.topBarEl.addEventListener('pointerdown', event => event.stopPropagation());
-        this.topBarEl.addEventListener('click', event => event.stopPropagation());
+        const useSplit = !this.isMobile && this.host.settings.topBarLayout !== 'center';
+        this.topBarEl = this.root.createDiv({
+            cls: `heic-lightbox-topbar ${useSplit ? 'is-split' : 'is-center'}`
+        });
+        if (!useSplit) {
+            this.topBarEl.addEventListener('pointerdown', event => event.stopPropagation());
+            this.topBarEl.addEventListener('click', event => event.stopPropagation());
+        }
 
         // Top-left: filename + counter + zoom/rotation reset pill
         const titleGroup = this.topBarEl.createDiv({ cls: 'heic-lightbox-title-group' });
+        this.titleGroupEl = titleGroup;
+        titleGroup.addEventListener('pointerdown', event => event.stopPropagation());
+        titleGroup.addEventListener('click', event => event.stopPropagation());
 
         this.nameEl = titleGroup.createSpan({ cls: 'heic-lightbox-filename' });
         this.counterEl = titleGroup.createSpan({ cls: 'heic-lightbox-counter' });
@@ -775,8 +799,11 @@ export class ImageLightbox {
             this.resetTransform(true);
         });
 
-        // Top-right: toolbar buttons
+        // Top-right: toolbar buttons pill
         const bar = this.topBarEl.createDiv({ cls: 'heic-lightbox-controls' });
+        this.controlsEl = bar;
+        bar.addEventListener('pointerdown', event => event.stopPropagation());
+        bar.addEventListener('click', event => event.stopPropagation());
 
         this.button(bar, 'rotate-cw', msg.rotate90, () => this.rotateBy(90));
         this.button(bar, 'copy', msg.copyImage, () => { void this.copyCurrentImage(); });

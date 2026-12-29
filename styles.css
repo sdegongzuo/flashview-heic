@@ -89,15 +89,61 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
 .heic-lightbox-topbar {
     position: absolute;
     top: calc(env(safe-area-inset-top, 0px) + 10px);
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    /* Sits behind the photo stage (z-index: 2) by default on desktop so photos naturally
+       occlude it when overlapping; elevates to z-index: 5 on hover (or always on mobile). */
+    z-index: 1;
+    opacity: 1;
+    transition: opacity 160ms ease;
+}
+
+.heic-lightbox-topbar.is-elevated {
+    z-index: 5;
+}
+
+/* Split layout (default on desktop): two compact translucent pills pinned to top-left & top-right,
+   leaving the entire center unobstructed for the photo. */
+.heic-lightbox-topbar.is-split {
+    left: 0;
+    right: 0;
+    width: 100%;
+    padding: 0 14px;
+    justify-content: space-between;
+    gap: 12px;
+    pointer-events: none;
+}
+
+.heic-lightbox-topbar.is-split .heic-lightbox-title-group,
+.heic-lightbox-topbar.is-split .heic-lightbox-controls {
+    width: fit-content;
+    pointer-events: auto;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--background-primary) 54%, transparent);
+    border: 1px solid color-mix(in srgb, var(--background-modifier-border) 50%, transparent);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+}
+
+.heic-lightbox-topbar.is-split .heic-lightbox-title-group {
+    padding: 7px 14px;
+    max-width: min(380px, 42vw);
+}
+
+.heic-lightbox-topbar.is-split .heic-lightbox-controls {
+    padding: 4px 6px;
+}
+
+/* Centered single-pill layout (optional desktop setting & mobile layout) */
+.heic-lightbox-topbar.is-center {
     left: 50%;
     transform: translateX(-50%);
     width: fit-content;
     max-width: calc(100vw - 24px);
-    box-sizing: border-box;
-    display: flex;
-    align-items: center;
     justify-content: center;
-    flex-wrap: nowrap;
     gap: 10px;
     padding: 5px 8px 5px 14px;
     border-radius: 999px;
@@ -106,16 +152,7 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
-    /* Sits behind the photo stage (z-index: 2) by default on desktop so photos naturally
-       occlude it when overlapping; elevates to z-index: 5 on hover (or always on mobile). */
-    z-index: 1;
-    opacity: 1;
     pointer-events: auto;
-    transition: opacity 160ms ease, box-shadow 160ms ease;
-}
-
-.heic-lightbox-topbar.is-elevated {
-    z-index: 5;
 }
 
 .heic-lightbox.is-mobile .heic-lightbox-topbar {
@@ -133,12 +170,21 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
     pointer-events: none !important;
 }
 
-.heic-lightbox.heic-bg-dark .heic-lightbox-topbar {
+.heic-lightbox.is-chrome-hidden .heic-lightbox-title-group,
+.heic-lightbox.is-chrome-hidden .heic-lightbox-controls {
+    pointer-events: none !important;
+}
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-center,
+.heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-title-group,
+.heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-controls {
     background: rgba(20, 20, 20, 0.56);
     border-color: rgba(255, 255, 255, 0.14);
 }
 
-.heic-lightbox.heic-bg-light .heic-lightbox-topbar {
+.heic-lightbox.heic-bg-light .heic-lightbox-topbar.is-center,
+.heic-lightbox.heic-bg-light .heic-lightbox-topbar.is-split .heic-lightbox-title-group,
+.heic-lightbox.heic-bg-light .heic-lightbox-topbar.is-split .heic-lightbox-controls {
     background: rgba(255, 255, 255, 0.62);
     border-color: rgba(0, 0, 0, 0.10);
 }
