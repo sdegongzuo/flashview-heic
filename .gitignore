@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+
+# Local plugin state
+data.json
+
+# Build outputs (published via GitHub Releases)
+main.js
+libheif.wasm
+*.js.map
