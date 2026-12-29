@@ -112,7 +112,7 @@
 ## 当前状态
 
 > [!NOTE]
-> **FlashView HEIC** 已发布于 [GitHub Releases](https://github.com/sdegongzuo/flashview-heic/releases)，正在上架 **Obsidian 官方社区插件市场（Community Plugins）**。可从 Release 手动下载 `main.js`、`manifest.json`、`styles.css`，或等市场上架后在 **设置 → 第三方插件 → 浏览** 中搜索安装。
+> **FlashView HEIC** 已在 **Obsidian 官方社区插件市场（Community Plugins）** 上架。可在 **设置 → 第三方插件 → 浏览** 中搜索安装，也可从 [GitHub Releases](https://github.com/sdegongzuo/flashview-heic/releases) 手动下载 `main.js`、`manifest.json`、`styles.css`。
 
 ---
 
