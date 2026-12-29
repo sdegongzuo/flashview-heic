@@ -8,13 +8,14 @@
 
 ## Positioning
 
-Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licensing restrictions. Existing HEIC plugins typically decode photos on the main thread with single-threaded WebAssembly and re-encode them into heavy PNGs — taking several seconds per photo, freezing the UI, and struggling on mobile devices.
+Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licensing restrictions. That usually leaves you with two bad choices: **batch-converting every iPhone / phone photo into bulky JPGs/PNGs** (wasting storage and losing original HEIC/HDR files), or **using slow single-threaded WASM plugins** that take seconds per photo, freeze the UI, and stall on mobile.
 
-**FlashView HEIC** is built from the ground up as a **native-speed viewing engine** for Obsidian:
+**FlashView HEIC** eliminates that compromise:
 
-1. **Instant HEIC/HEIF rendering** that feels indistinguishable from native JPG/PNG embeds on both desktop and mobile.
-2. **One unified fullscreen lightbox** for **every image** in your vault (HEIC, JPG, PNG, WebP, GIF, SVG, AVIF, etc.) — no need to stack separate HEIC and lightbox plugins.
-3. **100% local & privacy-first** — everything runs in-memory on your device with zero external servers and zero leftover cache files in your vault.
+1. **Keep your original phone HEIC photos untouched** — drop or sync `.heic` / `.heif` photos straight from your iPhone or camera into Obsidian with zero format conversion, saving storage space and preserving original files, wide-gamut P3, and 10-bit HDR data.
+2. **True native viewing experience** — standard `![[photo.heic]]` embeds open in milliseconds with hardware acceleration on both desktop and mobile, feeling indistinguishable from built-in JPG/PNG images in Reading View and Live Preview.
+3. **One unified fullscreen lightbox for all images** — seamlessly handles HEIC alongside JPG, PNG, WebP, GIF, SVG, AVIF, and more, so you don't need to stack separate HEIC and lightbox plugins.
+4. **100% in-memory, zero disk cache** — no converted copies, no hidden cache folders, zero cloud-sync or Git pollution, and 100% local privacy.
 
 ---
 
