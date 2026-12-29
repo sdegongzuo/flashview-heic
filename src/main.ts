@@ -1,0 +1,3281 @@
+import { Platform, Plugin, TFile } from 'obsidian';
+import {
+    ExifJpegPreview,
+    HeicColorSpace,
+    HeicHdrTransfer,
+    WebCodecsHeicDecoder,
+    extractExifJpegThumbnail,
+    parseHeicForWebCodecs
+} from './decode/webcodecs-heic';
+import { loadLibheifWasmBytes } from './decode/wasm-loader';
+import { getMessages } from './i18n';
+import {
+    ImageLightbox,
+    LightboxHost,
+    LightboxItem,
+    backgroundColorFor,
+    setInvert
+} from './lightbox';
+import {
+    BackgroundMode,
+    DEFAULT_SETTINGS,
+    FlashViewSettingTab,
+    FlashViewSettings
+} from './settings';
+
+/* ========================================================================== *
+ *  Constants                                                                 *
+ * ========================================================================== */
+
+// Max longest-edge pixels for inline note/card embeds. Higher resolution is
+// loaded on demand only when the user actually zooms in inside the lightbox.
+const INLINE_MAX_DIMENSION = 1600;
+const LIGHTBOX_ZOOM_MAX_DIMENSION = 4096;
+
+const STANDARD_IMAGE_EXTENSIONS = new Set([
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'ico', 'jfif', 'tif', 'tiff'
+]);
+
+const LIGHTBOX_IGNORED_CONTAINER_SELECTOR = [
+    '.heic-lightbox',
+    '.modal-container',
+    '.menu',
+    '.suggestion-container',
+    '.status-bar',
+    '.titlebar',
+    '.workspace-ribbon',
+    '.view-header',
+    '.workspace-tab-header-container',
+    '.nav-files-container',
+    '.setting-item',
+    '.metadata-container'
+].join(', ');
+
+const LIGHTBOX_CONTENT_CONTAINER_SELECTOR = [
+    '.markdown-preview-view',
+    '.markdown-source-view',
+    '.cm-content',
+    '.canvas-wrapper',
+    '.view-content',
+    '.internal-embed'
+].join(', ');
+
+function setBackground(el: HTMLElement, mode: BackgroundMode, custom: string) {
+    const color = backgroundColorFor(mode, custom);
+    el.addClass('heic-bg');
+    el.setCssProps({ '--heic-bg': color });
+}
+
+function stylePlaceholder(el: HTMLElement, isError = false, embedSize?: { width?: number; height?: number }) {
+    el.addClass('heic-placeholder-box');
+    el.toggleClass('heic-placeholder-error', isError);
+    el.setCssProps({
+        '--heic-min-h': embedSize?.height ? `${embedSize.height}px` : '200px',
+        '--heic-w': embedSize?.width ? `${embedSize.width}px` : '100%'
+    });
+}
+
+function readEmbedSize(embed: HTMLElement): { width?: number; height?: number } {
+    const widthAttr = Number(embed.getAttribute('width'));
+    const heightAttr = Number(embed.getAttribute('height'));
+    if (widthAttr > 0 || heightAttr > 0) {
+        return {
+            width: widthAttr > 0 ? widthAttr : undefined,
+            height: heightAttr > 0 ? heightAttr : undefined
+        };
+    }
+
+    for (const attr of ['alt', 'src']) {
+        const value = embed.getAttribute(attr);
+        if (!value) continue;
+        const match = /(?:\||>\s*)(\d+)(?:\s*[x×]\s*(\d+))?\s*$/.exec(value);
+        if (match) {
+            return {
+                width: Number(match[1]),
+                height: match[2] ? Number(match[2]) : undefined
+            };
+        }
+    }
+
+    return {};
+}
+
+function get2DContext(
+    canvas: HTMLCanvasElement,
+    colorSpace?: HeicColorSpace
+): CanvasRenderingContext2D | null {
+    if (colorSpace === 'display-p3') {
+        try {
+            const p3 = (canvas as unknown as {
+                getContext(id: '2d', opts?: { colorSpace?: string }): CanvasRenderingContext2D | null;
+            }).getContext('2d', { colorSpace: 'display-p3' });
+            if (p3) return p3;
+        } catch {
+            // Fall back to default sRGB 2D context.
+        }
+    }
+    return canvas.getContext('2d');
+}
+
+function estimateCachedEntryBytes(blobSize: number, width: number, height: number): number {
+    // Compressed Blob bytes pinned in memory + modest decoded backing-store weight.
+    return Math.max(1, blobSize + Math.round(width * height * 0.5));
+}
+
+function computeTargetSize(srcW: number, srcH: number, maxDimension: number): { targetW: number; targetH: number; downscaled: boolean } {
+    if (maxDimension > 0 && Math.max(srcW, srcH) > maxDimension) {
+        const ratio = maxDimension / Math.max(srcW, srcH);
+        const targetW = Math.max(1, Math.round(srcW * ratio));
+        const targetH = Math.max(1, Math.round(srcH * ratio));
+        return { targetW, targetH, downscaled: targetW !== srcW || targetH !== srcH };
+    }
+    return { targetW: srcW, targetH: srcH, downscaled: false };
+}
+
+function scheduleIdle(fn: () => void, timeout = 300) {
+    const ric = (window as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    }).requestIdleCallback;
+    if (typeof ric === 'function') {
+        ric(fn, { timeout });
+    } else {
+        window.setTimeout(fn, 50);
+    }
+}
+
+async function canvasToBlob(canvas: HTMLCanvasElement, hasAlpha: boolean): Promise<Blob> {
+    const primaryMime = hasAlpha ? 'image/webp' : 'image/jpeg';
+    const primaryQuality = hasAlpha ? 0.88 : 0.89;
+    const primary = await new Promise<Blob | null>(resolve => {
+        canvas.toBlob(blob => resolve(blob), primaryMime, primaryQuality);
+    });
+    if (primary && primary.size > 0) return primary;
+
+    const png = await new Promise<Blob | null>(resolve => {
+        canvas.toBlob(blob => resolve(blob), 'image/png');
+    });
+    if (!png) throw new Error('canvas encoding failed');
+    return png;
+}
+
+function viewportPriorityFor(el: HTMLElement | null): number {
+    if (!el || !el.isConnected) return Number.POSITIVE_INFINITY;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return 0;
+    const vh = activeWindow?.innerHeight || window.innerHeight || 900;
+    // Currently visible inside viewport: highest priority (0..vh), ordered top-to-bottom.
+    if (rect.bottom >= 0 && rect.top <= vh) {
+        return Math.max(0, rect.top);
+    }
+    // Near viewport (within prefetch margin): medium priority.
+    const dist = rect.top < 0 ? -rect.bottom : rect.top - vh;
+    return 10000 + dist;
+}
+
+/* ========================================================================== *
+ *  WebAssembly Worker Pool (shared compiled WASM, priority queue, tile split)*
+ * ========================================================================== */
+
+interface TilingInfo {
+    numCols: number;
+    numRows: number;
+    tileW: number;
+    tileH: number;
+    imgW: number;
+    imgH: number;
+}
+
+interface InspectResult {
+    width: number;
+    height: number;
+    hasAlpha: boolean;
+    lumaBits: number;
+    hasThumbnail: boolean;
+    thumbW: number;
+    thumbH: number;
+    tiling: TilingInfo | null;
+}
+
+interface DecodedOutput {
+    kind: 'bitmap' | 'blob' | 'rgba';
+    bitmap?: ImageBitmap;
+    blob?: Blob;
+    rgba?: ArrayBuffer;
+    width: number;
+    height: number;
+    downscaled: boolean;
+    hasAlpha: boolean;
+}
+
+interface TileSliceResult {
+    bitmap: ImageBitmap;
+    dstY: number;
+    sliceH: number;
+}
+
+interface WorkerReadyMsg {
+    type: 'ready';
+    ok: boolean;
+    error?: string;
+}
+
+interface WorkerCacheEvictedMsg {
+    type: 'cacheEvicted';
+    fileKey: string;
+}
+
+type WorkerResponse =
+    | WorkerReadyMsg
+    | WorkerCacheEvictedMsg
+    | ({ id: number; ok: true; kind: 'inspect' } & InspectResult)
+    | { id: number; ok: true; kind: 'bitmap'; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
+    | { id: number; ok: true; kind: 'blob'; blob: Blob; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
+    | { id: number; ok: true; kind: 'rgba'; rgba: ArrayBuffer; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
+    | { id: number; ok: true; kind: 'tileSlice'; bitmap: ImageBitmap; dstY: number; sliceH: number }
+    | { id: number; ok: true; kind: 'encodedBlob'; blob: Blob }
+    | { id: number; ok: false; error: string };
+
+class JobCancelledError extends Error {
+    constructor() {
+        super('HEIC decode cancelled');
+        this.name = 'JobCancelledError';
+    }
+}
+
+interface QueuedWorkerJob {
+    payload: Record<string, unknown>;
+    transfer?: Transferable[];
+    fileKey?: string;
+    sourceBuffer?: ArrayBuffer;
+    getPriority: () => number;
+    isCancelled?: () => boolean;
+    resolve: (res: WorkerResponse) => void;
+    reject: (err: Error) => void;
+}
+
+interface WorkerSlot {
+    worker: Worker;
+    ready: boolean;
+    busy: boolean;
+    cachedFileKey: string | null;
+    cachedAt: number;
+    currentJob: QueuedWorkerJob | null;
+}
+
+interface DecodedEntry {
+    url: string;
+    width: number;
+    height: number;
+    downscaled: boolean;
+    hasAlpha: boolean;
+    inlineBytes: number;
+    fullUrl?: string;
+    fullBytes?: number;
+}
+
+class HeicWorkerPool {
+    private workerUrl: string | null = null;
+    private wasmBytes: Uint8Array | null = null;
+    private wasmModulePromise: Promise<WebAssembly.Module | null> | null = null;
+    private wasmModule: WebAssembly.Module | null = null;
+    private wasmReady = false;
+    private slots: WorkerSlot[] = [];
+    private queue: QueuedWorkerJob[] = [];
+    private nextId = 1;
+    private readonly loadWasmBytes: () => Promise<Uint8Array>;
+    readonly maxWorkers: number;
+
+    constructor(loadWasmBytes: () => Promise<Uint8Array>) {
+        this.loadWasmBytes = loadWasmBytes;
+        const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+            ? navigator.hardwareConcurrency
+            : 4;
+        if (Platform.isMobileApp) {
+            this.maxWorkers = Math.max(1, Math.min(cores, 2));
+        } else {
+            this.maxWorkers = Math.max(2, Math.min(cores - 1, 12));
+        }
+    }
+
+    hasActiveWorkers(): boolean {
+        return this.slots.length > 0;
+    }
+
+    private disposed = false;
+
+    warmup() {
+        // Start off-main-thread WASM decode & compile immediately on plugin load,
+        // but only pre-warm 2 workers initially on desktop so we never contend with Obsidian startup.
+        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(2, this.maxWorkers);
+        void this.ensureWasmModule().then(() => {
+            if (this.disposed) return;
+            while (this.slots.length < initialWorkers) {
+                try {
+                    this.createSlot();
+                } catch {
+                    break;
+                }
+            }
+        }).catch(() => {
+            // Ignore warmup failure.
+        });
+    }
+
+    warmupMoreIdle() {
+        if (Platform.isMobileApp || this.disposed) return;
+        const targetWorkers = Math.min(6, this.maxWorkers);
+        const step = () => {
+            if (this.disposed || this.slots.length >= targetWorkers) return;
+            if (!this.wasmReady) {
+                void this.ensureWasmModule().then(() => scheduleIdle(step, 500)).catch(() => {});
+                return;
+            }
+            try {
+                this.createSlot();
+            } catch {
+                return;
+            }
+            if (this.slots.length < targetWorkers) {
+                scheduleIdle(step, 500);
+            }
+        };
+        scheduleIdle(step, 500);
+    }
+
+    inspect(fileKey: string, buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
+        return this.enqueue(
+            { type: 'inspect', fileKey },
+            { fileKey, sourceBuffer: buffer },
+            getPriority
+        ).then(res => {
+            if ('kind' in res && res.kind === 'inspect') {
+                return {
+                    width: res.width,
+                    height: res.height,
+                    hasAlpha: res.hasAlpha,
+                    lumaBits: res.lumaBits ?? 8,
+                    hasThumbnail: res.hasThumbnail,
+                    thumbW: res.thumbW,
+                    thumbH: res.thumbH,
+                    tiling: res.tiling
+                };
+            }
+            throw new Error('unexpected inspect response');
+        });
+    }
+
+    decodeThumbnail(
+        fileKey: string,
+        buffer: ArrayBuffer,
+        maxDimension: number,
+        getPriority: () => number,
+        isCancelled?: () => boolean
+    ): Promise<DecodedOutput> {
+        return this.enqueue(
+            { type: 'decodeThumbnail', fileKey, maxDimension },
+            { fileKey, sourceBuffer: buffer },
+            getPriority,
+            isCancelled
+        ).then(res => this.toDecodedOutput(res));
+    }
+
+    decodeFull(
+        fileKey: string,
+        buffer: ArrayBuffer,
+        maxDimension: number,
+        hasAlphaHint: boolean | undefined,
+        getPriority: () => number,
+        isCancelled?: () => boolean,
+        hdrTransfer: HeicHdrTransfer = 'none',
+        colorSpace: HeicColorSpace = 'srgb'
+    ): Promise<DecodedOutput> {
+        return this.enqueue(
+            { type: 'decodeFull', fileKey, maxDimension, hasAlphaHint, hdrTransfer, colorSpace },
+            { fileKey, sourceBuffer: buffer },
+            getPriority,
+            isCancelled
+        ).then(res => this.toDecodedOutput(res));
+    }
+
+    encodeBitmap(bitmap: ImageBitmap, hasAlpha: boolean): Promise<Blob> {
+        // Low priority (50000) so idle cache encoding never delays visible or prefetched decodes.
+        return this.enqueue(
+            { type: 'encodeBitmap', bitmap, hasAlpha },
+            { transfer: [bitmap] },
+            () => 50000
+        ).then(res => {
+            if ('kind' in res && res.kind === 'encodedBlob') {
+                return res.blob;
+            }
+            throw new Error('unexpected encodeBitmap response');
+        });
+    }
+
+    async decodeTiledParallel(
+        fileKey: string,
+        buffer: ArrayBuffer,
+        tiling: TilingInfo,
+        hasAlpha: boolean,
+        lumaBits: number,
+        targetW: number,
+        targetH: number,
+        getPriority: () => number,
+        isCancelled: () => boolean,
+        onSlice: (slice: TileSliceResult) => void,
+        hdrTransfer: HeicHdrTransfer = 'none',
+        colorSpace: HeicColorSpace = 'srgb'
+    ): Promise<void> {
+        const { numCols, numRows, tileW, tileH, imgW, imgH } = tiling;
+        const scaleY = targetH / imgH;
+
+        // 1-row work-stealing dispatch: workers dynamically pull the next row as soon as they finish,
+        // eliminating straggler tails and painting top-to-bottom in ~100-250ms first-row latency.
+        // Because each worker caches the parsed heif_context for fileKey, buffer is cloned at most
+        // once per worker slot (not once per row).
+        const promises: Promise<void>[] = [];
+
+        for (let row = 0; row < numRows; row++) {
+            const rowStart = row;
+            const rowEnd = row + 1;
+            const dstY = Math.floor(rowStart * tileH * scaleY);
+            const dstEnd = rowEnd === numRows
+                ? targetH
+                : Math.min(targetH, Math.ceil(rowEnd * tileH * scaleY));
+            const sliceH = Math.max(1, dstEnd - dstY);
+
+            // Slightly prefer top rows so progressive rendering paints top-to-bottom smoothly.
+            const rowBias = row * 0.25;
+            const p = this.enqueue(
+                {
+                    type: 'decodeTileSlice',
+                    fileKey,
+                    hasAlpha,
+                    lumaBits,
+                    hdrTransfer,
+                    colorSpace,
+                    rowStart,
+                    rowEnd,
+                    numCols,
+                    tileW,
+                    tileH,
+                    imgW,
+                    imgH,
+                    targetW,
+                    targetH,
+                    dstY,
+                    sliceH
+                },
+                { fileKey, sourceBuffer: buffer },
+                () => getPriority() + rowBias,
+                isCancelled
+            ).then(res => {
+                if ('kind' in res && res.kind === 'tileSlice') {
+                    onSlice({ bitmap: res.bitmap, dstY: res.dstY, sliceH: res.sliceH });
+                    return;
+                }
+                throw new Error('unexpected tile slice response');
+            });
+            promises.push(p);
+        }
+
+        await Promise.all(promises);
+    }
+
+    dispose() {
+        this.disposed = true;
+        for (const slot of this.slots) {
+            slot.worker.terminate();
+            if (slot.currentJob) {
+                slot.currentJob.reject(new Error('plugin unloaded'));
+                slot.currentJob = null;
+            }
+        }
+        this.slots = [];
+        for (const job of this.queue) {
+            job.reject(new Error('plugin unloaded'));
+        }
+        this.queue = [];
+        if (this.workerUrl) {
+            URL.revokeObjectURL(this.workerUrl);
+            this.workerUrl = null;
+        }
+        this.wasmBytes = null;
+        this.wasmModule = null;
+        this.wasmModulePromise = null;
+        this.wasmReady = false;
+    }
+
+    private toDecodedOutput(res: WorkerResponse): DecodedOutput {
+        if ('kind' in res) {
+            if (res.kind === 'bitmap') {
+                return {
+                    kind: 'bitmap',
+                    bitmap: res.bitmap,
+                    width: res.width,
+                    height: res.height,
+                    downscaled: res.downscaled,
+                    hasAlpha: res.hasAlpha
+                };
+            }
+            if (res.kind === 'blob') {
+                return {
+                    kind: 'blob',
+                    blob: res.blob,
+                    width: res.width,
+                    height: res.height,
+                    downscaled: res.downscaled,
+                    hasAlpha: res.hasAlpha
+                };
+            }
+            if (res.kind === 'rgba') {
+                return {
+                    kind: 'rgba',
+                    rgba: res.rgba,
+                    width: res.width,
+                    height: res.height,
+                    downscaled: res.downscaled,
+                    hasAlpha: res.hasAlpha
+                };
+            }
+        }
+        throw new Error('unexpected decode response');
+    }
+
+    private ensureWorkerUrl(): string {
+        if (!this.workerUrl) {
+            const blob = new Blob([__FLASHVIEW_WORKER_CODE__], { type: 'application/javascript' });
+            this.workerUrl = URL.createObjectURL(blob);
+        }
+        return this.workerUrl;
+    }
+
+    private ensureWasmModule(): Promise<WebAssembly.Module | null> {
+        if (this.wasmReady) return Promise.resolve(this.wasmModule);
+        if (!this.wasmModulePromise) {
+            this.wasmModulePromise = (async () => {
+                // Load external libheif.wasm binary asynchronously (keeps main.js tiny for instant startup).
+                const bytes = await this.loadWasmBytes();
+                this.wasmBytes = bytes;
+                try {
+                    const mod = await WebAssembly.compile(bytes);
+                    this.wasmModule = mod;
+                } catch {
+                    this.wasmModule = null;
+                }
+                this.wasmReady = true;
+                return this.wasmModule;
+            })();
+        }
+        return this.wasmModulePromise;
+    }
+
+    private postInitToWorker(worker: Worker, mod: WebAssembly.Module | null) {
+        if (mod) {
+            try {
+                worker.postMessage({ type: 'init', wasmModule: mod });
+                return;
+            } catch {
+                // Some Electron/WebView contexts disallow cloning WebAssembly.Module to blob: workers.
+                // Fall back to transferring a copy of the raw WASM bytes.
+                this.wasmModule = null;
+            }
+        }
+        if (!this.wasmBytes) {
+            throw new Error('libheif.wasm bytes not loaded');
+        }
+        const bytes = this.wasmBytes;
+        const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        worker.postMessage({ type: 'init', wasmBytes: copy }, [copy]);
+    }
+
+    private enqueue(
+        payload: Record<string, unknown>,
+        opts: { transfer?: Transferable[]; fileKey?: string; sourceBuffer?: ArrayBuffer },
+        getPriority: () => number,
+        isCancelled?: () => boolean
+    ): Promise<WorkerResponse> {
+        return new Promise((resolve, reject) => {
+            this.queue.push({
+                payload,
+                transfer: opts.transfer,
+                fileKey: opts.fileKey,
+                sourceBuffer: opts.sourceBuffer,
+                getPriority,
+                isCancelled,
+                resolve,
+                reject
+            });
+            void this.ensureWasmModule()
+                .then(() => this.pump())
+                .catch(err => {
+                    reject(err instanceof Error ? err : new Error(String(err)));
+                });
+        });
+    }
+
+    private createSlot(): WorkerSlot {
+        const worker = new Worker(this.ensureWorkerUrl());
+        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null };
+
+        worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
+            const res = event.data;
+
+            if ('type' in res && res.type === 'cacheEvicted') {
+                if (slot.cachedFileKey === res.fileKey) {
+                    slot.cachedFileKey = null;
+                    slot.cachedAt = 0;
+                }
+                return;
+            }
+
+            if ('type' in res && res.type === 'ready') {
+                if (res.ok) {
+                    slot.ready = true;
+                    this.pump();
+                } else {
+                    this.slots = this.slots.filter(s => s !== slot);
+                    worker.terminate();
+                    const err = new Error(res.error || 'HEIC worker init failed');
+                    if (slot.currentJob) {
+                        slot.currentJob.reject(err);
+                        slot.currentJob = null;
+                    }
+                    this.pump();
+                }
+                return;
+            }
+
+            const job = slot.currentJob;
+            slot.currentJob = null;
+            slot.busy = false;
+            this.pump();
+
+            if (!job) return;
+            if (!res.ok) {
+                job.reject(new Error(res.error));
+                return;
+            }
+            job.resolve(res);
+        });
+
+        worker.addEventListener('error', event => {
+            const job = slot.currentJob;
+            slot.currentJob = null;
+            slot.busy = false;
+            this.slots = this.slots.filter(s => s !== slot);
+            worker.terminate();
+            if (job) {
+                job.reject(new Error(event.message || 'HEIC worker error'));
+            }
+            this.pump();
+        });
+
+        this.slots.push(slot);
+
+        // Send pre-compiled WebAssembly.Module once (with automatic raw-bytes fallback).
+        if (this.wasmReady) {
+            this.postInitToWorker(worker, this.wasmModule);
+        } else {
+            void this.ensureWasmModule().then(mod => {
+                if (this.slots.includes(slot)) {
+                    this.postInitToWorker(worker, mod);
+                }
+            }).catch(err => {
+                console.error('[HEIC Viewer] WASM init failed:', err);
+            });
+        }
+
+        return slot;
+    }
+
+    private popBestJob(): QueuedWorkerJob | null {
+        // Drop any cancelled queued jobs first.
+        for (let i = this.queue.length - 1; i >= 0; i--) {
+            const job = this.queue[i];
+            if (job.isCancelled && job.isCancelled()) {
+                this.queue.splice(i, 1);
+                job.reject(new JobCancelledError());
+            }
+        }
+        if (this.queue.length === 0) return null;
+
+        let bestIdx = 0;
+        let bestPrio = this.queue[0].getPriority();
+        for (let i = 1; i < this.queue.length; i++) {
+            const prio = this.queue[i].getPriority();
+            if (prio < bestPrio) {
+                bestPrio = prio;
+                bestIdx = i;
+            }
+        }
+        return this.queue.splice(bestIdx, 1)[0];
+    }
+
+    private pump() {
+        if (!this.wasmReady) return;
+
+        while (this.queue.length > 0) {
+            const idleSlots = this.slots.filter(s => s.ready && !s.busy);
+            if (idleSlots.length === 0) {
+                if (this.slots.length < this.maxWorkers) {
+                    try {
+                        this.createSlot();
+                    } catch (err) {
+                        const job = this.queue.shift();
+                        if (job) job.reject(err instanceof Error ? err : new Error(String(err)));
+                    }
+                }
+                return;
+            }
+
+            const job = this.popBestJob();
+            if (!job) return;
+
+            // Prefer an idle worker that already holds this file's parsed heif_context (0-copy cache affinity).
+            const now = Date.now();
+            const isFreshCache = (s: WorkerSlot, key: string) =>
+                s.cachedFileKey === key && (now - s.cachedAt) < 6000;
+            const slot = (job.fileKey ? idleSlots.find(s => isFreshCache(s, job.fileKey!)) : undefined) || idleSlots[0];
+
+            slot.busy = true;
+            slot.currentJob = job;
+            const id = this.nextId++;
+
+            const msg: Record<string, unknown> = { ...job.payload, id };
+            const transfer: Transferable[] = job.transfer ? [...job.transfer] : [];
+
+            if (job.fileKey && job.sourceBuffer) {
+                if (!isFreshCache(slot, job.fileKey)) {
+                    const copy = job.sourceBuffer.slice(0);
+                    msg.buffer = copy;
+                    transfer.push(copy);
+                    slot.cachedFileKey = job.fileKey;
+                }
+                slot.cachedAt = now;
+            }
+
+            slot.worker.postMessage(msg, transfer);
+        }
+    }
+}
+
+/* ========================================================================== *
+ *  WebCodecs Worker Client (off-main-thread hardware decode + OffscreenCanvas)*
+ * ========================================================================== */
+
+interface WebCodecsWorkerSuccess {
+    bitmap: ImageBitmap;
+    width: number;
+    height: number;
+    downscaled: boolean;
+    colorSpace: HeicColorSpace;
+}
+
+type WebCodecsWorkerMsg =
+    | { id: number; ok: true; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean; colorSpace?: HeicColorSpace }
+    | { id: number; ok: false; workerUnsupported?: boolean; unsupported?: boolean; cancelled?: boolean; error?: string };
+
+class WebCodecsWorkerClient {
+    private worker: Worker | null = null;
+    private workerUrl: string | null = null;
+    private workerSupported = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
+    private nextId = 1;
+    private inflight = new Map<number, {
+        resolve: (val: WebCodecsWorkerSuccess | null) => void;
+        reject: (err: Error) => void;
+    }>();
+
+    isSupported(): boolean {
+        return this.workerSupported;
+    }
+
+    private ensureWorker(): Worker | null {
+        if (!this.workerSupported) return null;
+        if (this.worker) return this.worker;
+        try {
+            if (!this.workerUrl) {
+                const blob = new Blob([__FLASHVIEW_WEBCODECS_WORKER_CODE__], { type: 'application/javascript' });
+                this.workerUrl = URL.createObjectURL(blob);
+            }
+            const w = new Worker(this.workerUrl);
+            w.addEventListener('message', (event: MessageEvent<WebCodecsWorkerMsg>) => {
+                const msg = event.data;
+                if (!msg || typeof msg.id !== 'number') return;
+                const entry = this.inflight.get(msg.id);
+                if (!entry) {
+                    if (msg.ok && msg.bitmap) msg.bitmap.close();
+                    return;
+                }
+                this.inflight.delete(msg.id);
+                if (msg.ok) {
+                    entry.resolve({
+                        bitmap: msg.bitmap,
+                        width: msg.width,
+                        height: msg.height,
+                        downscaled: msg.downscaled,
+                        colorSpace: msg.colorSpace ?? 'srgb'
+                    });
+                    return;
+                }
+                if (msg.workerUnsupported) {
+                    this.workerSupported = false;
+                    this.terminateWorker();
+                }
+                if (msg.cancelled) {
+                    entry.reject(new JobCancelledError());
+                } else {
+                    entry.resolve(null);
+                }
+            });
+            w.addEventListener('error', () => {
+                this.workerSupported = false;
+                this.terminateWorker();
+            });
+            this.worker = w;
+            return w;
+        } catch {
+            this.workerSupported = false;
+            return null;
+        }
+    }
+
+    private terminateWorker() {
+        if (this.worker) {
+            try {
+                this.worker.terminate();
+            } catch {
+                // Ignore terminate error.
+            }
+            this.worker = null;
+        }
+        for (const entry of this.inflight.values()) {
+            entry.resolve(null);
+        }
+        this.inflight.clear();
+    }
+
+    decode(
+        buffer: ArrayBuffer,
+        maxDimension: number,
+        isCancelled: () => boolean
+    ): Promise<WebCodecsWorkerSuccess | null> {
+        if (!this.workerSupported || isCancelled()) return Promise.resolve(null);
+        const worker = this.ensureWorker();
+        if (!worker) return Promise.resolve(null);
+
+        const id = this.nextId++;
+        return new Promise((resolve, reject) => {
+            this.inflight.set(id, { resolve, reject });
+            try {
+                // Transfer a copy so the caller's buffer stays intact for readPrefetch & fallback paths.
+                const copy = buffer.slice(0);
+                worker.postMessage({ type: 'decode', id, buffer: copy, maxDimension }, [copy]);
+            } catch {
+                this.inflight.delete(id);
+                resolve(null);
+            }
+        });
+    }
+
+    dispose() {
+        if (this.worker) {
+            try {
+                this.worker.postMessage({ type: 'dispose' });
+            } catch {
+                // Ignore.
+            }
+        }
+        this.terminateWorker();
+        if (this.workerUrl) {
+            URL.revokeObjectURL(this.workerUrl);
+            this.workerUrl = null;
+        }
+    }
+}
+
+/* ========================================================================== *
+ *  Plugin: instant DOM observation, viewport-prioritized decoding & render   *
+ * ========================================================================== */
+
+interface ObservedEmbed {
+    embed: HTMLElement;
+    file: TFile;
+    src: string;
+    placeholder: HTMLElement;
+    started: boolean;
+}
+
+interface LiveTarget {
+    embed: HTMLElement;
+    placeholder: HTMLElement;
+    src: string;
+    mountedCanvas: HTMLCanvasElement | null;
+    paintedFull: boolean;
+}
+
+interface ActiveDecodeJob {
+    key: string;
+    file: TFile;
+    targets: Map<HTMLElement, LiveTarget>;
+    previewCanvas: HTMLCanvasElement | null;
+    previewW: number;
+    previewH: number;
+    fullCanvas: HTMLCanvasElement | null;
+    fullW: number;
+    fullH: number;
+    downscaled: boolean;
+    hasAlpha: boolean;
+    promise: Promise<DecodedEntry>;
+}
+
+export default class FlashViewHeicPlugin extends Plugin {
+    settings!: FlashViewSettings;
+
+    private pool!: HeicWorkerPool;
+    private webCodecs!: WebCodecsHeicDecoder;
+    private webCodecsWorker!: WebCodecsWorkerClient;
+    private cache = new Map<string, DecodedEntry>();
+    private cacheOrder: string[] = [];
+    private totalCacheBytes = 0;
+    private activeJobs = new Map<string, ActiveDecodeJob>();
+    private pendingLightboxDecode = new Map<string, Promise<DecodedEntry>>();
+    private pendingFull = new Map<string, Promise<string>>();
+    private readPrefetch = new Map<string, Promise<ArrayBuffer>>();
+    private activeLightbox: ImageLightbox | null = null;
+    private stdPointerDown: { img: HTMLImageElement; x: number; y: number; time: number } | null = null;
+    private suppressStdClickUntil = 0;
+    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
+    private readonly MIN_CACHE_ENTRIES = 4;
+
+    private intersectionObserver: IntersectionObserver | null = null;
+    private observedMap = new WeakMap<Element, ObservedEmbed>();
+    private processedEmbeds = new WeakSet<HTMLElement>();
+    private mutationObserver: MutationObserver | null = null;
+    private pendingScanRoots = new Set<ParentNode>();
+    private scanScheduled = false;
+    private unloaded = false;
+    private heicIndexBuilt = false;
+    private heicByPath = new Map<string, TFile>();
+    private heicByName = new Map<string, TFile[]>();
+
+    private debugLog(event: string, detail: string) {
+        try {
+            const g = window as unknown as { __heicDebugLog?: string[] };
+            if (!g.__heicDebugLog) g.__heicDebugLog = [];
+            g.__heicDebugLog.push(`${Math.round(performance.now())}ms ${event} ${detail}`);
+            if (g.__heicDebugLog.length > 60) g.__heicDebugLog.shift();
+        } catch {
+            // Ignore.
+        }
+    }
+
+    private async loadWasmBytes(): Promise<Uint8Array> {
+        return loadLibheifWasmBytes(this.app, this.manifest);
+    }
+
+    async onload() {
+        this.unloaded = false;
+        await this.loadSettings();
+        this.pool = new HeicWorkerPool(() => this.loadWasmBytes());
+        this.webCodecs = new WebCodecsHeicDecoder(Platform.isMobileApp ? 2 : 4);
+        this.webCodecsWorker = new WebCodecsWorkerClient();
+        // Skip eager WASM warmup when WebCodecs hardware decoding is available to keep startup instant;
+        // WASM still initializes automatically on-demand if any image falls back (e.g. alpha channel).
+        if (!this.webCodecs.isAvailable()) {
+            this.pool.warmup();
+        }
+        this.addSettingTab(new FlashViewSettingTab(this.app, this));
+        this.syncBodyClasses();
+        this.registerStandardImageLightboxEvents();
+
+        // 1. Single shared IntersectionObserver with 1-screen-ahead prefetch margin.
+        this.intersectionObserver = new IntersectionObserver(
+            entries => this.handleIntersections(entries),
+            { rootMargin: '1000px 0px' }
+        );
+
+        // 2. Reading View: instant trigger when already mounted (unmounted nodes are caught by MutationObserver).
+        this.registerMarkdownPostProcessor(el => {
+            if (el.isConnected) {
+                this.scanRoot(el);
+            }
+        });
+
+        // 3. Live Preview / Canvas / Thino / dynamic DOM: MutationObserver batched to animation frame.
+        // Attached inside onLayoutReady so we don't scan hundreds of unrelated workspace DOM nodes during startup.
+        this.mutationObserver = new MutationObserver(mutations => {
+            for (const m of mutations) {
+                if (m.type === 'attributes') {
+                    const target = m.target;
+                    if (target && target.instanceOf(HTMLElement) && target.classList.contains('internal-embed')) {
+                        this.scheduleScan(target);
+                    }
+                    continue;
+                }
+                const target = m.target;
+                if (
+                    target &&
+                    target.instanceOf(HTMLElement) &&
+                    target.classList.contains('internal-embed') &&
+                    !target.querySelector('.heic-own')
+                ) {
+                    this.scheduleScan(target);
+                }
+                for (let i = 0; i < m.addedNodes.length; i++) {
+                    const node = m.addedNodes[i];
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    const el = node as HTMLElement;
+                    if (el.classList.contains('heic-own')) continue;
+                    if (
+                        el.classList.contains('internal-embed') ||
+                        el.querySelector('.internal-embed')
+                    ) {
+                        this.scheduleScan(el.parentElement || el);
+                    }
+                }
+            }
+        });
+
+        // 4. Event-driven vault/workspace/visibility triggers (no idle polling interval).
+        this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.vault.on('create', f => {
+            if (f instanceof TFile && this.isHeicPath(f.path)) {
+                if (this.heicIndexBuilt) this.indexHeicFile(f);
+                this.scheduleScan(activeDocument);
+            }
+        }));
+        this.registerEvent(this.app.vault.on('delete', f => {
+            if (f instanceof TFile && this.heicIndexBuilt && this.isHeicPath(f.path)) {
+                this.unindexHeicPath(f.path);
+            }
+        }));
+        this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
+            if (this.heicIndexBuilt && this.isHeicPath(oldPath)) {
+                this.unindexHeicPath(oldPath);
+            }
+            if (f instanceof TFile && this.isHeicPath(f.path)) {
+                if (this.heicIndexBuilt) this.indexHeicFile(f);
+                this.scheduleScan(activeDocument);
+            }
+        }));
+        this.registerEvent(this.app.vault.on('modify', f => {
+            if (!(f instanceof TFile)) return;
+            if (!this.isHeicPath(f.path)) return;
+            const newKey = this.cacheKey(f);
+            // Only re-render embeds whose rendered file version actually changed.
+            activeDocument.querySelectorAll('.internal-embed').forEach(el => {
+                if (!el.instanceOf(HTMLElement)) return;
+                const rawSrc = el.getAttribute('src');
+                if (!rawSrc) return;
+                const src = rawSrc.split('|')[0].trim();
+                const resolved = this.resolveHeicFile(src);
+                if (resolved && resolved.path === f.path && el.getAttribute('data-heic-key') !== newKey) {
+                    this.processedEmbeds.delete(el);
+                    this.scheduleScan(el);
+                }
+            });
+        }));
+        this.registerDomEvent(activeDocument, 'visibilitychange', () => {
+            if (activeDocument.visibilityState === 'visible') {
+                this.scheduleScan(activeDocument);
+            }
+        });
+        this.app.workspace.onLayoutReady(() => {
+            if (this.unloaded) return;
+            this.mutationObserver?.observe(activeDocument.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['src']
+            });
+            this.scheduleScan(activeDocument);
+            if (!Platform.isMobileApp) {
+                this.pool.warmupMoreIdle();
+            }
+        });
+    }
+
+    onunload() {
+        this.unloaded = true;
+        this.mutationObserver?.disconnect();
+        this.mutationObserver = null;
+        this.intersectionObserver?.disconnect();
+        this.intersectionObserver = null;
+        this.pendingScanRoots.clear();
+
+        this.pool?.dispose();
+        this.webCodecsWorker?.dispose();
+        this.webCodecs?.dispose();
+        this.activeLightbox?.close();
+        this.activeLightbox = null;
+        activeDocument.body.removeClass('heic-lightbox-open');
+        activeDocument.body.removeClass('heic-all-images-enabled');
+        activeDocument.querySelectorAll('.heic-lightbox').forEach(el => el.remove());
+        activeDocument.getElementById('heic-lightbox-runtime-style')?.remove();
+        this.cache.forEach(entry => {
+            URL.revokeObjectURL(entry.url);
+            if (entry.fullUrl) URL.revokeObjectURL(entry.fullUrl);
+        });
+        this.cache.clear();
+        this.cacheOrder = [];
+        this.totalCacheBytes = 0;
+        this.activeJobs.clear();
+        this.pendingLightboxDecode.clear();
+        this.pendingFull.clear();
+        this.readPrefetch.clear();
+        this.heicByPath.clear();
+        this.heicByName.clear();
+        this.heicIndexBuilt = false;
+    }
+
+    async loadSettings() {
+        const data = (await this.loadData()) as Partial<FlashViewSettings> | null;
+        this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+    }
+
+    async saveSettings() {
+        await this.saveData(this.settings);
+        this.syncBodyClasses();
+        this.refreshRenderedImages();
+    }
+
+    private syncBodyClasses() {
+        activeDocument.body.toggleClass('heic-all-images-enabled', this.settings.enableForAllImages);
+    }
+
+    /* ---- Instant DOM scanning (no 300ms polling) --------------------------- */
+
+    private scheduleScan(root: ParentNode) {
+        this.pendingScanRoots.add(root);
+        if (this.scanScheduled) return;
+        this.scanScheduled = true;
+        requestAnimationFrame(() => {
+            this.scanScheduled = false;
+            const roots = [...this.pendingScanRoots];
+            this.pendingScanRoots.clear();
+            for (const r of roots) {
+                this.scanRoot(r);
+            }
+        });
+    }
+
+    private scanRoot(root: ParentNode) {
+        const embeds: HTMLElement[] = [];
+        if (root.instanceOf(HTMLElement) && root.classList.contains('internal-embed')) {
+            embeds.push(root);
+        }
+        root.querySelectorAll('.internal-embed').forEach(el => {
+            if (el.instanceOf(HTMLElement)) embeds.push(el);
+        });
+
+        for (const el of embeds) {
+            if (!el.isConnected) continue;
+            const rawSrc = el.getAttribute('src');
+            if (!rawSrc) continue;
+
+            const src = rawSrc.split('|')[0].trim();
+            const lower = src.toLowerCase();
+            if (!lower.endsWith('.heic') && !lower.endsWith('.heif')) continue;
+
+            this.ensureRendered(el, src);
+
+            const visual = el.querySelector('.heic-image');
+            if (visual && visual.instanceOf(HTMLElement)) this.applySize(el, visual);
+
+            el.childNodes.forEach(child => {
+                if (child.nodeType === Node.TEXT_NODE) {
+                    if (child.textContent && child.textContent.trim().length > 0) {
+                        child.textContent = '';
+                    }
+                    return;
+                }
+                if (!child.instanceOf(HTMLElement)) return;
+                if (child.hasClass('heic-own')) return;
+                if (child.hasClass('heic-hidden')) return;
+                child.addClass('heic-hidden');
+            });
+        }
+    }
+
+    private applySize(embed: HTMLElement, visual: HTMLElement) {
+        const { width, height } = readEmbedSize(embed);
+        const signature = `${width ?? ''}x${height ?? ''}`;
+        if (visual.getAttribute('data-heic-size') === signature) return;
+        visual.setAttribute('data-heic-size', signature);
+
+        visual.setCssProps({
+            '--heic-img-w': width ? `${width}px` : 'auto',
+            '--heic-img-h': height ? `${height}px` : 'auto'
+        });
+    }
+
+    private cacheKey(file: TFile): string {
+        return `${file.path}:${file.stat.mtime}:${file.stat.size}`;
+    }
+
+    private isHeicPath(p: string): boolean {
+        const lower = p.toLowerCase();
+        return lower.endsWith('.heic') || lower.endsWith('.heif');
+    }
+
+    private ensureHeicIndex() {
+        if (this.heicIndexBuilt) return;
+        this.heicIndexBuilt = true;
+        this.heicByPath.clear();
+        this.heicByName.clear();
+        for (const f of this.app.vault.getFiles()) {
+            if (this.isHeicPath(f.path)) {
+                this.indexHeicFile(f);
+            }
+        }
+    }
+
+    private indexHeicFile(f: TFile) {
+        const lowerPath = f.path.toLowerCase();
+        this.heicByPath.set(lowerPath, f);
+        const slash = lowerPath.lastIndexOf('/');
+        const name = slash >= 0 ? lowerPath.slice(slash + 1) : lowerPath;
+        let list = this.heicByName.get(name);
+        if (!list) {
+            list = [];
+            this.heicByName.set(name, list);
+        }
+        if (!list.includes(f)) list.push(f);
+    }
+
+    private unindexHeicPath(path: string) {
+        const lowerPath = path.toLowerCase();
+        const existing = this.heicByPath.get(lowerPath);
+        this.heicByPath.delete(lowerPath);
+        const slash = lowerPath.lastIndexOf('/');
+        const name = slash >= 0 ? lowerPath.slice(slash + 1) : lowerPath;
+        const list = this.heicByName.get(name);
+        if (list) {
+            const next = list.filter(item => item !== existing && item.path.toLowerCase() !== lowerPath);
+            if (next.length > 0) this.heicByName.set(name, next);
+            else this.heicByName.delete(name);
+        }
+    }
+
+    private resolveHeicFile(src: string): TFile | null {
+        const activeFile = this.app.workspace.getActiveFile();
+        const sourcePath = activeFile ? activeFile.path : '';
+        const direct = this.app.metadataCache.getFirstLinkpathDest(src, sourcePath);
+        if (direct instanceof TFile) return direct;
+
+        // Strip leading ../ or ./ for relative paths rendered in custom views (e.g. Thino/Memos) without an active file.
+        const cleaned = decodeURIComponent(src).replace(/^(?:\.\.\/|\.\/)+/, '');
+        const byCleaned = this.app.metadataCache.getFirstLinkpathDest(cleaned, sourcePath);
+        if (byCleaned instanceof TFile) return byCleaned;
+
+        // O(1) lookup via HEIC-only index (avoids scanning the entire vault on every embed during startup).
+        this.ensureHeicIndex();
+        const lowerCleaned = cleaned.toLowerCase();
+        const exact = this.heicByPath.get(lowerCleaned);
+        if (exact) return exact;
+
+        const slash = lowerCleaned.lastIndexOf('/');
+        const baseName = slash >= 0 ? lowerCleaned.slice(slash + 1) : lowerCleaned;
+        const candidates = this.heicByName.get(baseName);
+        if (candidates) {
+            for (const f of candidates) {
+                const p = f.path.toLowerCase();
+                if (p === lowerCleaned || p.endsWith('/' + lowerCleaned)) {
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
+    private ensureRendered(embed: HTMLElement, src: string) {
+        if (this.processedEmbeds.has(embed) && embed.querySelector('.heic-own')) return;
+
+        const file = this.resolveHeicFile(src);
+        if (!file) return;
+
+        const key = this.cacheKey(file);
+        this.processedEmbeds.add(embed);
+        embed.setAttribute('data-heic-key', key);
+        // Remove any stale cloned .heic-own placeholders left over from framework innerHTML copies.
+        embed.querySelectorAll('.heic-own').forEach(node => node.remove());
+
+        // 1. Hot memory cache hit -> instant <img>.
+        const cached = this.cache.get(key);
+        if (cached) {
+            this.debugLog('ensure:cache', file.name);
+            this.remember(key, cached);
+            this.showCachedImage(embed, file, cached, src);
+            return;
+        }
+
+        // 2. Active decode job for this exact file version -> instant zero-flash handoff / join!
+        const activeJob = this.activeJobs.get(key);
+        if (activeJob) {
+            if (activeJob.fullCanvas) {
+                this.debugLog('ensure:job-full', file.name);
+                const clone = this.createDisplayCanvas(
+                    embed,
+                    file,
+                    src,
+                    activeJob.fullW,
+                    activeJob.fullH,
+                    activeJob.downscaled,
+                    activeJob.hasAlpha,
+                    key,
+                    true,
+                    false
+                );
+                const cloneCtx = clone.getContext('2d');
+                if (cloneCtx) {
+                    cloneCtx.drawImage(activeJob.fullCanvas, 0, 0);
+                    clone.setAttribute('data-heic-painted', 'full');
+                    return;
+                }
+                clone.remove();
+            }
+
+            if (activeJob.previewCanvas) {
+                this.debugLog('ensure:job-prev', file.name);
+                const previewClone = this.createDisplayCanvas(
+                    embed,
+                    file,
+                    src,
+                    activeJob.previewW,
+                    activeJob.previewH,
+                    true,
+                    false,
+                    key,
+                    true,
+                    true
+                );
+                const previewCtx = previewClone.getContext('2d');
+                if (previewCtx) {
+                    previewCtx.drawImage(activeJob.previewCanvas, 0, 0);
+                    activeJob.targets.set(embed, {
+                        embed,
+                        placeholder: previewClone,
+                        src,
+                        mountedCanvas: previewClone,
+                        paintedFull: false
+                    });
+                    return;
+                }
+                previewClone.remove();
+            }
+
+            // Job is still reading initial bytes; join its target list so this embed immediately
+            // receives both the Exif preview AND the final canvas the millisecond they arrive.
+            this.debugLog('ensure:job-join', file.name);
+            const embedSize = readEmbedSize(embed);
+            const placeholder = embed.createEl('div', {
+                text: '',
+                cls: 'heic-own heic-placeholder'
+            });
+            stylePlaceholder(placeholder, false, embedSize);
+            window.setTimeout(() => {
+                if (placeholder.isConnected && !placeholder.textContent) {
+                    placeholder.setText(getMessages().decodingHeic);
+                }
+            }, 250);
+            activeJob.targets.set(embed, {
+                embed,
+                placeholder,
+                src,
+                mountedCanvas: null,
+                paintedFull: false
+            });
+            return;
+        }
+
+        // 3. No active job yet: mount clean empty box (only show "Decoding HEIC…" if still waiting
+        // after 250ms so fast Exif previews appear directly with zero text flashes).
+        const embedSize = readEmbedSize(embed);
+        const placeholder = embed.createEl('div', {
+            text: '',
+            cls: 'heic-own heic-placeholder'
+        });
+        stylePlaceholder(placeholder, false, embedSize);
+
+        const obsEntry: ObservedEmbed = {
+            embed,
+            file,
+            src,
+            placeholder,
+            started: false
+        };
+
+        const armDelayedLabel = () => {
+            window.setTimeout(() => {
+                if (placeholder.isConnected && !placeholder.textContent) {
+                    placeholder.setText(getMessages().decodingHeic);
+                }
+            }, 250);
+        };
+
+        // Synchronous first-screen fast path: if already inside/near viewport OR layout hasn't
+        // settled yet (0x0 right after mount), start decode immediately without waiting for IO.
+        const rect = placeholder.getBoundingClientRect();
+        const vh = activeWindow?.innerHeight || window.innerHeight || 900;
+        const layoutPending = rect.width === 0 && rect.height === 0;
+        if (layoutPending || (rect.bottom >= -1000 && rect.top <= vh + 1000)) {
+            obsEntry.started = true;
+            this.debugLog('ensure:start-sync', file.name);
+            armDelayedLabel();
+            void this.startOrJoinDecode(obsEntry);
+            return;
+        }
+
+        this.observedMap.set(placeholder, obsEntry);
+        this.intersectionObserver?.observe(placeholder);
+    }
+
+    private handleIntersections(entries: IntersectionObserverEntry[]) {
+        // Sort newly visible items top-to-bottom so the top image gets first crack at I/O & workers.
+        const visible = entries
+            .filter(e => e.isIntersecting)
+            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+
+        for (const ioEntry of visible) {
+            const item = this.observedMap.get(ioEntry.target);
+            if (!item || item.started) continue;
+            item.started = true;
+            this.intersectionObserver?.unobserve(ioEntry.target);
+            const ph = item.placeholder;
+            window.setTimeout(() => {
+                if (ph.isConnected && !ph.textContent) {
+                    ph.setText(getMessages().decodingHeic);
+                }
+            }, 250);
+            this.debugLog('ensure:start-io', item.file.name);
+            void this.startOrJoinDecode(item);
+        }
+    }
+
+    private async readFileBinaryOnce(
+        file: TFile,
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
+        const HEAD_BYTES = 131072; // 128KB covers meta + Exif JPEG thumbnail at start of HEIC
+
+        // 1. Desktop: direct Node fs.promises.readFile from OS page cache (zero HTTP/IPC overhead).
+        if (Platform.isDesktopApp) {
+            try {
+                const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+                const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+                if (fullPath) {
+                    // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node fs is only loaded on desktop Electron for zero-IPC reads.
+                    const fsPromises = (require('fs') as typeof import('fs')).promises;
+                    const nodeBuf = await fsPromises.readFile(fullPath);
+                    if (nodeBuf.byteLength > 0) {
+                        return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + nodeBuf.byteLength);
+                    }
+                }
+            } catch {
+                // Fall through to fetch / readBinary.
+            }
+        }
+
+        // 2. Mobile & fallback: single fetch(getResourcePath) streaming raw binary over local asset HTTP.
+        // When streaming with onHead, fire the 128KB Exif preview callback as soon as the first 128KB
+        // arrives — zero extra HTTP requests and instant preview even before an 8-12MB HEIC finishes reading.
+        try {
+            const resourceUrl = this.app.vault.getResourcePath(file);
+            if (resourceUrl) {
+                const res = await fetch(resourceUrl);
+                if (res.ok) {
+                    if (onHead && file.stat.size > 256 * 1024 && res.body && typeof res.body.getReader === 'function') {
+                        const reader = res.body.getReader();
+                        const chunks: Uint8Array[] = [];
+                        let total = 0;
+                        let headFired = false;
+                        for (;;) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            if (value && value.byteLength > 0) {
+                                chunks.push(value);
+                                total += value.byteLength;
+                                if (!headFired && total >= HEAD_BYTES) {
+                                    headFired = true;
+                                    const head = new Uint8Array(HEAD_BYTES);
+                                    let pos = 0;
+                                    for (const c of chunks) {
+                                        const take = Math.min(c.byteLength, HEAD_BYTES - pos);
+                                        head.set(c.subarray(0, take), pos);
+                                        pos += take;
+                                        if (pos >= HEAD_BYTES) break;
+                                    }
+                                    try {
+                                        onHead(head.buffer);
+                                    } catch {
+                                        // Ignore preview callback errors.
+                                    }
+                                }
+                            }
+                        }
+                        if (total > 0) {
+                            if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+                                return chunks[0].buffer;
+                            }
+                            const out = new Uint8Array(total);
+                            let offset = 0;
+                            for (const c of chunks) {
+                                out.set(c, offset);
+                                offset += c.byteLength;
+                            }
+                            return out.buffer;
+                        }
+                    } else {
+                        const buf = await res.arrayBuffer();
+                        if (buf.byteLength > 0) {
+                            return buf;
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Fall back to Obsidian's vault.readBinary.
+        }
+        return await this.app.vault.readBinary(file);
+    }
+
+    private async readFileBinaryFast(
+        file: TFile,
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
+        // Guard against reading a freshly pasted/uploaded/synced HEIC mid-write (which truncates
+        // bottom-row tiles at the end of mdat and produces green stripes at the bottom of the image).
+        let buf = await this.readFileBinaryOnce(file, onHead);
+        const isFresh = Date.now() - file.stat.mtime < 5000;
+        if (isFresh && (buf.byteLength < file.stat.size || !parseHeicForWebCodecs(buf))) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                await new Promise<void>(resolve => window.setTimeout(resolve, 150));
+                const next = await this.readFileBinaryOnce(file);
+                if (next.byteLength >= buf.byteLength) {
+                    buf = next;
+                }
+                if (buf.byteLength >= file.stat.size && parseHeicForWebCodecs(buf)) {
+                    break;
+                }
+            }
+        }
+        return buf;
+    }
+
+    private async readFileHeadDesktop(file: TFile): Promise<ArrayBuffer | null> {
+        const HEAD_BYTES = 131072;
+        if (!Platform.isDesktopApp || file.stat.size <= 256 * 1024) return null;
+        try {
+            const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+            const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+            if (!fullPath) return null;
+            // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node fs is only loaded on desktop Electron for 128KB head peeks.
+            const fsPromises = (require('fs') as typeof import('fs')).promises;
+            const fh = await fsPromises.open(fullPath, 'r');
+            try {
+                const len = Math.min(HEAD_BYTES, file.stat.size);
+                const nodeBuf = Buffer.allocUnsafe(len);
+                const { bytesRead } = await fh.read(nodeBuf, 0, len, 0);
+                if (bytesRead > 32) {
+                    return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + bytesRead);
+                }
+            } finally {
+                await fh.close();
+            }
+        } catch {
+            return null;
+        }
+        return null;
+    }
+
+    private readBinaryPrefetched(
+        file: TFile,
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
+        const key = this.cacheKey(file);
+        const existing = this.readPrefetch.get(key);
+        if (existing) return existing;
+
+        const task = this.readFileBinaryFast(file, onHead);
+        this.readPrefetch.set(key, task);
+        void task.finally(() => {
+            // Keep briefly for concurrent tile/duplicate embeds, then release reference to free RAM.
+            window.setTimeout(() => {
+                if (this.readPrefetch.get(key) === task) {
+                    this.readPrefetch.delete(key);
+                }
+            }, 2000);
+        });
+        return task;
+    }
+
+    private broadcastPreview(
+        job: ActiveDecodeJob,
+        sourceCanvas: HTMLCanvasElement,
+        width: number,
+        height: number
+    ) {
+        if (job.fullCanvas || this.unloaded) return;
+        job.previewCanvas = sourceCanvas;
+        job.previewW = width;
+        job.previewH = height;
+        this.debugLog('preview-ready', `${job.file.name} targets=${job.targets.size}`);
+
+        let primaryUsed = false;
+        for (const target of job.targets.values()) {
+            if (!target.embed.isConnected || target.paintedFull || target.mountedCanvas) continue;
+            let mountEl: HTMLCanvasElement;
+            if (!primaryUsed && !sourceCanvas.isConnected) {
+                primaryUsed = true;
+                this.configureDisplayCanvas(sourceCanvas, target.embed, job.file, target.src, width, height, true, false, job.key, true);
+                mountEl = sourceCanvas;
+            } else {
+                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, true, false, job.key, false, true);
+                const cloneCtx = clone.getContext('2d');
+                if (!cloneCtx) continue;
+                cloneCtx.drawImage(sourceCanvas, 0, 0);
+                mountEl = clone;
+            }
+            target.mountedCanvas = mountEl;
+            this.mountDisplayCanvas(target.embed, target.placeholder, mountEl);
+        }
+    }
+
+    private broadcastFull(
+        job: ActiveDecodeJob,
+        sourceCanvas: HTMLCanvasElement,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean
+    ) {
+        if (this.unloaded) return;
+        job.fullCanvas = sourceCanvas;
+        job.fullW = width;
+        job.fullH = height;
+        job.downscaled = downscaled;
+        job.hasAlpha = hasAlpha;
+        this.debugLog('full-ready', `${job.file.name} targets=${job.targets.size}`);
+
+        let primaryUsed = false;
+        for (const target of job.targets.values()) {
+            if (!target.embed.isConnected || target.paintedFull) continue;
+            let mountEl: HTMLCanvasElement;
+            if (!primaryUsed && !sourceCanvas.isConnected) {
+                primaryUsed = true;
+                this.configureDisplayCanvas(sourceCanvas, target.embed, job.file, target.src, width, height, downscaled, hasAlpha, job.key, false);
+                mountEl = sourceCanvas;
+            } else {
+                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, downscaled, hasAlpha, job.key, false, false);
+                const cloneCtx = clone.getContext('2d');
+                if (!cloneCtx) continue;
+                cloneCtx.drawImage(sourceCanvas, 0, 0);
+                mountEl = clone;
+            }
+            mountEl.setAttribute('data-heic-painted', 'full');
+            const toReplace = target.mountedCanvas && target.mountedCanvas.isConnected
+                ? target.mountedCanvas
+                : target.placeholder;
+            this.mountDisplayCanvas(target.embed, toReplace, mountEl);
+            if (target.mountedCanvas && target.mountedCanvas.isConnected && target.mountedCanvas !== mountEl) {
+                target.mountedCanvas.remove();
+            }
+            if (target.placeholder.isConnected && target.placeholder !== mountEl) {
+                target.placeholder.remove();
+            }
+            target.mountedCanvas = mountEl;
+            target.paintedFull = true;
+        }
+    }
+
+    private async buildExifPreviewForJob(job: ActiveDecodeJob, exif: ExifJpegPreview): Promise<void> {
+        if (job.fullCanvas || job.previewCanvas || this.unloaded) return;
+        const srcW = exif.displayWidth > 0 ? exif.displayWidth : exif.thumbWidth;
+        const srcH = exif.displayHeight > 0 ? exif.displayHeight : exif.thumbHeight;
+        const { targetW, targetH } = computeTargetSize(srcW, srcH, INLINE_MAX_DIMENSION);
+
+        const blob = new Blob([exif.jpeg], { type: 'image/jpeg' });
+        let bmp: ImageBitmap | null = null;
+        try {
+            if (typeof createImageBitmap === 'function') {
+                bmp = await createImageBitmap(blob);
+            }
+        } catch {
+            bmp = null;
+        }
+        if (!bmp) return;
+        if (job.fullCanvas || job.previewCanvas || this.unloaded) {
+            bmp.close();
+            return;
+        }
+
+        const preview = activeDocument.createElement('canvas');
+        preview.width = targetW;
+        preview.height = targetH;
+        const ctx = preview.getContext('2d');
+        if (!ctx) {
+            bmp.close();
+            return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+
+        // If the Exif thumbnail orientation differs from the primary image's irot display aspect, rotate it to match.
+        const primaryPortrait = srcH > srcW;
+        const thumbPortrait = bmp.height > bmp.width;
+        const needsPrimaryRot = exif.rotationCCW !== 0 && primaryPortrait !== thumbPortrait;
+        if (needsPrimaryRot || exif.mirrorAxis !== null) {
+            ctx.save();
+            ctx.translate(targetW / 2, targetH / 2);
+            if (exif.mirrorAxis === 0) ctx.scale(1, -1);
+            else if (exif.mirrorAxis === 1) ctx.scale(-1, 1);
+            if (needsPrimaryRot) ctx.rotate((-exif.rotationCCW * Math.PI) / 180);
+            const swap = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270);
+            const dw = swap ? targetH : targetW;
+            const dh = swap ? targetW : targetH;
+            ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+            ctx.restore();
+        } else {
+            ctx.drawImage(bmp, 0, 0, targetW, targetH);
+        }
+        bmp.close();
+
+        this.broadcastPreview(job, preview, targetW, targetH);
+    }
+
+    /* ---- Live zero-encode-first-paint rendering pipeline ------------------- */
+
+    private async startOrJoinDecode(item: ObservedEmbed) {
+        const { embed, file, src, placeholder } = item;
+        const key = this.cacheKey(file);
+
+        // Re-check cache in case another embed finished while this item was queued in IO.
+        const cached = this.cache.get(key);
+        if (cached) {
+            placeholder.remove();
+            this.remember(key, cached);
+            this.showCachedImage(embed, file, cached, src);
+            return;
+        }
+
+        // If a job is already running for this file version, join it (instant handoff if already painted).
+        const existingJob = this.activeJobs.get(key);
+        if (existingJob) {
+            const target: LiveTarget = {
+                embed,
+                placeholder,
+                src,
+                mountedCanvas: null,
+                paintedFull: false
+            };
+            existingJob.targets.set(embed, target);
+            if (existingJob.fullCanvas) {
+                this.broadcastFull(
+                    existingJob,
+                    existingJob.fullCanvas,
+                    existingJob.fullW,
+                    existingJob.fullH,
+                    existingJob.downscaled,
+                    existingJob.hasAlpha
+                );
+            } else if (existingJob.previewCanvas) {
+                this.broadcastPreview(existingJob, existingJob.previewCanvas, existingJob.previewW, existingJob.previewH);
+            }
+            return;
+        }
+
+        const targets = new Map<HTMLElement, LiveTarget>([
+            [embed, { embed, placeholder, src, mountedCanvas: null, paintedFull: false }]
+        ]);
+
+        const getPriority = () => {
+            let best = Number.POSITIVE_INFINITY;
+            for (const t of targets.values()) {
+                const p = viewportPriorityFor(t.embed);
+                if (p < best) best = p;
+            }
+            return Number.isFinite(best) ? best : 0;
+        };
+        // Never cancel an already-started decode due to transient DOM detaches or tab animations:
+        // cancelling mid-decode throws away finished work, flashes a second "Decoding HEIC…" box,
+        // and triggers a duplicate decode. Only abort on plugin unload.
+        const isCancelled = () => this.unloaded;
+        const maxDimension = INLINE_MAX_DIMENSION;
+        const fileKey = key;
+
+        const job: ActiveDecodeJob = {
+            key,
+            file,
+            targets,
+            previewCanvas: null,
+            previewW: 0,
+            previewH: 0,
+            fullCanvas: null,
+            fullW: 0,
+            fullH: 0,
+            downscaled: false,
+            hasAlpha: false,
+            promise: Promise.resolve(null as unknown as DecodedEntry)
+        };
+        let exifStarted = false;
+        const triggerExifFrom = (buf: ArrayBuffer) => {
+            if (exifStarted || job.fullCanvas || job.previewCanvas || this.unloaded) return;
+            const exif = extractExifJpegThumbnail(buf);
+            if (exif) {
+                exifStarted = true;
+                void this.buildExifPreviewForJob(job, exif);
+            }
+        };
+
+        const task = (async (): Promise<DecodedEntry> => {
+            // Single streaming read on mobile fires triggerExifFrom as soon as the first 128KB arrives;
+            // on desktop, parallel 128KB fs.open peek triggers Exif preview in ~1ms.
+            const fullReadPromise = this.readBinaryPrefetched(file, triggerExifFrom);
+            if (Platform.isDesktopApp) {
+                void this.readFileHeadDesktop(file).then(headBuf => {
+                    if (headBuf) triggerExifFrom(headBuf);
+                }).catch(() => {});
+            }
+
+            const buffer = await fullReadPromise;
+            if (isCancelled()) throw new JobCancelledError();
+
+            // Fallback Exif preview if file was <=256KB or stream callback didn't run.
+            triggerExifFrom(buffer);
+
+            // Parse container once in pure JS (<1ms): serves both WebCodecs capability pre-check
+            // AND fast-path tiling metadata (skipping the serial WASM inspect round-trip!).
+            const parsed = parseHeicForWebCodecs(buffer);
+            const webCodecsSupported = parsed !== null
+                && this.webCodecs.isAvailable()
+                && await this.webCodecs.isConfigSupported(parsed);
+            if (isCancelled()) throw new JobCancelledError();
+
+            const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
+            const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
+
+            // On mobile Android WebView, GPU-direct WebGL2 + main-thread <canvas> avoids the 11MB buffer
+            // copy and Worker OffscreenCanvas readback. On desktop, keep WebCodecs in the worker.
+            const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
+
+            // Fast path 0a: Desktop WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
+            if (webCodecsSupported && useWebCodecsWorker) {
+                const hwRes = await this.webCodecsWorker.decode(buffer, maxDimension, isCancelled);
+                if (isCancelled()) {
+                    hwRes?.bitmap.close();
+                    throw new JobCancelledError();
+                }
+                if (hwRes) {
+                    const hwCanvas = activeDocument.createElement('canvas');
+                    hwCanvas.width = hwRes.width;
+                    hwCanvas.height = hwRes.height;
+                    const hwCtx = get2DContext(hwCanvas, hwRes.colorSpace);
+                    if (hwCtx) {
+                        hwCtx.drawImage(hwRes.bitmap, 0, 0);
+                        hwRes.bitmap.close();
+                        this.broadcastFull(job, hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                        return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                    }
+                    hwRes.bitmap.close();
+                }
+            }
+
+            // Fast path 0b: GPU-direct WebCodecs hardware decoder with WebGL2 tile compositor (default on mobile).
+            if (webCodecsSupported && parsed && !useWebCodecsWorker) {
+                const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
+                const hwCanvas = activeDocument.createElement('canvas');
+                hwCanvas.width = targetW;
+                hwCanvas.height = targetH;
+                const hwCtx = get2DContext(hwCanvas, colorSpace);
+                if (hwCtx) {
+                    // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't run).
+                    if (parsed.isGrid && parsed.thumbnail && !job.previewCanvas && !exifStarted) {
+                        const preview = activeDocument.createElement('canvas');
+                        preview.width = targetW;
+                        preview.height = targetH;
+                        const previewCtx = get2DContext(preview, colorSpace);
+                        if (previewCtx) {
+                            void this.webCodecs.decodeThumbnailToCanvas(
+                                buffer,
+                                parsed,
+                                previewCtx,
+                                targetW,
+                                targetH,
+                                () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
+                            ).then(ok => {
+                                if (ok && !job.fullCanvas && !job.previewCanvas && !isCancelled()) {
+                                    this.broadcastPreview(job, preview, targetW, targetH);
+                                }
+                            }).catch(() => {});
+                        }
+                    }
+
+                    try {
+                        const hwOk = await this.webCodecs.decodeToCanvas(
+                            buffer,
+                            parsed,
+                            hwCtx,
+                            targetW,
+                            targetH,
+                            isCancelled
+                        );
+                        if (isCancelled()) throw new JobCancelledError();
+                        if (hwOk) {
+                            this.broadcastFull(job, hwCanvas, targetW, targetH, downscaled, false);
+                            return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
+                        }
+                    } catch (err) {
+                        if (err instanceof JobCancelledError) throw err;
+                        // Fall through seamlessly to SIMD128 WASM + WebGL2.
+                    }
+                }
+            }
+
+            // Fast metadata path: for unrotated opaque HEVC grid photos, reuse the <1ms pure-JS container
+            // parse directly to skip the serial WASM inspect round-trip.
+            let info: InspectResult;
+            if (
+                parsed &&
+                parsed.isGrid &&
+                parsed.rotationCCW === 0 &&
+                parsed.mirrorAxis === null
+            ) {
+                info = {
+                    width: parsed.rawWidth,
+                    height: parsed.rawHeight,
+                    hasAlpha: false,
+                    lumaBits: parsed.lumaBits,
+                    hasThumbnail: parsed.thumbnail !== null,
+                    thumbW: parsed.thumbnail?.displayWidth ?? 0,
+                    thumbH: parsed.thumbnail?.displayHeight ?? 0,
+                    tiling: {
+                        numCols: parsed.cols,
+                        numRows: parsed.rows,
+                        tileW: parsed.tileWidth,
+                        tileH: parsed.tileHeight,
+                        imgW: parsed.rawWidth,
+                        imgH: parsed.rawHeight
+                    }
+                };
+            } else {
+                info = await this.pool.inspect(fileKey, buffer, getPriority);
+                if (isCancelled()) throw new JobCancelledError();
+            }
+
+            const { targetW, targetH, downscaled } = computeTargetSize(info.width, info.height, maxDimension);
+
+            // Prepare detached <canvas> so all rows/tiles finish before mounting (whole image appears at once).
+            const canvas = activeDocument.createElement('canvas');
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = get2DContext(canvas, colorSpace);
+            if (!ctx) throw new Error('no 2d canvas context');
+
+            // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
+            let tiledSuccess = false;
+            if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
+                if (info.hasThumbnail && !job.previewCanvas && !exifStarted) {
+                    const preview = activeDocument.createElement('canvas');
+                    preview.width = targetW;
+                    preview.height = targetH;
+                    const previewCtx = get2DContext(preview, colorSpace);
+                    if (previewCtx) {
+                        void this.pool.decodeThumbnail(
+                            fileKey,
+                            buffer,
+                            Math.min(512, maxDimension),
+                            () => getPriority() - 500,
+                            () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
+                        ).then(thumbOut => {
+                            if (job.fullCanvas || job.previewCanvas || isCancelled()) {
+                                thumbOut.bitmap?.close();
+                                return;
+                            }
+                            this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
+                            this.broadcastPreview(job, preview, targetW, targetH);
+                        }).catch(() => {});
+                    }
+                }
+
+                try {
+                    await this.pool.decodeTiledParallel(
+                        fileKey,
+                        buffer,
+                        info.tiling,
+                        info.hasAlpha,
+                        info.lumaBits,
+                        targetW,
+                        targetH,
+                        getPriority,
+                        isCancelled,
+                        slice => {
+                            ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                            slice.bitmap.close();
+                        },
+                        hdrTransfer,
+                        colorSpace
+                    );
+                    this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
+                    tiledSuccess = true;
+                } catch (err) {
+                    if (err instanceof JobCancelledError) throw err;
+                    // Fall back to whole-image decode if tile decoding fails on an unusual HEIC.
+                }
+            }
+
+            // Fast path C: Whole-image decode -> createImageBitmap resize -> atomic canvas mount.
+            if (!tiledSuccess) {
+                const out = await this.pool.decodeFull(
+                    fileKey,
+                    buffer,
+                    maxDimension,
+                    info.hasAlpha,
+                    getPriority,
+                    isCancelled,
+                    hdrTransfer,
+                    colorSpace
+                );
+                if (out.kind === 'blob' && out.blob) {
+                    const entry: DecodedEntry = {
+                        url: URL.createObjectURL(out.blob),
+                        width: out.width,
+                        height: out.height,
+                        downscaled,
+                        hasAlpha: info.hasAlpha,
+                        inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height)
+                    };
+                    this.remember(key, entry);
+                    for (const t of job.targets.values()) {
+                        if (!t.embed.isConnected) continue;
+                        if (t.mountedCanvas?.isConnected) t.mountedCanvas.remove();
+                        if (t.placeholder.isConnected) t.placeholder.remove();
+                        this.showCachedImage(t.embed, file, entry, t.src);
+                    }
+                    return entry;
+                }
+                this.drawOutputToCanvas(ctx, out, targetW, targetH);
+                this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
+            }
+
+            // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
+            return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha);
+        })();
+
+        job.promise = task;
+        this.activeJobs.set(key, job);
+        void task.finally(() => {
+            if (this.activeJobs.get(key) === job) {
+                this.activeJobs.delete(key);
+            }
+        });
+
+        try {
+            await task;
+        } catch (err: unknown) {
+            if (err instanceof JobCancelledError) return;
+            for (const t of job.targets.values()) {
+                if (t.embed.isConnected && !t.paintedFull) {
+                    const el = t.mountedCanvas && t.mountedCanvas.isConnected ? t.mountedCanvas : t.placeholder;
+                    if (el.tagName === 'DIV') {
+                        this.showPlaceholderError(el, t.src, err);
+                    }
+                }
+            }
+        }
+    }
+
+    private drawOutputToCanvas(
+        ctx: CanvasRenderingContext2D,
+        out: DecodedOutput,
+        targetW: number,
+        targetH: number
+    ) {
+        if (out.kind === 'bitmap' && out.bitmap) {
+            ctx.drawImage(out.bitmap, 0, 0, targetW, targetH);
+            out.bitmap.close();
+            return;
+        }
+        if (out.kind === 'rgba' && out.rgba) {
+            const tmp = activeDocument.createElement('canvas');
+            tmp.width = out.width;
+            tmp.height = out.height;
+            const tmpCtx = tmp.getContext('2d');
+            if (tmpCtx) {
+                tmpCtx.putImageData(new ImageData(new Uint8ClampedArray(out.rgba), out.width, out.height), 0, 0);
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'medium';
+                ctx.drawImage(tmp, 0, 0, targetW, targetH);
+            }
+        }
+    }
+
+    private async encodeCanvasOffMainThread(canvas: HTMLCanvasElement, hasAlpha: boolean): Promise<Blob> {
+        if (this.pool.hasActiveWorkers() && typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+            try {
+                const bmp = await createImageBitmap(canvas);
+                return await this.pool.encodeBitmap(bmp, hasAlpha);
+            } catch {
+                // Fall back to main-thread canvas.toBlob.
+            }
+        }
+        return await canvasToBlob(canvas, hasAlpha);
+    }
+
+    private finalizeCanvasToCache(
+        canvas: HTMLCanvasElement,
+        cacheKey: string,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean
+    ): Promise<DecodedEntry> {
+        return new Promise((resolve, reject) => {
+            scheduleIdle(() => {
+                this.encodeCanvasOffMainThread(canvas, hasAlpha)
+                    .then(blob => {
+                        const entry: DecodedEntry = {
+                            url: URL.createObjectURL(blob),
+                            width,
+                            height,
+                            downscaled,
+                            hasAlpha,
+                            inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
+                        };
+                        this.remember(cacheKey, entry);
+                        resolve(entry);
+                    })
+                    .catch(err => {
+                        reject(err instanceof Error ? err : new Error(String(err)));
+                    });
+            }, 250);
+        });
+    }
+
+    private async openLightboxForHeicCanvas(
+        embed: HTMLElement,
+        canvas: HTMLCanvasElement,
+        file: TFile,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean,
+        cacheKey: string
+    ) {
+        const cached = this.cache.get(cacheKey);
+        if (cached) {
+            this.openLightboxForHeic(embed, file, cached);
+            return;
+        }
+
+        if (canvas.getAttribute('data-heic-painted') !== 'full') {
+            // If full decode already finished onto job.fullCanvas, use the sharp canvas directly.
+            const job = this.activeJobs.get(cacheKey);
+            if (job?.fullCanvas) {
+                const blob = await canvasToBlob(job.fullCanvas, job.hasAlpha);
+                const entry: DecodedEntry = {
+                    url: URL.createObjectURL(blob),
+                    width: job.fullW,
+                    height: job.fullH,
+                    downscaled: job.downscaled,
+                    hasAlpha: job.hasAlpha,
+                    inlineBytes: estimateCachedEntryBytes(blob.size, job.fullW, job.fullH)
+                };
+                this.remember(cacheKey, entry);
+                this.openLightboxForHeic(embed, file, entry);
+                return;
+            }
+
+            // Still showing blurry EXIF/thmb preview: NEVER cache it; pass as temporary previewUrl
+            // so the lightbox opens immediately and upgrades seamlessly as soon as full decode finishes.
+            let previewUrl: string | undefined;
+            try {
+                const previewBlob = await canvasToBlob(canvas, false);
+                previewUrl = URL.createObjectURL(previewBlob);
+            } catch {
+                previewUrl = undefined;
+            }
+            this.openLightboxForHeicPreview(embed, file, previewUrl);
+            return;
+        }
+
+        // Full sharp canvas (1600px) waiting for idle blob encode: encode immediately and cache.
+        const blob = await canvasToBlob(canvas, hasAlpha);
+        const entry: DecodedEntry = {
+            url: URL.createObjectURL(blob),
+            width,
+            height,
+            downscaled,
+            hasAlpha,
+            inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
+        };
+        this.remember(cacheKey, entry);
+        this.openLightboxForHeic(embed, file, entry);
+    }
+
+    private configureDisplayCanvas(
+        canvas: HTMLCanvasElement,
+        embed: HTMLElement,
+        file: TFile,
+        src: string,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean,
+        cacheKey: string,
+        isPreview = false
+    ) {
+        canvas.addClass('heic-own');
+        canvas.addClass('heic-image');
+        canvas.addClass('heic-canvas');
+        canvas.setAttribute('aria-label', src);
+        canvas.setAttribute('data-heic-painted', isPreview ? 'preview' : 'full');
+        canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
+
+        this.applySize(embed, canvas);
+        setInvert(canvas, this.settings.invertColors);
+
+        if (!canvas.getAttribute('data-heic-lightbox-bound')) {
+            canvas.setAttribute('data-heic-lightbox-bound', '1');
+            this.bindLightboxTrigger(canvas, () =>
+                this.openLightboxForHeicCanvas(embed, canvas, file, width, height, downscaled, hasAlpha, cacheKey)
+            );
+        }
+    }
+
+    private mountDisplayCanvas(embed: HTMLElement, placeholder: HTMLElement, canvas: HTMLCanvasElement) {
+        if (!embed.isConnected) return;
+        if (placeholder.isConnected) {
+            placeholder.replaceWith(canvas);
+        } else if (!canvas.isConnected) {
+            embed.appendChild(canvas);
+        }
+        setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+    }
+
+    private createDisplayCanvas(
+        embed: HTMLElement,
+        file: TFile,
+        src: string,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean,
+        cacheKey: string,
+        attachImmediately = true,
+        isPreview = false
+    ): HTMLCanvasElement {
+        const canvas = attachImmediately
+            ? embed.createEl('canvas', { cls: 'heic-own heic-image', attr: { 'aria-label': src } })
+            : activeDocument.createElement('canvas');
+        if (!attachImmediately) {
+            canvas.addClass('heic-own');
+            canvas.addClass('heic-image');
+            canvas.setAttribute('aria-label', src);
+        }
+        canvas.setAttribute('data-heic-painted', isPreview ? 'preview' : 'full');
+        canvas.addClass('heic-canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
+
+        this.applySize(embed, canvas);
+        setInvert(canvas, this.settings.invertColors);
+        if (attachImmediately) {
+            setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+        }
+
+        this.bindLightboxTrigger(canvas, () =>
+            this.openLightboxForHeicCanvas(embed, canvas, file, width, height, downscaled, hasAlpha, cacheKey)
+        );
+
+        return canvas;
+    }
+
+    private showPlaceholderError(placeholder: HTMLElement, src: string, error: unknown) {
+        if (error instanceof JobCancelledError) return;
+        placeholder.setText(`Failed to convert ${src}: ${error instanceof Error ? error.message : String(error)}`);
+        placeholder.addClass('heic-error');
+        stylePlaceholder(placeholder, true);
+    }
+
+    private decodeFullResolution(file: TFile, entry: DecodedEntry): Promise<string> {
+        if (!entry.downscaled) return Promise.resolve(entry.url);
+        if (entry.fullUrl) return Promise.resolve(entry.fullUrl);
+
+        const fullKey = `${file.path}:${file.stat.mtime}:${file.stat.size}:full`;
+        const existing = this.pendingFull.get(fullKey);
+        if (existing) return existing;
+
+        const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
+        const task = (async () => {
+            const buffer = await this.readBinaryPrefetched(file);
+
+            // Parse container once in pure JS (<1ms) to gate WebCodecs and skip serial WASM inspect.
+            const parsed = parseHeicForWebCodecs(buffer);
+            const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
+            const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
+            const webCodecsSupported = parsed !== null
+                && this.webCodecs.isAvailable()
+                && await this.webCodecs.isConfigSupported(parsed);
+
+            const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
+
+            // Try WebCodecs hardware decoder (GPU-direct on mobile, worker on desktop) for 4K lightbox zoom-in.
+            if (webCodecsSupported && useWebCodecsWorker) {
+                const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, () => false);
+                if (hwRes) {
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = hwRes.width;
+                    canvas.height = hwRes.height;
+                    const ctx = get2DContext(canvas, hwRes.colorSpace);
+                    if (ctx) {
+                        ctx.drawImage(hwRes.bitmap, 0, 0);
+                        hwRes.bitmap.close();
+                        const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                        const fullUrl = URL.createObjectURL(blob);
+                        this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height));
+                        return fullUrl;
+                    }
+                    hwRes.bitmap.close();
+                }
+            }
+            if (webCodecsSupported && parsed && !useWebCodecsWorker) {
+                const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
+                const canvas = activeDocument.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = get2DContext(canvas, colorSpace);
+                if (ctx) {
+                    try {
+                        const hwOk = await this.webCodecs.decodeToCanvas(
+                            buffer,
+                            parsed,
+                            ctx,
+                            targetW,
+                            targetH,
+                            () => false
+                        );
+                        if (hwOk) {
+                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            const fullUrl = URL.createObjectURL(blob);
+                            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
+                            return fullUrl;
+                        }
+                    } catch {
+                        // Fall through to WASM.
+                    }
+                }
+            }
+
+            let info: InspectResult;
+            if (parsed && parsed.isGrid && parsed.rotationCCW === 0 && parsed.mirrorAxis === null) {
+                info = {
+                    width: parsed.rawWidth,
+                    height: parsed.rawHeight,
+                    hasAlpha: false,
+                    lumaBits: parsed.lumaBits,
+                    hasThumbnail: false,
+                    thumbW: 0,
+                    thumbH: 0,
+                    tiling: {
+                        numCols: parsed.cols,
+                        numRows: parsed.rows,
+                        tileW: parsed.tileWidth,
+                        tileH: parsed.tileHeight,
+                        imgW: parsed.rawWidth,
+                        imgH: parsed.rawHeight
+                    }
+                };
+            } else {
+                info = await this.pool.inspect(fileKey, buffer, () => -1000);
+            }
+            const { targetW, targetH } = computeTargetSize(info.width, info.height, LIGHTBOX_ZOOM_MAX_DIMENSION);
+
+            let blob: Blob;
+            if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
+                const canvas = activeDocument.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = get2DContext(canvas, colorSpace);
+                if (!ctx) throw new Error('no 2d canvas context');
+
+                await this.pool.decodeTiledParallel(
+                    fileKey,
+                    buffer,
+                    info.tiling,
+                    info.hasAlpha,
+                    info.lumaBits,
+                    targetW,
+                    targetH,
+                    () => -1000,
+                    () => false,
+                    slice => {
+                        ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                        slice.bitmap.close();
+                    },
+                    hdrTransfer,
+                    colorSpace
+                );
+                blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+            } else {
+                const out = await this.pool.decodeFull(
+                    fileKey,
+                    buffer,
+                    LIGHTBOX_ZOOM_MAX_DIMENSION,
+                    info.hasAlpha,
+                    () => -1000,
+                    undefined,
+                    hdrTransfer,
+                    colorSpace
+                );
+                if (out.kind === 'blob' && out.blob) {
+                    blob = out.blob;
+                } else {
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = out.width;
+                    canvas.height = out.height;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (!ctx) throw new Error('no 2d canvas context');
+                    this.drawOutputToCanvas(ctx, out, out.width, out.height);
+                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                }
+            }
+
+            const fullUrl = URL.createObjectURL(blob);
+            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
+            return fullUrl;
+        })();
+
+        this.pendingFull.set(fullKey, task);
+        void task.finally(() => this.pendingFull.delete(fullKey));
+        return task;
+    }
+
+    private attachFullUrl(entry: DecodedEntry, fullUrl: string, fullBytes: number) {
+        if (entry.fullUrl) {
+            URL.revokeObjectURL(entry.fullUrl);
+            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
+        }
+        entry.fullUrl = fullUrl;
+        entry.fullBytes = fullBytes;
+        this.totalCacheBytes += fullBytes;
+        this.evictCacheIfNeeded();
+    }
+
+    private remember(key: string, entry: DecodedEntry) {
+        const existing = this.cache.get(key);
+        if (existing && existing !== entry) {
+            URL.revokeObjectURL(existing.url);
+            if (existing.fullUrl) URL.revokeObjectURL(existing.fullUrl);
+            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - existing.inlineBytes - (existing.fullBytes ?? 0));
+        }
+        if (existing !== entry) {
+            this.totalCacheBytes += entry.inlineBytes + (entry.fullBytes ?? 0);
+        }
+        this.cache.set(key, entry);
+        this.cacheOrder = this.cacheOrder.filter(k => k !== key);
+        this.cacheOrder.push(key);
+        this.evictCacheIfNeeded();
+    }
+
+    private evictCacheIfNeeded() {
+        // Pass 1: drop heavy 4K fullUrl blobs from oldest entries first while keeping inline previews cached.
+        if (this.totalCacheBytes > this.MAX_CACHE_BYTES) {
+            for (const k of this.cacheOrder) {
+                if (this.totalCacheBytes <= this.MAX_CACHE_BYTES) break;
+                const entry = this.cache.get(k);
+                if (entry?.fullUrl) {
+                    URL.revokeObjectURL(entry.fullUrl);
+                    entry.fullUrl = undefined;
+                    this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
+                    entry.fullBytes = 0;
+                }
+            }
+        }
+        // Pass 2: evict oldest entries completely until under memory budget (keep at least MIN_CACHE_ENTRIES).
+        while (this.totalCacheBytes > this.MAX_CACHE_BYTES && this.cacheOrder.length > this.MIN_CACHE_ENTRIES) {
+            const oldest = this.cacheOrder.shift();
+            if (!oldest) break;
+            const oldEntry = this.cache.get(oldest);
+            if (oldEntry) {
+                URL.revokeObjectURL(oldEntry.url);
+                if (oldEntry.fullUrl) URL.revokeObjectURL(oldEntry.fullUrl);
+                this.totalCacheBytes = Math.max(0, this.totalCacheBytes - oldEntry.inlineBytes - (oldEntry.fullBytes ?? 0));
+            }
+            this.cache.delete(oldest);
+        }
+    }
+
+    /* ---- Rendering cached images & Universal Lightbox gallery -------------- */
+
+    private isStandardImagePath(p: string): boolean {
+        const clean = p.split(/[?#]/)[0];
+        const dot = clean.lastIndexOf('.');
+        if (dot < 0) return false;
+        return STANDARD_IMAGE_EXTENSIONS.has(clean.slice(dot + 1).toLowerCase());
+    }
+
+    private isAnyImagePath(p: string): boolean {
+        return this.isHeicPath(p) || this.isStandardImagePath(p);
+    }
+
+    private extractNameFromUrl(url: string): string {
+        try {
+            const clean = decodeURIComponent(url.split(/[?#]/)[0]);
+            const slash = clean.lastIndexOf('/');
+            const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+            if (base && base.length <= 120) return base;
+        } catch {
+            // Ignore malformed URI.
+        }
+        return 'Image';
+    }
+
+    private isElementVisible(el: HTMLElement): boolean {
+        if (!el.isConnected) return false;
+        const style = activeWindow.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        let cur: HTMLElement | null = el.parentElement;
+        while (cur && cur !== activeDocument.body) {
+            if (cur.style.display === 'none' || activeWindow.getComputedStyle(cur).display === 'none') {
+                return false;
+            }
+            cur = cur.parentElement;
+        }
+        return true;
+    }
+
+    private isEligibleStandardImage(img: HTMLImageElement): boolean {
+        if (!img.isConnected) return false;
+        if (img.classList.contains('heic-image') || img.classList.contains('emoji') || img.classList.contains('cm-widgetBuffer')) {
+            return false;
+        }
+        if (img.hasAttribute('data-heic-ignore')) return false;
+        if (img.closest(LIGHTBOX_IGNORED_CONTAINER_SELECTOR)) return false;
+        if (img.closest('a[href]')) return false;
+        if (!img.closest(LIGHTBOX_CONTENT_CONTAINER_SELECTOR)) return false;
+        if (img.complete && img.naturalWidth === 0) return false;
+
+        const src = img.currentSrc || img.src;
+        if (!src) return false;
+
+        if (!img.closest('.internal-embed.image-embed')) {
+            const rect = img.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 && Math.max(rect.width, rect.height) < 32) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private resolveImageFile(src: string, sourcePath?: string): TFile | null {
+        const sp = sourcePath ?? this.app.workspace.getActiveFile()?.path ?? '';
+        const direct = this.app.metadataCache.getFirstLinkpathDest(src, sp);
+        if (direct instanceof TFile) return direct;
+
+        let cleaned = src;
+        try {
+            cleaned = decodeURIComponent(src);
+        } catch {
+            // Keep raw src.
+        }
+        cleaned = cleaned.replace(/^(?:\.\.\/|\.\/)+/, '');
+        const byCleaned = this.app.metadataCache.getFirstLinkpathDest(cleaned, sp);
+        if (byCleaned instanceof TFile) return byCleaned;
+
+        if (this.isHeicPath(cleaned)) {
+            return this.resolveHeicFile(src);
+        }
+        const byPath = this.app.vault.getAbstractFileByPath(cleaned);
+        if (byPath instanceof TFile) return byPath;
+        return null;
+    }
+
+    private resolveFileFromImg(img: HTMLImageElement, sourcePath?: string): TFile | null {
+        const embed = img.closest('.internal-embed');
+        if (embed && embed.instanceOf(HTMLElement)) {
+            const rawSrc = embed.getAttribute('src');
+            if (rawSrc) {
+                const resolved = this.resolveImageFile(rawSrc.split('|')[0].trim(), sourcePath);
+                if (resolved) return resolved;
+            }
+        }
+
+        const attrSrc = img.getAttribute('src') || '';
+        if (attrSrc && !/^(?:https?:|data:|blob:)/i.test(attrSrc)) {
+            const stripped = attrSrc.split(/[?#]/)[0];
+            const direct = this.resolveImageFile(stripped, sourcePath);
+            if (direct) return direct;
+
+            const normalized = stripped.replace(/^app:\/\/[^/]+\//i, '').replace(/^capacitor:\/\/[^/]+\//i, '');
+            const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+            const vaultRoot = typeof adapter.getFullPath === 'function'
+                ? adapter.getFullPath('').replace(/\\/g, '/').replace(/\/+$/, '')
+                : '';
+            if (vaultRoot) {
+                try {
+                    const decoded = decodeURIComponent(normalized).replace(/\\/g, '/').replace(/^\/(?=[A-Za-z]:\/)/, '');
+                    const lowerRoot = vaultRoot.toLowerCase();
+                    if (decoded.toLowerCase().startsWith(lowerRoot + '/')) {
+                        const rel = decoded.slice(vaultRoot.length + 1);
+                        const f = this.app.vault.getAbstractFileByPath(rel);
+                        if (f instanceof TFile) return f;
+                    }
+                } catch {
+                    // Ignore malformed URI.
+                }
+            }
+        }
+        return null;
+    }
+
+    private isImageElement(node: EventTarget | null): node is HTMLImageElement {
+        if (!node) return false;
+        if (node instanceof HTMLImageElement) return true;
+        return (node as Node).nodeType === Node.ELEMENT_NODE && (node as Element).tagName === 'IMG';
+    }
+
+    private registerStandardImageLightboxEvents() {
+        this.registerDomEvent(activeDocument, 'pointerdown', (event: PointerEvent) => {
+            this.stdPointerDown = null;
+            if (!this.settings.enableForAllImages || this.unloaded) return;
+            if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            const target = event.target;
+            if (!this.isImageElement(target)) return;
+            if (!this.isEligibleStandardImage(target)) return;
+            this.stdPointerDown = {
+                img: target,
+                x: event.clientX,
+                y: event.clientY,
+                time: Date.now()
+            };
+        }, { capture: true });
+
+        this.registerDomEvent(activeDocument, 'pointerup', (event: PointerEvent) => {
+            const down = this.stdPointerDown;
+            this.stdPointerDown = null;
+            if (!down || !this.settings.enableForAllImages || this.unloaded) return;
+            if (event.target !== down.img) return;
+            const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y) > 10;
+            const quick = Date.now() - down.time < 500;
+            if (moved || !quick) return;
+
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            this.suppressStdClickUntil = Date.now() + 400;
+            this.openLightboxForStandardImg(down.img);
+        }, { capture: true });
+
+        this.registerDomEvent(activeDocument, 'click', (event: MouseEvent) => {
+            if (Date.now() > this.suppressStdClickUntil) return;
+            if (this.isImageElement(event.target) && this.isEligibleStandardImage(event.target)) {
+                event.preventDefault();
+                event.stopPropagation();
+                event.stopImmediatePropagation();
+            }
+        }, { capture: true });
+    }
+
+    private buildHeicLightboxItem(
+        file: TFile,
+        id: string,
+        overrideEntry?: DecodedEntry,
+        previewUrl?: string
+    ): LightboxItem {
+        const entry = overrideEntry || this.cache.get(this.cacheKey(file));
+        return {
+            id,
+            kind: 'heic',
+            name: file.name,
+            file,
+            url: entry?.url,
+            previewUrl: entry ? undefined : previewUrl,
+            fullUrl: entry?.fullUrl,
+            thumbUrl: entry?.url,
+            downscaled: entry?.downscaled ?? true
+        };
+    }
+
+    private buildStandardLightboxItem(
+        id: string,
+        url: string,
+        name: string,
+        file?: TFile
+    ): LightboxItem {
+        return {
+            id,
+            kind: 'standard',
+            name,
+            file,
+            url,
+            thumbUrl: url,
+            externalUrl: !file && /^https?:\/\//i.test(url) ? url : undefined
+        };
+    }
+
+    private collectGalleryForTrigger(
+        triggerEl: HTMLElement,
+        clickedHeic?: { file: TFile; entry?: DecodedEntry; previewUrl?: string }
+    ): { items: LightboxItem[]; initialIndex: number } {
+        const scopeEl =
+            triggerEl.closest<HTMLElement>('.markdown-preview-view') ||
+            triggerEl.closest<HTMLElement>('.markdown-source-view') ||
+            triggerEl.closest<HTMLElement>('.canvas-wrapper') ||
+            triggerEl.closest<HTMLElement>('.workspace-leaf-content') ||
+            triggerEl.closest<HTMLElement>('.view-content') ||
+            activeDocument.body;
+
+        let mdFile: TFile | null = null;
+        this.app.workspace.iterateAllLeaves(leaf => {
+            if (mdFile) return;
+            const view = leaf.view;
+            if (view.getViewType() === 'markdown' && view.containerEl.contains(triggerEl)) {
+                const f = (view as unknown as { file?: TFile | null }).file;
+                if (f instanceof TFile) mdFile = f;
+            }
+        });
+        const sourcePath = mdFile ? (mdFile as TFile).path : undefined;
+
+        interface DomCollected {
+            item: LightboxItem;
+            isTrigger: boolean;
+            filePath?: string;
+        }
+
+        const domCollected: DomCollected[] = [];
+        const visitedEmbeds = new WeakSet<HTMLElement>();
+        const triggerEmbed = triggerEl.classList.contains('internal-embed')
+            ? triggerEl
+            : triggerEl.closest('.internal-embed');
+
+        const nodes = scopeEl.querySelectorAll('.internal-embed, img');
+        let seq = 0;
+
+        nodes.forEach(rawNode => {
+            if (!rawNode.instanceOf(HTMLElement)) return;
+            if (rawNode.closest('.heic-lightbox')) return;
+            if (!this.isElementVisible(rawNode)) return;
+
+            if (rawNode.classList.contains('internal-embed')) {
+                const rawSrc = rawNode.getAttribute('src');
+                if (!rawSrc) return;
+                const src = rawSrc.split('|')[0].trim();
+
+                if (this.isHeicPath(src)) {
+                    const isTrigger = rawNode === triggerEl || rawNode === triggerEmbed;
+                    const file = (isTrigger && clickedHeic?.file) || this.resolveImageFile(src, sourcePath);
+                    if (!file) return;
+                    visitedEmbeds.add(rawNode);
+                    const item = this.buildHeicLightboxItem(
+                        file,
+                        `dom-${seq++}-${file.path}`,
+                        isTrigger ? clickedHeic?.entry : undefined,
+                        isTrigger ? clickedHeic?.previewUrl : undefined
+                    );
+                    domCollected.push({ item, isTrigger, filePath: file.path });
+                    return;
+                }
+
+                if (rawNode.classList.contains('image-embed') || this.isStandardImagePath(src)) {
+                    const innerImg = rawNode.querySelector('img');
+                    const file = this.resolveImageFile(src, sourcePath);
+                    const url = (innerImg && (innerImg.currentSrc || innerImg.src))
+                        || (file ? this.app.vault.getResourcePath(file) : '');
+                    if (!url) return;
+                    visitedEmbeds.add(rawNode);
+                    const isTrigger = rawNode === triggerEl || rawNode === triggerEmbed || innerImg === triggerEl;
+                    const name = file?.name || innerImg?.alt?.trim() || this.extractNameFromUrl(src || url);
+                    const item = this.buildStandardLightboxItem(`dom-${seq++}-${file?.path || url}`, url, name, file ?? undefined);
+                    domCollected.push({ item, isTrigger, filePath: file?.path });
+                }
+                return;
+            }
+
+            if (this.isImageElement(rawNode)) {
+                if (rawNode.classList.contains('heic-image')) return;
+                const parentEmbed = rawNode.closest('.internal-embed');
+                if (parentEmbed && parentEmbed.instanceOf(HTMLElement) && visitedEmbeds.has(parentEmbed)) return;
+                if (!this.isEligibleStandardImage(rawNode)) return;
+
+                const file = this.resolveFileFromImg(rawNode, sourcePath);
+                const url = rawNode.currentSrc || rawNode.src;
+                if (!url) return;
+                const isTrigger = rawNode === triggerEl;
+                const name = file?.name || rawNode.alt?.trim() || this.extractNameFromUrl(url);
+                const item = this.buildStandardLightboxItem(`dom-${seq++}-${file?.path || url}`, url, name, file ?? undefined);
+                domCollected.push({ item, isTrigger, filePath: file?.path });
+            }
+        });
+
+        // In long Markdown notes (virtualized Live Preview / Reading View), metadataCache.embeds
+        // knows all vault images even when CM6 hasn't mounted off-screen embeds in the DOM yet.
+        if (mdFile) {
+            const fileCache = this.app.metadataCache.getFileCache(mdFile);
+            const embeds = fileCache?.embeds ? [...fileCache.embeds] : [];
+            embeds.sort((a, b) => a.position.start.offset - b.position.start.offset);
+
+            const noteItems: LightboxItem[] = [];
+            let noteSeq = 0;
+            for (const emb of embeds) {
+                const resolved = this.app.metadataCache.getFirstLinkpathDest(emb.link, (mdFile as TFile).path);
+                if (!(resolved instanceof TFile) || !this.isAnyImagePath(resolved.path)) continue;
+                if (this.isHeicPath(resolved.path)) {
+                    noteItems.push(this.buildHeicLightboxItem(resolved, `note-${noteSeq++}-${resolved.path}`));
+                } else {
+                    const url = this.app.vault.getResourcePath(resolved);
+                    noteItems.push(this.buildStandardLightboxItem(`note-${noteSeq++}-${resolved.path}`, url, resolved.name, resolved));
+                }
+            }
+
+            const domVaultCount = domCollected.filter(d => Boolean(d.filePath)).length;
+            if (noteItems.length > domVaultCount) {
+                // Append any external DOM images not represented in metadataCache.embeds.
+                const extraExternal = domCollected.filter(d => !d.filePath).map(d => d.item);
+                const combined = [...noteItems, ...extraExternal];
+
+                const domTriggerIdx = domCollected.findIndex(d => d.isTrigger);
+                const triggerEntry = domTriggerIdx >= 0 ? domCollected[domTriggerIdx] : null;
+                const targetPath = clickedHeic?.file.path || triggerEntry?.filePath;
+
+                let initialIndex = 0;
+                if (targetPath) {
+                    // If the same file appears multiple times, match occurrence index among visible DOM items.
+                    let occurrence = 0;
+                    if (domTriggerIdx > 0) {
+                        for (let i = 0; i < domTriggerIdx; i++) {
+                            if (domCollected[i].filePath === targetPath) occurrence++;
+                        }
+                    }
+                    let seen = 0;
+                    let matched = -1;
+                    for (let i = 0; i < combined.length; i++) {
+                        if (combined[i].file?.path === targetPath) {
+                            matched = i;
+                            if (seen === occurrence) break;
+                            seen++;
+                        }
+                    }
+                    if (matched >= 0) {
+                        initialIndex = matched;
+                        if (clickedHeic?.entry) {
+                            combined[matched].url = clickedHeic.entry.url;
+                            combined[matched].fullUrl = clickedHeic.entry.fullUrl;
+                            combined[matched].thumbUrl = clickedHeic.entry.url;
+                            combined[matched].downscaled = clickedHeic.entry.downscaled;
+                        } else if (clickedHeic?.previewUrl && !combined[matched].url) {
+                            combined[matched].previewUrl = clickedHeic.previewUrl;
+                        }
+                    }
+                } else if (triggerEntry) {
+                    const extIdx = combined.indexOf(triggerEntry.item);
+                    if (extIdx >= 0) initialIndex = extIdx;
+                }
+
+                return { items: combined, initialIndex };
+            }
+        }
+
+        if (domCollected.length > 0) {
+            let initialIndex = domCollected.findIndex(d => d.isTrigger);
+            if (initialIndex < 0 && clickedHeic) {
+                initialIndex = domCollected.findIndex(d => d.filePath === clickedHeic.file.path);
+            }
+            return {
+                items: domCollected.map(d => d.item),
+                initialIndex: Math.max(0, initialIndex)
+            };
+        }
+
+        // Fallback: single-item gallery for the clicked image.
+        if (clickedHeic) {
+            return {
+                items: [this.buildHeicLightboxItem(clickedHeic.file, `single-${clickedHeic.file.path}`, clickedHeic.entry, clickedHeic.previewUrl)],
+                initialIndex: 0
+            };
+        }
+        if (this.isImageElement(triggerEl)) {
+            const url = triggerEl.currentSrc || triggerEl.src;
+            const file = this.resolveFileFromImg(triggerEl, sourcePath);
+            const name = file?.name || triggerEl.alt?.trim() || this.extractNameFromUrl(url);
+            return {
+                items: [this.buildStandardLightboxItem(`single-${url}`, url, name, file ?? undefined)],
+                initialIndex: 0
+            };
+        }
+        return { items: [], initialIndex: 0 };
+    }
+
+    private decodeHeicForLightbox(file: TFile, highPriority: boolean): Promise<DecodedEntry> {
+        const key = this.cacheKey(file);
+        const cached = this.cache.get(key);
+        if (cached) {
+            this.remember(key, cached);
+            return Promise.resolve(cached);
+        }
+
+        const active = this.activeJobs.get(key);
+        if (active) return active.promise;
+
+        const existing = this.pendingLightboxDecode.get(key);
+        if (existing) return existing;
+
+        const priority = highPriority ? -500 : 500;
+        const isCancelled = () => this.unloaded;
+
+        const task = (async (): Promise<DecodedEntry> => {
+            const buffer = await this.readBinaryPrefetched(file);
+            if (isCancelled()) throw new JobCancelledError();
+
+            const parsed = parseHeicForWebCodecs(buffer);
+            const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
+            const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
+            const webCodecsSupported = parsed !== null
+                && this.webCodecs.isAvailable()
+                && await this.webCodecs.isConfigSupported(parsed);
+            if (isCancelled()) throw new JobCancelledError();
+
+            const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
+
+            if (webCodecsSupported && useWebCodecsWorker) {
+                const hwRes = await this.webCodecsWorker.decode(buffer, INLINE_MAX_DIMENSION, isCancelled);
+                if (isCancelled()) {
+                    hwRes?.bitmap.close();
+                    throw new JobCancelledError();
+                }
+                if (hwRes) {
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = hwRes.width;
+                    canvas.height = hwRes.height;
+                    const ctx = get2DContext(canvas, hwRes.colorSpace);
+                    if (ctx) {
+                        ctx.drawImage(hwRes.bitmap, 0, 0);
+                        hwRes.bitmap.close();
+                        const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                        const entry: DecodedEntry = {
+                            url: URL.createObjectURL(blob),
+                            width: hwRes.width,
+                            height: hwRes.height,
+                            downscaled: hwRes.downscaled,
+                            hasAlpha: false,
+                            inlineBytes: estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height)
+                        };
+                        this.remember(key, entry);
+                        return entry;
+                    }
+                    hwRes.bitmap.close();
+                }
+            }
+
+            if (webCodecsSupported && parsed && !useWebCodecsWorker) {
+                const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, INLINE_MAX_DIMENSION);
+                const canvas = activeDocument.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = get2DContext(canvas, colorSpace);
+                if (ctx) {
+                    try {
+                        const hwOk = await this.webCodecs.decodeToCanvas(buffer, parsed, ctx, targetW, targetH, isCancelled);
+                        if (isCancelled()) throw new JobCancelledError();
+                        if (hwOk) {
+                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            const entry: DecodedEntry = {
+                                url: URL.createObjectURL(blob),
+                                width: targetW,
+                                height: targetH,
+                                downscaled,
+                                hasAlpha: false,
+                                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH)
+                            };
+                            this.remember(key, entry);
+                            return entry;
+                        }
+                    } catch (err) {
+                        if (err instanceof JobCancelledError) throw err;
+                    }
+                }
+            }
+
+            let info: InspectResult;
+            if (parsed && parsed.isGrid && parsed.rotationCCW === 0 && parsed.mirrorAxis === null) {
+                info = {
+                    width: parsed.rawWidth,
+                    height: parsed.rawHeight,
+                    hasAlpha: false,
+                    lumaBits: parsed.lumaBits,
+                    hasThumbnail: false,
+                    thumbW: 0,
+                    thumbH: 0,
+                    tiling: {
+                        numCols: parsed.cols,
+                        numRows: parsed.rows,
+                        tileW: parsed.tileWidth,
+                        tileH: parsed.tileHeight,
+                        imgW: parsed.rawWidth,
+                        imgH: parsed.rawHeight
+                    }
+                };
+            } else {
+                info = await this.pool.inspect(key, buffer, () => priority);
+                if (isCancelled()) throw new JobCancelledError();
+            }
+
+            const { targetW, targetH, downscaled } = computeTargetSize(info.width, info.height, INLINE_MAX_DIMENSION);
+            let blob: Blob;
+
+            if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
+                const canvas = activeDocument.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = get2DContext(canvas, colorSpace);
+                if (!ctx) throw new Error('no 2d canvas context');
+
+                await this.pool.decodeTiledParallel(
+                    key,
+                    buffer,
+                    info.tiling,
+                    info.hasAlpha,
+                    info.lumaBits,
+                    targetW,
+                    targetH,
+                    () => priority,
+                    isCancelled,
+                    slice => {
+                        ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                        slice.bitmap.close();
+                    },
+                    hdrTransfer,
+                    colorSpace
+                );
+                blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+            } else {
+                const out = await this.pool.decodeFull(
+                    key,
+                    buffer,
+                    INLINE_MAX_DIMENSION,
+                    info.hasAlpha,
+                    () => priority,
+                    isCancelled,
+                    hdrTransfer,
+                    colorSpace
+                );
+                if (out.kind === 'blob' && out.blob) {
+                    blob = out.blob;
+                } else {
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (!ctx) throw new Error('no 2d canvas context');
+                    this.drawOutputToCanvas(ctx, out, targetW, targetH);
+                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                }
+            }
+
+            const entry: DecodedEntry = {
+                url: URL.createObjectURL(blob),
+                width: targetW,
+                height: targetH,
+                downscaled,
+                hasAlpha: info.hasAlpha,
+                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH)
+            };
+            this.remember(key, entry);
+            return entry;
+        })();
+
+        this.pendingLightboxDecode.set(key, task);
+        void task.finally(() => {
+            if (this.pendingLightboxDecode.get(key) === task) {
+                this.pendingLightboxDecode.delete(key);
+            }
+        });
+        return task;
+    }
+
+    private async extractQuickHeicThumbDataUrl(file: TFile): Promise<string | null> {
+        const cached = this.cache.get(this.cacheKey(file));
+        if (cached) return cached.url;
+
+        const head = await this.readFileHeadDesktop(file);
+        if (!head) return null;
+        const exif = extractExifJpegThumbnail(head);
+        if (!exif || typeof createImageBitmap !== 'function') return null;
+
+        let bmp: ImageBitmap | null = null;
+        try {
+            bmp = await createImageBitmap(new Blob([exif.jpeg], { type: 'image/jpeg' }));
+            const size = 96;
+            const canvas = activeDocument.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+
+            const srcW = exif.displayWidth > 0 ? exif.displayWidth : bmp.width;
+            const srcH = exif.displayHeight > 0 ? exif.displayHeight : bmp.height;
+            const primaryPortrait = srcH > srcW;
+            const thumbPortrait = bmp.height > bmp.width;
+            const needsPrimaryRot = exif.rotationCCW !== 0 && primaryPortrait !== thumbPortrait;
+
+            const effW = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270) ? bmp.height : bmp.width;
+            const effH = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270) ? bmp.width : bmp.height;
+            const cover = Math.max(size / effW, size / effH);
+
+            ctx.save();
+            ctx.translate(size / 2, size / 2);
+            if (exif.mirrorAxis === 0) ctx.scale(1, -1);
+            else if (exif.mirrorAxis === 1) ctx.scale(-1, 1);
+            if (needsPrimaryRot) ctx.rotate((-exif.rotationCCW * Math.PI) / 180);
+            ctx.drawImage(bmp, (-bmp.width * cover) / 2, (-bmp.height * cover) / 2, bmp.width * cover, bmp.height * cover);
+            ctx.restore();
+
+            return canvas.toDataURL('image/jpeg', 0.72);
+        } catch {
+            return null;
+        } finally {
+            bmp?.close();
+        }
+    }
+
+    private openExternalFile(file: TFile) {
+        const appAny = this.app as unknown as { openWithDefaultApp?: (path: string) => void };
+        if (typeof appAny.openWithDefaultApp === 'function') {
+            appAny.openWithDefaultApp(file.path);
+            return;
+        }
+        const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+        const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+        if (fullPath && Platform.isDesktopApp) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports -- Electron shell fallback is desktop-only.
+                const electron = require('electron') as { shell?: { openPath: (p: string) => Promise<string> } };
+                void electron.shell?.openPath(fullPath);
+            } catch {
+                // Ignore.
+            }
+        }
+    }
+
+    private revealInFolder(file: TFile) {
+        const appAny = this.app as unknown as { showInFolder?: (path: string) => void };
+        if (typeof appAny.showInFolder === 'function') {
+            appAny.showInFolder(file.path);
+            return;
+        }
+        const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+        const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+        if (fullPath && Platform.isDesktopApp) {
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports -- Electron shell fallback is desktop-only.
+                const electron = require('electron') as { shell?: { showItemInFolder: (p: string) => void } };
+                electron.shell?.showItemInFolder(fullPath);
+            } catch {
+                // Ignore.
+            }
+        }
+    }
+
+    private createLightboxHost(): LightboxHost {
+        return {
+            settings: this.settings,
+            resolveHeicInline: async (file, highPriority) => {
+                const entry = await this.decodeHeicForLightbox(file, highPriority);
+                return {
+                    url: entry.url,
+                    fullUrl: entry.fullUrl,
+                    downscaled: entry.downscaled
+                };
+            },
+            resolveHeicFull: async file => {
+                const entry = await this.decodeHeicForLightbox(file, true);
+                if (!entry.downscaled) return entry.url;
+                return await this.decodeFullResolution(file, entry);
+            },
+            resolveHeicQuickThumb: file => this.extractQuickHeicThumbDataUrl(file),
+            openExternalFile: file => this.openExternalFile(file),
+            revealInFolder: file => this.revealInFolder(file)
+        };
+    }
+
+    private launchLightbox(items: LightboxItem[], initialIndex: number) {
+        if (items.length === 0) return;
+        this.activeLightbox?.close();
+        const lightbox = new ImageLightbox(items, initialIndex, this.createLightboxHost());
+        this.activeLightbox = lightbox;
+        lightbox.open();
+    }
+
+    private openLightboxForHeic(embed: HTMLElement, file: TFile, entry: DecodedEntry) {
+        const { items, initialIndex } = this.collectGalleryForTrigger(embed, { file, entry });
+        this.launchLightbox(items, initialIndex);
+    }
+
+    private openLightboxForHeicPreview(embed: HTMLElement, file: TFile, previewUrl?: string) {
+        const { items, initialIndex } = this.collectGalleryForTrigger(embed, { file, previewUrl });
+        this.launchLightbox(items, initialIndex);
+    }
+
+    private openLightboxForStandardImg(img: HTMLImageElement) {
+        const { items, initialIndex } = this.collectGalleryForTrigger(img);
+        this.launchLightbox(items, initialIndex);
+    }
+
+    private bindLightboxTrigger(el: HTMLElement, onOpen: () => void | Promise<void>) {
+        let downX = 0, downY = 0, downTime = 0;
+        el.addEventListener('pointerdown', event => {
+            if (event.button !== 0 && event.pointerType === 'mouse') return;
+            downX = event.clientX;
+            downY = event.clientY;
+            downTime = Date.now();
+        }, { capture: true });
+        el.addEventListener('pointerup', event => {
+            if (event.button !== 0 && event.pointerType === 'mouse') return;
+            const moved = Math.hypot(event.clientX - downX, event.clientY - downY) > 10;
+            const quick = Date.now() - downTime < 500;
+            if (moved || !quick) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            void onOpen();
+        }, { capture: true });
+        el.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+        }, { capture: true });
+    }
+
+    private showCachedImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string) {
+        const img = embed.createEl('img', { cls: 'heic-own heic-image', attr: { alt: src, decoding: 'async' } });
+        img.src = entry.url;
+
+        this.applySize(embed, img);
+
+        setInvert(img, this.settings.invertColors);
+        setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+
+        this.bindLightboxTrigger(img, () => this.openLightboxForHeic(embed, file, entry));
+
+        img.addEventListener('error', () => {
+            const msg = embed.createEl('div', {
+                text: `Couldn't display ${src}.`,
+                cls: 'heic-own heic-placeholder heic-error'
+            });
+            stylePlaceholder(msg, true);
+            img.replaceWith(msg);
+        });
+    }
+
+    private refreshRenderedImages() {
+        activeDocument.querySelectorAll('.heic-image').forEach(el => {
+            if (el.instanceOf(HTMLElement)) setInvert(el, this.settings.invertColors);
+            const embed = el.closest('.internal-embed');
+            if (embed && embed.instanceOf(HTMLElement)) {
+                setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+            }
+        });
+    }
+}

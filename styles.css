@@ -1,0 +1,540 @@
+/* FlashView HEIC — Embed & Fullscreen Lightbox Styles */
+
+/* ---- Inline HEIC Embeds -------------------------------------------------- */
+
+.heic-bg {
+    background: var(--heic-bg, transparent) !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+.heic-hidden {
+    display: none !important;
+}
+
+.heic-placeholder-box {
+    padding: 1.5em;
+    min-height: var(--heic-min-h, 200px);
+    width: var(--heic-w, 100%);
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    box-sizing: border-box;
+    border-radius: var(--radius-m);
+    color: var(--text-muted);
+    border: 1px dashed var(--background-modifier-border);
+}
+
+.heic-placeholder-box.heic-placeholder-error {
+    color: var(--text-error);
+    border: 1px solid var(--text-error);
+}
+
+.heic-image {
+    width: var(--heic-img-w, auto);
+    height: var(--heic-img-h, auto);
+    max-width: 100%;
+    border-radius: var(--radius-m);
+    cursor: zoom-in;
+}
+
+.heic-canvas {
+    display: block;
+    aspect-ratio: var(--heic-aspect, auto);
+}
+
+body.heic-all-images-enabled .markdown-preview-view img:not(.emoji):not(.heic-image),
+body.heic-all-images-enabled .markdown-source-view .cm-content img:not(.emoji):not(.heic-image),
+body.heic-all-images-enabled .internal-embed.image-embed img:not(.heic-image) {
+    cursor: zoom-in;
+}
+
+/* ---- Fullscreen Lightbox Root ------------------------------------------- */
+
+dialog.heic-lightbox,
+.heic-lightbox {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100dvh !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    z-index: 2147483647 !important;
+    outline: none !important;
+    overflow: hidden;
+    display: flex !important;
+    flex-direction: column !important;
+    user-select: none;
+    background: var(--heic-lightbox-bg, var(--background-primary));
+}
+
+dialog.heic-lightbox::backdrop {
+    background: var(--background-primary) !important;
+}
+
+/* Hide Obsidian's mobile top bar, floating search pill, and '+' FAB while lightbox is open
+   without resetting scroll position (visibility: hidden preserves layout). */
+body.heic-lightbox-open > :not(.heic-lightbox) {
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+/* ---- Lightbox Top Bar --------------------------------------------------- */
+
+.heic-lightbox-topbar {
+    position: relative;
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 12px;
+    padding: calc(env(safe-area-inset-top, 0px) + 10px) 14px 6px 16px;
+    z-index: 3;
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
+    transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 160ms ease;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-topbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 12px) 12px 6px 12px;
+}
+
+.heic-lightbox-topbar.is-floating {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 4;
+    transform: translateY(-100%);
+    opacity: 0;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--background-primary) 78%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.heic-lightbox-topbar.is-floating.is-peeking {
+    transform: translateY(0);
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-floating {
+    background: rgba(0, 0, 0, 0.68);
+}
+
+.heic-lightbox.heic-bg-light .heic-lightbox-topbar.is-floating {
+    background: rgba(255, 255, 255, 0.82);
+}
+
+.heic-lightbox-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.heic-lightbox-filename {
+    color: var(--text-normal);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.heic-lightbox-counter {
+    color: var(--text-muted);
+    font-size: 13px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.heic-lightbox-counter.is-hidden {
+    display: none;
+}
+
+.heic-lightbox-status-reset {
+    display: inline-flex;
+    align-items: center;
+    border: none;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background-color: var(--background-modifier-hover);
+    color: var(--text-normal);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    height: auto;
+}
+
+.heic-lightbox-status-reset.is-hidden {
+    display: none;
+}
+
+.heic-lightbox-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+    width: auto;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-controls {
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+}
+
+/* ---- Lightbox Buttons & Navigation -------------------------------------- */
+
+.heic-lightbox-button {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    border: none;
+    padding: 0;
+    background-color: var(--background-modifier-hover);
+    color: var(--text-normal);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, transform 120ms ease, opacity 140ms ease;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+.heic-lightbox-button.is-hidden {
+    display: none;
+}
+
+.heic-lightbox-button:hover {
+    background-color: var(--background-modifier-active-hover, var(--background-modifier-hover)) !important;
+    transform: scale(1.06);
+}
+
+.heic-lightbox-button:active {
+    transform: scale(0.95);
+}
+
+.heic-lightbox-button.is-active {
+    box-shadow: 0 0 0 2px var(--interactive-accent);
+}
+
+.heic-lightbox-restore-ui {
+    position: absolute;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    right: 14px;
+    width: 34px;
+    height: 34px;
+    z-index: 5;
+    opacity: 0.34;
+    transition: opacity 150ms ease, transform 120ms ease;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-restore-ui {
+    top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 12px);
+}
+
+.heic-lightbox-restore-ui:hover {
+    opacity: 0.96;
+}
+
+.heic-lightbox-nav {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: none;
+    padding: 0;
+    background-color: var(--background-modifier-hover);
+    color: var(--text-normal);
+    opacity: 0.6;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 3;
+    transition: opacity 160ms ease, background-color 140ms ease, transform 120ms ease;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+.heic-lightbox-nav-left {
+    left: 14px;
+}
+
+.heic-lightbox-nav-right {
+    right: 14px;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-nav {
+    width: 40px;
+    height: 40px;
+    opacity: 0.82;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-nav-left {
+    left: 10px;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-nav-right {
+    right: 10px;
+}
+
+.heic-lightbox-nav:hover:not(:disabled) {
+    opacity: 1 !important;
+    transform: translateY(-50%) scale(1.07);
+}
+
+.heic-lightbox-nav:active:not(:disabled) {
+    transform: translateY(-50%) scale(0.95);
+}
+
+.heic-lightbox-nav:disabled {
+    opacity: 0.22 !important;
+    cursor: default !important;
+    pointer-events: none !important;
+}
+
+/* ---- Lightbox Stage & Image --------------------------------------------- */
+
+.heic-lightbox-stage {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 14px;
+    box-sizing: border-box;
+    overflow: hidden;
+    cursor: grab;
+    touch-action: none;
+}
+
+.heic-lightbox-stage.is-grabbing {
+    cursor: grabbing;
+}
+
+.heic-lightbox-image {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    transform-origin: center center;
+    user-select: none;
+    cursor: inherit;
+    will-change: transform;
+}
+
+.heic-lightbox-image.is-invisible {
+    visibility: hidden;
+}
+
+/* ---- Loader & Toast Overlays -------------------------------------------- */
+
+.heic-lightbox-loader {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 16px 22px;
+    border-radius: 12px;
+    background-color: var(--background-secondary);
+    color: var(--text-normal);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+    pointer-events: none;
+    z-index: 2;
+}
+
+.heic-lightbox-loader.is-visible {
+    display: flex;
+}
+
+.heic-lightbox-loader-text {
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+@keyframes heic-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+.heic-lightbox-spinner-ring {
+    width: 28px;
+    height: 28px;
+    border: 3px solid var(--background-modifier-border);
+    border-top-color: var(--interactive-accent);
+    border-radius: 50%;
+    animation: heic-spin 0.8s linear infinite;
+}
+
+.heic-lightbox-toast {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 8px 16px;
+    border-radius: 999px;
+    background-color: rgba(20, 20, 20, 0.78);
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0.2px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 160ms ease;
+    z-index: 5;
+    backdrop-filter: blur(8px);
+}
+
+.heic-lightbox-toast.is-visible {
+    opacity: 1;
+}
+
+/* ---- Bottom Filmstrip Dock ---------------------------------------------- */
+
+.heic-lightbox-dock {
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
+    display: flex;
+    justify-content: center;
+    padding: 6px 14px calc(max(var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 10px);
+    z-index: 3;
+}
+
+.heic-lightbox-dock.is-hidden {
+    display: none;
+}
+
+.heic-lightbox-filmstrip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: min(94vw, 820px);
+    padding: 6px 8px;
+    border-radius: 12px;
+    background-color: rgba(20, 20, 20, 0.68);
+    backdrop-filter: blur(8px);
+    overflow-x: auto;
+    overflow-y: hidden;
+}
+
+.heic-lightbox-filmstrip::-webkit-scrollbar {
+    height: 4px;
+}
+
+.heic-lightbox-filmstrip::-webkit-scrollbar-thumb {
+    background: var(--background-modifier-border-hover, rgba(128, 128, 128, 0.4));
+    border-radius: 2px;
+}
+
+.heic-lightbox-thumb {
+    width: 48px;
+    height: 48px;
+    padding: 0;
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-color: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0.68;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #cccccc;
+    font-size: 10px;
+    font-weight: 600;
+    transition: transform 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.heic-lightbox-thumb:hover {
+    opacity: 1 !important;
+    transform: translateY(-2px);
+}
+
+.heic-lightbox-thumb.is-active {
+    opacity: 1 !important;
+    border-color: var(--interactive-accent) !important;
+    box-shadow: 0 0 0 1px var(--interactive-accent);
+}
+
+.heic-lightbox-thumb-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    pointer-events: none;
+}
+
+/* ---- Lightbox Theme Overrides (Black / White Background) ---------------- */
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-button,
+.heic-lightbox.heic-bg-dark .heic-lightbox-nav,
+.heic-lightbox.heic-bg-dark .heic-lightbox-status-reset {
+    background-color: rgba(255, 255, 255, 0.16) !important;
+    color: #f5f5f5 !important;
+}
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-button:hover,
+.heic-lightbox.heic-bg-dark .heic-lightbox-nav:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.28) !important;
+}
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-filename {
+    color: #f5f5f5 !important;
+}
+
+.heic-lightbox.heic-bg-dark .heic-lightbox-counter {
+    color: rgba(255, 255, 255, 0.68) !important;
+}
+
+.heic-lightbox.heic-bg-light .heic-lightbox-button,
+.heic-lightbox.heic-bg-light .heic-lightbox-nav,
+.heic-lightbox.heic-bg-light .heic-lightbox-status-reset {
+    background-color: rgba(0, 0, 0, 0.09) !important;
+    color: #1a1a1a !important;
+}
+
+.heic-lightbox.heic-bg-light .heic-lightbox-button:hover,
+.heic-lightbox.heic-bg-light .heic-lightbox-nav:hover:not(:disabled) {
+    background-color: rgba(0, 0, 0, 0.17) !important;
+}
+
+.heic-lightbox.heic-bg-light .heic-lightbox-filename {
+    color: #1a1a1a !important;
+}
+
+.heic-lightbox.heic-bg-light .heic-lightbox-counter {
+    color: rgba(0, 0, 0, 0.58) !important;
+}
