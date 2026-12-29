@@ -40,6 +40,12 @@ describe('batch commit safety (external modify / format rollback)', () => {
         failBackup?: boolean;
         /** The first recovery backup succeeds, later ones fail. */
         failBackupAfterFirst?: boolean;
+        /** adapter.remove always fails, so cleanup cannot delete backups. */
+        failRemove?: boolean;
+        /** Simulate an external write to pic.png while the original backup is created. */
+        externalDuringBackup?: ArrayBuffer;
+        /** Simulate an external write to pic.png while the current-bytes backup is created. */
+        externalDuringCurrentBackup?: ArrayBuffer;
     }
 
     function makeCommitApp(options: CommitOptions = {}) {
@@ -49,17 +55,27 @@ describe('batch commit safety (external modify / format rollback)', () => {
         const renames: Array<{ from: string; to: string }> = [];
         const backups: string[] = [];
         const removals: string[] = [];
+        const dirs = new Set<string>();
+        const mkdirs: string[] = [];
         let sameFailed = false;
         const app = {
             vault: {
                 adapter: {
+                    exists: async (path: string) => dirs.has(path) || files.has(path),
+                    mkdir: async (path: string) => {
+                        mkdirs.push(path);
+                        dirs.add(path);
+                    },
                     remove: async (path: string) => {
+                        if (options.failRemove) throw new Error('remove failed');
                         removals.push(path);
                         files.delete(path);
                         content.delete(path);
                     }
                 },
                 createBinary: async (path: string, data: ArrayBuffer) => {
+                    const parent = path.slice(0, path.lastIndexOf('/'));
+                    if (parent && !dirs.has(parent)) throw new Error('parent folder missing');
                     if (options.failBackup || (options.failBackupAfterFirst && backups.length >= 1)) {
                         throw new Error('backup failed');
                     }
@@ -67,6 +83,14 @@ describe('batch commit safety (external modify / format rollback)', () => {
                     files.set(path, created);
                     content.set(path, data.slice(0));
                     backups.push(path);
+                    // An external editor / sync plugin writes to the file while
+                    // the awaited backup write is in flight.
+                    if (options.externalDuringBackup && path.endsWith('.original.bak')) {
+                        content.set('pic.png', options.externalDuringBackup.slice(0));
+                    }
+                    if (options.externalDuringCurrentBackup && path.endsWith('.current.bak')) {
+                        content.set('pic.png', options.externalDuringCurrentBackup.slice(0));
+                    }
                     return created;
                 },
                 readBinary: async (file: TFile) => {
@@ -111,7 +135,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
                 }
             }
         };
-        return { app: app as unknown as App, files, content, writes, renames, backups, removals };
+        return { app: app as unknown as App, files, content, writes, renames, backups, removals, mkdirs };
     }
 
     it('overwrites in place only when the file is unchanged since it was read', async () => {
@@ -245,6 +269,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
         okApp.content.set(okFile.path, bytes(1, 2, 3, 4));
         expect(await commitProcessedImage(okApp.app, okFile, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' })).toBe('ok');
         expect(okApp.backups).toHaveLength(1);
+        expect(okApp.mkdirs).toEqual(['.flashview-backups']);
         expect(okApp.removals).toEqual(okApp.backups);
         expect(okApp.files.has(okApp.backups[0])).toBe(false);
 
@@ -287,6 +312,73 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(res).toBe('rollback-failed');
         expect(reported).toContain(backups[0]);
         expect(Array.from(new Uint8Array(content.get(backups[0])!))).toEqual([1, 2, 3, 4]);
+    });
+
+    it('stops when the file changes while the original backup is being created', async () => {
+        const { app, files, content, writes, backups, removals } = makeCommitApp({ externalDuringBackup: bytes(7, 7, 7, 7) });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' });
+        expect(res).toBe('skipped');
+        expect(writes).toEqual([]);
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([7, 7, 7, 7]);
+        expect(backups).toEqual([expect.stringContaining('.original.bak')]);
+        expect(removals).toEqual(backups);
+    });
+
+    it('stops a format change when the file changes while the backup is being created', async () => {
+        const { app, files, content, writes, renames, backups, removals } = makeCommitApp({ externalDuringBackup: bytes(7, 7, 7, 7) });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(0x52, 0x49, 0x46, 0x46), newExt: 'webp' });
+        expect(res).toBe('skipped');
+        expect(writes).toEqual([]);
+        expect(renames).toEqual([]);
+        expect(file.path).toBe('pic.png');
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([7, 7, 7, 7]);
+        expect(removals).toEqual(backups);
+    });
+
+    it('reports a backup that cannot be cleaned up after a successful write', async () => {
+        const { app, files, content, backups } = makeCommitApp({ failRemove: true });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const reported: string[] = [];
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' }, path => reported.push(path));
+        expect(res).toBe('ok');
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([5, 6, 7]);
+        expect(reported).toEqual(backups);
+        expect(files.has(backups[0])).toBe(true);
+    });
+
+    it('keeps both backups and does not restore when the file changes while current bytes are preserved', async () => {
+        const { app, files, content, writes, backups } = makeCommitApp({
+            failSameFirst: true,
+            corruptOnFail: true,
+            externalDuringCurrentBackup: bytes(8, 8, 8, 8)
+        });
+        const file = makeFile('pic.png');
+        files.set(file.path, file);
+        content.set(file.path, bytes(1, 2, 3, 4));
+
+        const reported: string[] = [];
+        const res = await commitProcessedImage(app, file, bytes(1, 2, 3, 4), { bytes: bytes(5, 6, 7), newExt: 'png' }, path => reported.push(path));
+        expect(res).toBe('rollback-failed');
+        expect(writes).toEqual(['pic.png']);
+        expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([8, 8, 8, 8]);
+        expect(backups).toHaveLength(2);
+        expect(backups[0]).toContain('.original.bak');
+        expect(backups[1]).toContain('.current.bak');
+        expect(reported.sort()).toEqual([...backups].sort());
+        for (const path of backups) expect(files.has(path)).toBe(true);
+        expect(Array.from(new Uint8Array(content.get(backups[0])!))).toEqual([1, 2, 3, 4]);
+        expect(Array.from(new Uint8Array(content.get(backups[1])!))).toEqual([9, 9, 9, 9]);
     });
 
     it('invalidates the link index when a markdown note changes and restores it only after resolving', async () => {
