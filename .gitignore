@@ -12,6 +12,6 @@ Thumbs.db
 data.json
 
 # Build outputs (published via GitHub Releases)
-main.js
-libheif.wasm
+/main.js
+/libheif.wasm
 *.js.map
