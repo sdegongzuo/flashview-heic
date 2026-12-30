@@ -1932,11 +1932,43 @@ export class WebCodecsHeicDecoder {
     private waiters: Array<() => void> = [];
     private readonly maxConcurrent: number;
     private glCompositor = new WebGLTileCompositor();
-    private copyToBroken = false;
+    private copyToFailures = new Map<string, number>();
+    private static readonly MAX_COPY_TO_FAILURES = 2;
     private rgbaBufferPool: Uint8Array[] = [];
 
     constructor(maxConcurrent = 3) {
         this.maxConcurrent = Math.max(1, maxConcurrent);
+    }
+
+    private isCopyToDisabled(codec: string, format?: string | null): boolean {
+        if ((this.copyToFailures.get('*') ?? 0) >= WebCodecsHeicDecoder.MAX_COPY_TO_FAILURES) {
+            return true;
+        }
+        if ((this.copyToFailures.get(codec) ?? 0) >= WebCodecsHeicDecoder.MAX_COPY_TO_FAILURES) {
+            return true;
+        }
+        if (format) {
+            const key = `${codec}|${format}`;
+            if ((this.copyToFailures.get(key) ?? 0) >= WebCodecsHeicDecoder.MAX_COPY_TO_FAILURES) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private recordCopyToFailure(codec: string, format?: string | null, permanent = false): void {
+        const key = permanent ? '*' : (format ? `${codec}|${format}` : codec);
+        const next = permanent
+            ? WebCodecsHeicDecoder.MAX_COPY_TO_FAILURES
+            : (this.copyToFailures.get(key) ?? 0) + 1;
+        this.copyToFailures.set(key, next);
+    }
+
+    private resetCopyToFailure(codec: string, format?: string | null): void {
+        if (format) {
+            this.copyToFailures.delete(`${codec}|${format}`);
+        }
+        this.copyToFailures.delete(codec);
     }
 
     isAvailable(): boolean {
@@ -1947,6 +1979,7 @@ export class WebCodecsHeicDecoder {
         this.waiters = [];
         this.activeCount = 0;
         this.rgbaBufferPool = [];
+        this.copyToFailures.clear();
         this.glCompositor.dispose();
     }
 
@@ -2082,8 +2115,8 @@ export class WebCodecsHeicDecoder {
             targetH
         );
 
+        let pendingThumbFrame: WebCodecsVideoFrame | null = null;
         try {
-            let pendingThumbFrame: WebCodecsVideoFrame | null = null;
             decoder = new ctors.VideoDecoder({
                 output: (frame: WebCodecsVideoFrame) => {
                     if (!drawn && !isCancelled()) {
@@ -2150,6 +2183,14 @@ export class WebCodecsHeicDecoder {
         } catch {
             return false;
         } finally {
+            if (pendingThumbFrame) {
+                try {
+                    (pendingThumbFrame as WebCodecsVideoFrame).close();
+                } catch {
+                    // Ignore.
+                }
+                pendingThumbFrame = null;
+            }
             ctx.restore();
             if (decoder && decoder.state !== 'closed') {
                 try {
@@ -2220,7 +2261,11 @@ export class WebCodecsHeicDecoder {
         }
 
         try {
-            if (parsed.hdrTransfer === 'none' && !this.copyToBroken) {
+            if (
+                parsed.lumaBits === 8 &&
+                parsed.hdrTransfer === 'none' &&
+                !this.isCopyToDisabled(supportedCodec)
+            ) {
                 const glTarget = this.glCompositor.createTarget(targetW, targetH);
                 if (glTarget) {
                     try {
@@ -2293,7 +2338,11 @@ export class WebCodecsHeicDecoder {
 
         try {
             // Primary path (8-bit SDR): VideoFrame.copyTo(RGBA) -> pooled Uint8Array -> WebGL2 texSubImage2D.
-            if (parsed.hdrTransfer === 'none' && !this.copyToBroken) {
+            if (
+                parsed.lumaBits === 8 &&
+                parsed.hdrTransfer === 'none' &&
+                !this.isCopyToDisabled(supportedCodec)
+            ) {
                 const glTarget = this.glCompositor.createTarget(targetW, targetH);
                 if (glTarget) {
                     try {
@@ -2387,7 +2436,7 @@ export class WebCodecsHeicDecoder {
                         return;
                     }
                     if (typeof frame.copyTo !== 'function' || typeof frame.allocationSize !== 'function') {
-                        this.copyToBroken = true;
+                        this.recordCopyToFailure(supportedCodec, frame.format, true);
                         glFailed = true;
                         try { frame.close(); } catch { /* ignore */ }
                         notifyCopyDone();
@@ -2407,6 +2456,12 @@ export class WebCodecsHeicDecoder {
                     }
 
                     const fmt = frame.format;
+                    if (this.isCopyToDisabled(supportedCodec, fmt)) {
+                        glFailed = true;
+                        try { frame.close(); } catch { /* ignore */ }
+                        notifyCopyDone();
+                        return;
+                    }
                     const directRgba = fmt === 'RGBA' || fmt === 'RGBX';
                     const copyOpts = directRgba ? undefined : { format: 'RGBA' };
                     const texW = frame.codedWidth > 0 ? frame.codedWidth : parsed.tileWidth;
@@ -2418,14 +2473,14 @@ export class WebCodecsHeicDecoder {
                     try {
                         needed = frame.allocationSize(copyOpts);
                     } catch {
-                        this.copyToBroken = true;
+                        this.recordCopyToFailure(supportedCodec, fmt);
                         glFailed = true;
                         try { frame.close(); } catch { /* ignore */ }
                         notifyCopyDone();
                         return;
                     }
                     if (!needed || needed < texW * texH * 4) {
-                        this.copyToBroken = true;
+                        this.recordCopyToFailure(supportedCodec, fmt);
                         glFailed = true;
                         try { frame.close(); } catch { /* ignore */ }
                         notifyCopyDone();
@@ -2476,6 +2531,7 @@ export class WebCodecsHeicDecoder {
                                 glFailed = true;
                                 return;
                             }
+                            this.resetCopyToFailure(supportedCodec, fmt);
                             decodedFrames++;
                             if (!firstFrameFired) {
                                 firstFrameFired = true;
@@ -2489,7 +2545,7 @@ export class WebCodecsHeicDecoder {
                         try { frame.close(); } catch { /* ignore */ }
                         activeCopies = Math.max(0, activeCopies - 1);
                         this.releaseRgbaBuffer(pooledBuf);
-                        this.copyToBroken = true;
+                        this.recordCopyToFailure(supportedCodec, fmt);
                         glFailed = true;
                         notifyCopyDone();
                     });
