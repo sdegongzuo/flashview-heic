@@ -577,7 +577,7 @@ export class ImageLibraryView extends ItemView {
                             else this.enqueueThumb(file, box, token);
                         }
                     } else {
-                        if (box.querySelector('img')) unloadedBoxes.add(box);
+                        if (!pending.has(box)) unloadedBoxes.add(box);
                         farBoxes.add(box);
                         box.querySelectorAll('img').forEach(img => {
                             img.removeAttribute('src');

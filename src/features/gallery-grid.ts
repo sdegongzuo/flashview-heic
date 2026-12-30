@@ -249,7 +249,7 @@ export class GalleryGridOverlay {
                                 else this.enqueueThumb(data.item, data.imgBox, token);
                             }
                         } else {
-                            if (data.imgBox.querySelector('img')) unloadedTiles.add(entry.target);
+                            if (!pendingTiles.has(entry.target)) unloadedTiles.add(entry.target);
                             farBoxes.add(data.imgBox);
                             data.imgBox.querySelectorAll('img').forEach(img => {
                                 img.removeAttribute('src');
