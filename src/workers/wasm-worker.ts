@@ -804,48 +804,57 @@ async function rgbaToOutput(
     const OffscreenCtor = getOffscreenCanvasCtor();
     if (typeof OffscreenCtor !== 'undefined' && typeof ImageData !== 'undefined') {
         const srcCanvas = new OffscreenCtor(srcW, srcH);
-        const srcCtx = srcCanvas.getContext('2d');
-        if (srcCtx) {
-            srcCtx.putImageData(new ImageData(rgba, srcW, srcH), 0, 0);
-            let outCanvas: OffscreenCanvasLike = srcCanvas;
-            if (downscaled) {
-                outCanvas = new OffscreenCtor(targetW, targetH);
-                const outCtx = outCanvas.getContext('2d');
-                if (outCtx) {
-                    outCtx.imageSmoothingEnabled = true;
-                    outCtx.imageSmoothingQuality = 'medium';
-                    outCtx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+        let outCanvas: OffscreenCanvasLike = srcCanvas;
+        try {
+            const srcCtx = srcCanvas.getContext('2d');
+            if (srcCtx) {
+                srcCtx.putImageData(new ImageData(rgba, srcW, srcH), 0, 0);
+                if (downscaled) {
+                    outCanvas = new OffscreenCtor(targetW, targetH);
+                    const outCtx = outCanvas.getContext('2d');
+                    if (outCtx) {
+                        outCtx.imageSmoothingEnabled = true;
+                        outCtx.imageSmoothingQuality = 'medium';
+                        outCtx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+                    }
+                }
+
+                if (typeof outCanvas.transferToImageBitmap === 'function') {
+                    try {
+                        const bitmap = outCanvas.transferToImageBitmap();
+                        return { kind: 'bitmap', bitmap, width: targetW, height: targetH, downscaled };
+                    } catch {
+                        // Fall through to blob.
+                    }
+                }
+
+                if (typeof outCanvas.convertToBlob === 'function') {
+                    const mime = hasAlpha ? 'image/webp' : 'image/jpeg';
+                    const quality = hasAlpha ? 0.88 : 0.89;
+                    try {
+                        const blob = await outCanvas.convertToBlob({ type: mime, quality });
+                        if (blob && blob.size > 0) {
+                            return { kind: 'blob', blob, width: targetW, height: targetH, downscaled };
+                        }
+                    } catch {
+                        // Fall through to PNG.
+                    }
+                    try {
+                        const png = await outCanvas.convertToBlob({ type: 'image/png' });
+                        if (png && png.size > 0) {
+                            return { kind: 'blob', blob: png, width: targetW, height: targetH, downscaled };
+                        }
+                    } catch {
+                        // Fall through to raw RGBA.
+                    }
                 }
             }
-
-            if (typeof outCanvas.transferToImageBitmap === 'function') {
-                try {
-                    const bitmap = outCanvas.transferToImageBitmap();
-                    return { kind: 'bitmap', bitmap, width: targetW, height: targetH, downscaled };
-                } catch {
-                    // Fall through to blob.
-                }
-            }
-
-            if (typeof outCanvas.convertToBlob === 'function') {
-                const mime = hasAlpha ? 'image/webp' : 'image/jpeg';
-                const quality = hasAlpha ? 0.88 : 0.89;
-                try {
-                    const blob = await outCanvas.convertToBlob({ type: mime, quality });
-                    if (blob && blob.size > 0) {
-                        return { kind: 'blob', blob, width: targetW, height: targetH, downscaled };
-                    }
-                } catch {
-                    // Fall through to PNG.
-                }
-                try {
-                    const png = await outCanvas.convertToBlob({ type: 'image/png' });
-                    if (png && png.size > 0) {
-                        return { kind: 'blob', blob: png, width: targetW, height: targetH, downscaled };
-                    }
-                } catch {
-                    // Fall through to raw RGBA.
-                }
+        } finally {
+            srcCanvas.width = 0;
+            srcCanvas.height = 0;
+            if (outCanvas !== srcCanvas) {
+                outCanvas.width = 0;
+                outCanvas.height = 0;
             }
         }
     }
@@ -1100,103 +1109,114 @@ async function handleDecodeTileSlice(
     const scaleY = targetH / imgH;
 
     const sliceCanvas = new OffscreenCtor(targetW, sliceH);
-    const sliceCtx = getOffscreen2D(sliceCanvas, req.colorSpace);
-    if (!sliceCtx) throw new Error('no 2d context for slice canvas');
-    sliceCtx.imageSmoothingEnabled = true;
-    sliceCtx.imageSmoothingQuality = 'medium';
+    try {
+        const sliceCtx = getOffscreen2D(sliceCanvas, req.colorSpace);
+        if (!sliceCtx) throw new Error('no 2d context for slice canvas');
+        sliceCtx.imageSmoothingEnabled = true;
+        sliceCtx.imageSmoothingQuality = 'medium';
 
-    if (
-        !reusableTileCanvas ||
-        reusableTileCanvas.width < tileW ||
-        reusableTileCanvas.height < tileH ||
-        reusableTileColorSpace !== req.colorSpace
-    ) {
-        const nextW = Math.max(reusableTileCanvas?.width ?? 0, tileW);
-        const nextH = Math.max(reusableTileCanvas?.height ?? 0, tileH);
-        reusableTileCanvas = new OffscreenCtor(nextW, nextH);
-        reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
-        reusableTileColorSpace = req.colorSpace;
-    }
-    if (!reusableTileCtx) throw new Error('no 2d context for tile canvas');
-
-    for (let ty = rowStart; ty < rowEnd; ty++) {
-        if (cancelledIds.has(req.id)) {
-            cancelledIds.delete(req.id);
-            (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
-            return;
+        if (
+            !reusableTileCanvas ||
+            reusableTileCanvas.width < tileW ||
+            reusableTileCanvas.height < tileH ||
+            reusableTileColorSpace !== req.colorSpace
+        ) {
+            const nextW = Math.max(reusableTileCanvas?.width ?? 0, tileW);
+            const nextH = Math.max(reusableTileCanvas?.height ?? 0, tileH);
+            if (reusableTileCanvas) {
+                reusableTileCanvas.width = 0;
+                reusableTileCanvas.height = 0;
+            }
+            reusableTileCanvas = new OffscreenCtor(nextW, nextH);
+            reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
+            reusableTileColorSpace = req.colorSpace;
         }
-        const srcY0 = ty * tileH;
-        const validH = Math.min(tileH, imgH - srcY0);
-        if (validH <= 0) continue;
+        if (!reusableTileCtx) throw new Error('no 2d context for tile canvas');
 
-        const dy0 = Math.floor(srcY0 * scaleY - dstY);
-        const dy1 = Math.ceil((srcY0 + validH) * scaleY - dstY);
-        const dh = Math.max(1, dy1 - dy0);
-
-        for (let tx = 0; tx < numCols; tx++) {
+        for (let ty = rowStart; ty < rowEnd; ty++) {
             if (cancelledIds.has(req.id)) {
                 cancelledIds.delete(req.id);
                 (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
                 return;
             }
-            const srcX0 = tx * tileW;
-            const validW = Math.min(tileW, imgW - srcX0);
-            if (validW <= 0) continue;
+            const srcY0 = ty * tileH;
+            const validH = Math.min(tileH, imgH - srcY0);
+            if (validH <= 0) continue;
 
-            m._heif_image_handle_decode_image_tile(
-                s.errPtr,
-                hPtr,
-                s.imgOutPtr,
-                HEIF_COLORSPACE_RGB,
-                HEIF_CHROMA_INTERLEAVED_RGBA,
-                0,
-                tx,
-                ty
-            );
-            if (m.HEAP32[s.errPtr >> 2] !== 0) {
-                throw new Error(`tile (${tx},${ty}) decode failed`);
-            }
-            const imgPtr = m.HEAPU32[s.imgOutPtr >> 2];
-            if (!imgPtr) throw new Error(`tile (${tx},${ty}) returned null image`);
+            const dy0 = Math.floor(srcY0 * scaleY - dstY);
+            const dy1 = Math.ceil((srcY0 + validH) * scaleY - dstY);
+            const dh = Math.max(1, dy1 - dy0);
 
-            try {
-                const { rgba, width: tw, height: th } = readPlaneRgba(m, imgPtr, true);
-                applyHdrToneMapInPlace(rgba, req.hdrTransfer);
-                if (
-                    reusableTileCanvas.width < tw ||
-                    reusableTileCanvas.height < th ||
-                    reusableTileColorSpace !== req.colorSpace
-                ) {
-                    const nextW = Math.max(reusableTileCanvas.width, tw);
-                    const nextH = Math.max(reusableTileCanvas.height, th);
-                    reusableTileCanvas = new OffscreenCtor(nextW, nextH);
-                    reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
-                    reusableTileColorSpace = req.colorSpace;
-                    if (!reusableTileCtx) throw new Error('no 2d context for resized tile canvas');
+            for (let tx = 0; tx < numCols; tx++) {
+                if (cancelledIds.has(req.id)) {
+                    cancelledIds.delete(req.id);
+                    (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+                    return;
                 }
-                reusableTileCtx.putImageData(new ImageData(rgba, tw, th), 0, 0);
+                const srcX0 = tx * tileW;
+                const validW = Math.min(tileW, imgW - srcX0);
+                if (validW <= 0) continue;
 
-                const drawW = Math.min(validW, tw);
-                const drawH = Math.min(validH, th);
-                const dx0 = Math.floor(srcX0 * scaleX);
-                const dx1 = Math.ceil((srcX0 + validW) * scaleX);
-                const dw = Math.max(1, dx1 - dx0);
+                m._heif_image_handle_decode_image_tile(
+                    s.errPtr,
+                    hPtr,
+                    s.imgOutPtr,
+                    HEIF_COLORSPACE_RGB,
+                    HEIF_CHROMA_INTERLEAVED_RGBA,
+                    0,
+                    tx,
+                    ty
+                );
+                if (m.HEAP32[s.errPtr >> 2] !== 0) {
+                    throw new Error(`tile (${tx},${ty}) decode failed`);
+                }
+                const imgPtr = m.HEAPU32[s.imgOutPtr >> 2];
+                if (!imgPtr) throw new Error(`tile (${tx},${ty}) returned null image`);
 
-                sliceCtx.drawImage(reusableTileCanvas, 0, 0, drawW, drawH, dx0, dy0, dw, dh);
-            } finally {
-                m._heif_image_release(imgPtr);
+                try {
+                    const { rgba, width: tw, height: th } = readPlaneRgba(m, imgPtr, true);
+                    applyHdrToneMapInPlace(rgba, req.hdrTransfer);
+                    if (
+                        reusableTileCanvas.width < tw ||
+                        reusableTileCanvas.height < th ||
+                        reusableTileColorSpace !== req.colorSpace
+                    ) {
+                        const nextW = Math.max(reusableTileCanvas.width, tw);
+                        const nextH = Math.max(reusableTileCanvas.height, th);
+                        reusableTileCanvas.width = 0;
+                        reusableTileCanvas.height = 0;
+                        reusableTileCanvas = new OffscreenCtor(nextW, nextH);
+                        reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
+                        reusableTileColorSpace = req.colorSpace;
+                        if (!reusableTileCtx) throw new Error('no 2d context for resized tile canvas');
+                    }
+                    reusableTileCtx.putImageData(new ImageData(rgba, tw, th), 0, 0);
+
+                    const drawW = Math.min(validW, tw);
+                    const drawH = Math.min(validH, th);
+                    const dx0 = Math.floor(srcX0 * scaleX);
+                    const dx1 = Math.ceil((srcX0 + validW) * scaleX);
+                    const dw = Math.max(1, dx1 - dx0);
+
+                    sliceCtx.drawImage(reusableTileCanvas, 0, 0, drawW, drawH, dx0, dy0, dw, dh);
+                } finally {
+                    m._heif_image_release(imgPtr);
+                }
             }
         }
-    }
 
-    if (typeof sliceCanvas.transferToImageBitmap !== 'function') {
-        throw new Error('transferToImageBitmap unavailable for tile decoding');
+        if (typeof sliceCanvas.transferToImageBitmap !== 'function') {
+            throw new Error('transferToImageBitmap unavailable for tile decoding');
+        }
+        const bitmap = sliceCanvas.transferToImageBitmap();
+        (self as unknown as Worker).postMessage(
+            { id: req.id, ok: true, kind: 'tileSlice', bitmap, dstY, sliceH },
+            [bitmap]
+        );
+    } finally {
+        sliceCanvas.width = 0;
+        sliceCanvas.height = 0;
     }
-    const bitmap = sliceCanvas.transferToImageBitmap();
-    (self as unknown as Worker).postMessage(
-        { id: req.id, ok: true, kind: 'tileSlice', bitmap, dstY, sliceH },
-        [bitmap]
-    );
 }
 
 async function handleDecodeFull(
@@ -1248,28 +1268,33 @@ async function handleEncodeBitmap(req: Extract<WorkerRequest, { type: 'encodeBit
             throw new Error('OffscreenCanvas unavailable');
         }
         const canvas = new OffscreenCtor(bitmap.width, bitmap.height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx || typeof canvas.convertToBlob !== 'function') {
-            throw new Error('OffscreenCanvas convertToBlob unavailable');
-        }
-        ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
-        bitmap.close();
-
-        const mime = hasAlpha ? 'image/webp' : 'image/jpeg';
-        const quality = hasAlpha ? 0.88 : 0.89;
-        let blob: Blob | null = null;
         try {
-            blob = await canvas.convertToBlob({ type: mime, quality });
-        } catch {
-            blob = null;
+            const ctx = canvas.getContext('2d');
+            if (!ctx || typeof canvas.convertToBlob !== 'function') {
+                throw new Error('OffscreenCanvas convertToBlob unavailable');
+            }
+            ctx.drawImage(bitmap, 0, 0, bitmap.width, bitmap.height);
+            bitmap.close();
+
+            const mime = hasAlpha ? 'image/webp' : 'image/jpeg';
+            const quality = hasAlpha ? 0.88 : 0.89;
+            let blob: Blob | null = null;
+            try {
+                blob = await canvas.convertToBlob({ type: mime, quality });
+            } catch {
+                blob = null;
+            }
+            if (!blob || blob.size === 0) {
+                blob = await canvas.convertToBlob({ type: 'image/png' });
+            }
+            if (!blob || blob.size === 0) {
+                throw new Error('worker blob encoding failed');
+            }
+            (self as unknown as Worker).postMessage({ id, ok: true, kind: 'encodedBlob', blob });
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
         }
-        if (!blob || blob.size === 0) {
-            blob = await canvas.convertToBlob({ type: 'image/png' });
-        }
-        if (!blob || blob.size === 0) {
-            throw new Error('worker blob encoding failed');
-        }
-        (self as unknown as Worker).postMessage({ id, ok: true, kind: 'encodedBlob', blob });
     } catch (err) {
         try {
             bitmap.close();

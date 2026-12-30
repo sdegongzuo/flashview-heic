@@ -51,6 +51,11 @@ export class WorkspaceLeaf {}
 
 export function setIcon(): void {}
 
+export const Platform = {
+    isMobileApp: false,
+    isDesktopApp: true
+};
+
 export const moment = {
     locale: () => 'en'
 };

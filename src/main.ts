@@ -10,6 +10,7 @@ import {
 } from './decode/webcodecs-heic';
 import { CachedUrlEntry, DecodedEntryCache, estimateCachedEntryBytes } from './decode/decoded-cache';
 import { loadLibheifWasmBytes } from './decode/wasm-loader';
+import { parseImageDimensions } from './decode/image-size';
 import { getMessages } from './i18n';
 import {
     ImageLightbox,
@@ -602,6 +603,8 @@ class HeicWorkerPool {
         if (mod) {
             try {
                 worker.postMessage({ type: 'init', wasmModule: mod });
+                // Raw bytes are only needed when module cloning is unsupported; free once a module send succeeded.
+                this.wasmBytes = null;
                 return;
             } catch {
                 // Some Electron/WebView contexts disallow cloning WebAssembly.Module to blob: workers.
@@ -1198,10 +1201,10 @@ export default class FlashViewHeicPlugin extends Plugin {
     private activeJobs = new Map<string, ActiveDecodeJob>();
     private pendingLightboxDecode = new Map<string, Promise<DecodedEntry>>();
     private pendingFull = new Map<string, Promise<string>>();
-    private readonly MAX_THUMB_CACHE_BYTES = Platform.isMobileApp ? 12 * 1024 * 1024 : 32 * 1024 * 1024;
+    private readonly MAX_THUMB_CACHE_BYTES = Platform.isMobileApp ? 8 * 1024 * 1024 : 24 * 1024 * 1024;
     private thumbCache = new DecodedEntryCache<CachedUrlEntry>({
         maxBytes: this.MAX_THUMB_CACHE_BYTES,
-        minEntries: 16,
+        minEntries: Platform.isMobileApp ? 4 : 8,
         maxFullEntries: 0,
         getProtectedUrls: () => this.collectProtectedThumbUrls(),
         revokeUrl: url => URL.revokeObjectURL(url)
@@ -2207,17 +2210,21 @@ export default class FlashViewHeicPlugin extends Plugin {
                 }
                 if (hwRes) {
                     const hwCanvas = activeDocument.createElement('canvas');
-                    hwCanvas.width = hwRes.width;
-                    hwCanvas.height = hwRes.height;
-                    const hwCtx = get2DContext(hwCanvas, hwRes.colorSpace);
-                    if (hwCtx) {
-                        hwCtx.drawImage(hwRes.bitmap, 0, 0);
+                    try {
+                        hwCanvas.width = hwRes.width;
+                        hwCanvas.height = hwRes.height;
+                        const hwCtx = get2DContext(hwCanvas, hwRes.colorSpace);
+                        if (hwCtx) {
+                            hwCtx.drawImage(hwRes.bitmap, 0, 0);
+                            hwRes.bitmap.close();
+                            job.engine = 'webcodecs';
+                            this.broadcastFull(job, hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                            return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false, 'webcodecs');
+                        }
                         hwRes.bitmap.close();
-                        job.engine = 'webcodecs';
-                        this.broadcastFull(job, hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
-                        return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false, 'webcodecs');
+                    } finally {
+                        if (!hwCanvas.isConnected) resetCanvasSize(hwCanvas);
                     }
-                    hwRes.bitmap.close();
                 }
             }
 
@@ -2225,56 +2232,60 @@ export default class FlashViewHeicPlugin extends Plugin {
             if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
                 const hwCanvas = activeDocument.createElement('canvas');
-                hwCanvas.width = targetW;
-                hwCanvas.height = targetH;
-                const hwCtx = get2DContext(hwCanvas, colorSpace);
-                if (hwCtx) {
-                    // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't run).
-                    if (parsed.isGrid && parsed.thumbnail && !job.previewCanvas && !exifStarted) {
-                        const previewSize = computeTargetSize(targetW, targetH, 480);
-                        const preview = activeDocument.createElement('canvas');
-                        preview.width = previewSize.targetW;
-                        preview.height = previewSize.targetH;
-                        const previewCtx = get2DContext(preview, colorSpace);
-                        if (previewCtx) {
-                            void this.webCodecs.decodeThumbnailToCanvas(
+                try {
+                    hwCanvas.width = targetW;
+                    hwCanvas.height = targetH;
+                    const hwCtx = get2DContext(hwCanvas, colorSpace);
+                    if (hwCtx) {
+                        // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't run).
+                        if (parsed.isGrid && parsed.thumbnail && !job.previewCanvas && !exifStarted) {
+                            const previewSize = computeTargetSize(targetW, targetH, 480);
+                            const preview = activeDocument.createElement('canvas');
+                            preview.width = previewSize.targetW;
+                            preview.height = previewSize.targetH;
+                            const previewCtx = get2DContext(preview, colorSpace);
+                            if (previewCtx) {
+                                void this.webCodecs.decodeThumbnailToCanvas(
+                                    buffer,
+                                    parsed,
+                                    previewCtx,
+                                    previewSize.targetW,
+                                    previewSize.targetH,
+                                    () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
+                                ).then(ok => {
+                                    if (ok && !job.fullCanvas && !job.previewCanvas && !isCancelled()) {
+                                        this.broadcastPreview(job, preview, targetW, targetH);
+                                    } else {
+                                        resetCanvasSize(preview);
+                                    }
+                                }).catch(() => resetCanvasSize(preview));
+                            } else {
+                                resetCanvasSize(preview);
+                            }
+                        }
+
+                        try {
+                            const hwOk = await this.webCodecs.decodeToCanvas(
                                 buffer,
                                 parsed,
-                                previewCtx,
-                                previewSize.targetW,
-                                previewSize.targetH,
-                                () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
-                            ).then(ok => {
-                                if (ok && !job.fullCanvas && !job.previewCanvas && !isCancelled()) {
-                                    this.broadcastPreview(job, preview, targetW, targetH);
-                                } else {
-                                    resetCanvasSize(preview);
-                                }
-                            }).catch(() => resetCanvasSize(preview));
-                        } else {
-                            resetCanvasSize(preview);
+                                hwCtx,
+                                targetW,
+                                targetH,
+                                isCancelled
+                            );
+                            if (isCancelled()) throw new JobCancelledError();
+                            if (hwOk) {
+                                job.engine = 'webcodecs';
+                                this.broadcastFull(job, hwCanvas, targetW, targetH, downscaled, false);
+                                return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false, 'webcodecs');
+                            }
+                        } catch (err) {
+                            if (err instanceof JobCancelledError) throw err;
+                            // Fall through seamlessly to SIMD128 WASM + WebGL2.
                         }
                     }
-
-                    try {
-                        const hwOk = await this.webCodecs.decodeToCanvas(
-                            buffer,
-                            parsed,
-                            hwCtx,
-                            targetW,
-                            targetH,
-                            isCancelled
-                        );
-                        if (isCancelled()) throw new JobCancelledError();
-                        if (hwOk) {
-                            job.engine = 'webcodecs';
-                            this.broadcastFull(job, hwCanvas, targetW, targetH, downscaled, false);
-                            return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false, 'webcodecs');
-                        }
-                    } catch (err) {
-                        if (err instanceof JobCancelledError) throw err;
-                        // Fall through seamlessly to SIMD128 WASM + WebGL2.
-                    }
+                } finally {
+                    if (!hwCanvas.isConnected) resetCanvasSize(hwCanvas);
                 }
             }
 
@@ -2315,100 +2326,104 @@ export default class FlashViewHeicPlugin extends Plugin {
             const canvas = activeDocument.createElement('canvas');
             canvas.width = targetW;
             canvas.height = targetH;
-            const ctx = get2DContext(canvas, colorSpace);
-            if (!ctx) throw new Error('no 2d canvas context');
+            try {
+                const ctx = get2DContext(canvas, colorSpace);
+                if (!ctx) throw new Error('no 2d canvas context');
 
-            // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
-            let tiledSuccess = false;
-            if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
-                if (info.hasThumbnail && !job.previewCanvas && !exifStarted) {
-                    const previewSize = computeTargetSize(targetW, targetH, 480);
-                    const preview = activeDocument.createElement('canvas');
-                    preview.width = previewSize.targetW;
-                    preview.height = previewSize.targetH;
-                    const previewCtx = get2DContext(preview, colorSpace);
-                    if (previewCtx) {
-                        void this.pool.decodeThumbnail(
+                // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
+                let tiledSuccess = false;
+                if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
+                    if (info.hasThumbnail && !job.previewCanvas && !exifStarted) {
+                        const previewSize = computeTargetSize(targetW, targetH, 480);
+                        const preview = activeDocument.createElement('canvas');
+                        preview.width = previewSize.targetW;
+                        preview.height = previewSize.targetH;
+                        const previewCtx = get2DContext(preview, colorSpace);
+                        if (previewCtx) {
+                            void this.pool.decodeThumbnail(
+                                fileKey,
+                                buffer,
+                                Math.min(512, maxDimension),
+                                () => getPriority() - 500,
+                                () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
+                            ).then(thumbOut => {
+                                if (job.fullCanvas || job.previewCanvas || isCancelled()) {
+                                    thumbOut.bitmap?.close();
+                                    resetCanvasSize(preview);
+                                    return;
+                                }
+                                this.drawOutputToCanvas(previewCtx, thumbOut, previewSize.targetW, previewSize.targetH);
+                                this.broadcastPreview(job, preview, targetW, targetH);
+                            }).catch(() => resetCanvasSize(preview));
+                        } else {
+                            resetCanvasSize(preview);
+                        }
+                    }
+
+                    try {
+                        await this.pool.decodeTiledParallel(
                             fileKey,
                             buffer,
-                            Math.min(512, maxDimension),
-                            () => getPriority() - 500,
-                            () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
-                        ).then(thumbOut => {
-                            if (job.fullCanvas || job.previewCanvas || isCancelled()) {
-                                thumbOut.bitmap?.close();
-                                resetCanvasSize(preview);
-                                return;
-                            }
-                            this.drawOutputToCanvas(previewCtx, thumbOut, previewSize.targetW, previewSize.targetH);
-                            this.broadcastPreview(job, preview, targetW, targetH);
-                        }).catch(() => resetCanvasSize(preview));
-                    } else {
-                        resetCanvasSize(preview);
+                            info.tiling,
+                            info.hasAlpha,
+                            info.lumaBits,
+                            targetW,
+                            targetH,
+                            getPriority,
+                            isCancelled,
+                            slice => {
+                                ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                                slice.bitmap.close();
+                            },
+                            hdrTransfer,
+                            colorSpace
+                        );
+                        job.engine = 'wasm';
+                        this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
+                        tiledSuccess = true;
+                    } catch (err) {
+                        if (err instanceof JobCancelledError) throw err;
+                        // Fall back to whole-image decode if tile decoding fails on an unusual HEIC.
                     }
                 }
 
-                try {
-                    await this.pool.decodeTiledParallel(
+                // Fast path C: Whole-image decode -> createImageBitmap resize -> atomic canvas mount.
+                if (!tiledSuccess) {
+                    const out = await this.pool.decodeFull(
                         fileKey,
                         buffer,
-                        info.tiling,
+                        maxDimension,
                         info.hasAlpha,
-                        info.lumaBits,
-                        targetW,
-                        targetH,
                         getPriority,
                         isCancelled,
-                        slice => {
-                            ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
-                            slice.bitmap.close();
-                        },
                         hdrTransfer,
                         colorSpace
                     );
+                    if (out.kind === 'blob' && out.blob) {
+                        const entry: DecodedEntry = {
+                            url: URL.createObjectURL(out.blob),
+                            width: out.width,
+                            height: out.height,
+                            downscaled,
+                            hasAlpha: info.hasAlpha,
+                            inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height),
+                            engine: 'wasm'
+                        };
+                        this.remember(key, entry);
+                        this.replaceMountedCanvasesWithCached(key, entry);
+                        return entry;
+                    }
+                    this.drawOutputToCanvas(ctx, out, targetW, targetH);
                     job.engine = 'wasm';
                     this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
-                    tiledSuccess = true;
-                } catch (err) {
-                    if (err instanceof JobCancelledError) throw err;
-                    // Fall back to whole-image decode if tile decoding fails on an unusual HEIC.
                 }
-            }
 
-            // Fast path C: Whole-image decode -> createImageBitmap resize -> atomic canvas mount.
-            if (!tiledSuccess) {
-                const out = await this.pool.decodeFull(
-                    fileKey,
-                    buffer,
-                    maxDimension,
-                    info.hasAlpha,
-                    getPriority,
-                    isCancelled,
-                    hdrTransfer,
-                    colorSpace
-                );
-                if (out.kind === 'blob' && out.blob) {
-                    const entry: DecodedEntry = {
-                        url: URL.createObjectURL(out.blob),
-                        width: out.width,
-                        height: out.height,
-                        downscaled,
-                        hasAlpha: info.hasAlpha,
-                        inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height),
-                        engine: 'wasm'
-                    };
-                    this.remember(key, entry);
-                    this.replaceMountedCanvasesWithCached(key, entry);
-                    return entry;
-                }
-                this.drawOutputToCanvas(ctx, out, targetW, targetH);
+                // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
                 job.engine = 'wasm';
-                this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
+                return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha, 'wasm');
+            } finally {
+                if (!canvas.isConnected) resetCanvasSize(canvas);
             }
-
-            // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
-            job.engine = 'wasm';
-            return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha, 'wasm');
         })();
 
         job.promise = task;
@@ -2416,6 +2431,22 @@ export default class FlashViewHeicPlugin extends Plugin {
         void task.finally(() => {
             if (this.activeJobs.get(key) === job) {
                 this.activeJobs.delete(key);
+            }
+            // Never leave large detached backing stores alive on failure or fallback paths.
+            if (job.previewCanvas && !job.previewCanvas.isConnected) {
+                resetCanvasSize(job.previewCanvas);
+                job.previewCanvas = null;
+            }
+            if (job.fullCanvas && !job.fullCanvas.isConnected) {
+                resetCanvasSize(job.fullCanvas);
+                job.fullCanvas = null;
+            }
+            for (const t of job.targets.values()) {
+                if (t.mountedCanvas && (!t.mountedCanvas.isConnected || !t.embed.isConnected)) {
+                    t.mountedCanvas.remove();
+                    resetCanvasSize(t.mountedCanvas);
+                    t.mountedCanvas = null;
+                }
             }
         });
 
@@ -2520,11 +2551,19 @@ export default class FlashViewHeicPlugin extends Plugin {
         const job = this.activeJobs.get(cacheKey);
         if (!job) return;
         for (const target of job.targets.values()) {
-            if (!target.embed.isConnected) continue;
+            if (!target.embed.isConnected) {
+                if (target.mountedCanvas) {
+                    target.mountedCanvas.remove();
+                    resetCanvasSize(target.mountedCanvas);
+                    target.mountedCanvas = null;
+                }
+                continue;
+            }
             const oldCanvas = target.mountedCanvas && target.mountedCanvas.isConnected ? target.mountedCanvas : null;
+            if (target.mountedCanvas && !oldCanvas) resetCanvasSize(target.mountedCanvas);
             const replaceEl = oldCanvas ?? target.placeholder;
             this.showCachedImage(target.embed, job.file, entry, target.src, replaceEl);
-            if (oldCanvas) resetCanvasSize(oldCanvas);
+            // oldCanvas is reset inside showCachedImage right after the decoded <img> replaces it.
             if (target.mountedCanvas && target.mountedCanvas !== oldCanvas) {
                 target.mountedCanvas.remove();
                 resetCanvasSize(target.mountedCanvas);
@@ -2535,14 +2574,11 @@ export default class FlashViewHeicPlugin extends Plugin {
             target.mountedCanvas = null;
             target.paintedFull = true;
         }
-        if (job.previewCanvas) {
-            resetCanvasSize(job.previewCanvas);
-            job.previewCanvas = null;
+        for (const c of [job.previewCanvas, job.fullCanvas]) {
+            if (c && !c.isConnected) resetCanvasSize(c);
         }
-        if (job.fullCanvas) {
-            resetCanvasSize(job.fullCanvas);
-            job.fullCanvas = null;
-        }
+        job.previewCanvas = null;
+        job.fullCanvas = null;
     }
 
     private async openLightboxForHeicCanvas(
@@ -3812,30 +3848,60 @@ export default class FlashViewHeicPlugin extends Plugin {
         }, { capture: true });
     }
 
+    private readonly pendingImageSwaps = new WeakMap<HTMLElement, object>();
+
     private showCachedImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string, replaceEl?: HTMLElement) {
-        const img = embed.createEl('img', { cls: 'heic-own heic-image', attr: { alt: src, decoding: 'async' } });
-        img.addEventListener('load', () => this.applyHeicInvert(img));
-        img.src = entry.url;
+        const img = activeDocument.createElement('img');
+        img.className = 'heic-own heic-image';
+        img.alt = src;
+        img.decoding = 'async';
 
-        this.applySize(embed, img);
+        const token = {};
+        this.pendingImageSwaps.set(embed, token);
+        let settled = false;
 
-        this.applyHeicInvert(img);
-        setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+        const commit = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (this.pendingImageSwaps.get(embed) !== token || !embed.isConnected) return;
 
-        this.bindLightboxTrigger(img, () => this.openLightboxForHeic(embed, file, entry));
+            if (!ok) {
+                const msg = activeDocument.createElement('div');
+                msg.className = 'heic-own heic-placeholder heic-error';
+                msg.textContent = `Couldn't display ${src}.`;
+                stylePlaceholder(msg, true);
+                if (replaceEl && replaceEl.isConnected) replaceEl.replaceWith(msg);
+                else embed.appendChild(msg);
+                return;
+            }
 
-        img.addEventListener('error', () => {
-            const msg = embed.createEl('div', {
-                text: `Couldn't display ${src}.`,
-                cls: 'heic-own heic-placeholder heic-error'
+            this.applySize(embed, img);
+            this.applyHeicInvert(img);
+            setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+            this.bindLightboxTrigger(img, () => this.openLightboxForHeic(embed, file, entry));
+
+            if (replaceEl && replaceEl !== img && replaceEl.isConnected) {
+                replaceEl.replaceWith(img);
+                if (replaceEl.tagName === 'CANVAS') resetCanvasSize(replaceEl as HTMLCanvasElement);
+            } else if (!img.isConnected) {
+                embed.appendChild(img);
+            }
+        };
+
+        img.addEventListener('load', () => {
+            this.applyHeicInvert(img);
+            let timer: number | undefined;
+            const timeout = new Promise<void>(resolve => {
+                timer = window.setTimeout(resolve, 1200);
             });
-            stylePlaceholder(msg, true);
-            img.replaceWith(msg);
-        });
-
-        if (replaceEl && replaceEl !== img && replaceEl.isConnected) {
-            replaceEl.replaceWith(img);
-        }
+            const decoded = typeof img.decode === 'function' ? img.decode().then(() => undefined, () => undefined) : Promise.resolve();
+            void Promise.race([decoded, timeout]).then(() => {
+                if (timer !== undefined) window.clearTimeout(timer);
+                commit(true);
+            });
+        }, { once: true });
+        img.addEventListener('error', () => commit(false), { once: true });
+        img.src = entry.url;
     }
 
     private applyHeicInvert(el: HTMLElement): void {
@@ -3923,7 +3989,8 @@ export default class FlashViewHeicPlugin extends Plugin {
             app: this.app,
             resolveThumb: file => this.resolveLibraryThumb(file),
             openInLightbox: file => this.openLibraryLightbox(file),
-            openBatch: files => { new BatchProcessModal(this.app, { files }).open(); }
+            openBatch: files => { new BatchProcessModal(this.app, { files }).open(); },
+            onClosed: () => this.flushPendingCacheRevokes()
         };
         this.libraryHost = libraryHost;
         this.registerView(VIEW_TYPE_IMAGE_LIBRARY, leaf => new ImageLibraryView(leaf, libraryHost));
@@ -4529,8 +4596,62 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
     }
 
-    /** Downscales a decoded blob: URL into a compact JPEG thumbnail stored in the bounded thumb LRU. */
+    /** Downscales a decoded image URL into a compact JPEG thumbnail stored in the bounded thumb LRU. */
     private async createBoundedThumbFromUrl(key: string, sourceUrl: string): Promise<string | null> {
+        const targetEdge = Math.min(320, Math.max(256, Math.round((this.settings.filmstripSize || 48) * 3)));
+
+        // Preferred path: parse dimensions from a tiny header slice, then let createImageBitmap decode
+        // straight to the target size (JPEG uses reduced-resolution decoding, avoiding a full-size <img>).
+        try {
+            const resp = await fetch(sourceUrl);
+            if (resp.ok && typeof createImageBitmap === 'function') {
+                const blob = await resp.blob();
+                const head = new Uint8Array(await blob.slice(0, 262144).arrayBuffer());
+                const dims = parseImageDimensions(head);
+                if (dims) {
+                    const ratio = Math.min(1, targetEdge / Math.max(dims.width, dims.height));
+                    const tw = Math.max(1, Math.round(dims.width * ratio));
+                    const th = Math.max(1, Math.round(dims.height * ratio));
+                    let bmp: ImageBitmap | null = null;
+                    let canvas: HTMLCanvasElement | null = null;
+                    try {
+                        bmp = await createImageBitmap(blob, {
+                            resizeWidth: tw,
+                            resizeHeight: th,
+                            resizeQuality: 'medium'
+                        });
+                        if (this.unloaded) return null;
+                        canvas = activeDocument.createElement('canvas');
+                        canvas.width = tw;
+                        canvas.height = th;
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) return null;
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = 'medium';
+                        ctx.drawImage(bmp, 0, 0, tw, th);
+                        const outBlob = await new Promise<Blob | null>(resolve => {
+                            canvas!.toBlob(b => resolve(b), 'image/jpeg', 0.75);
+                        });
+                        if (!outBlob || outBlob.size === 0 || this.unloaded) return null;
+                        const url = URL.createObjectURL(outBlob);
+                        this.thumbCache.remember(key, {
+                            url,
+                            inlineBytes: estimateCachedEntryBytes(outBlob.size, tw, th)
+                        });
+                        return url;
+                    } finally {
+                        bmp?.close();
+                        if (canvas) {
+                            canvas.width = 0;
+                            canvas.height = 0;
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Fall back to HTMLImageElement below (e.g. SVG/AVIF or fetch-restricted schemes).
+        }
+
         let img: HTMLImageElement | null = null;
         let canvas: HTMLCanvasElement | null = null;
         try {
@@ -4543,7 +4664,6 @@ export default class FlashViewHeicPlugin extends Plugin {
             if (this.unloaded) return null;
             const nw = img.naturalWidth || 1;
             const nh = img.naturalHeight || 1;
-            const targetEdge = Math.min(320, Math.max(256, Math.round((this.settings.filmstripSize || 48) * 3)));
             const ratio = Math.min(1, targetEdge / Math.max(nw, nh));
             const tw = Math.max(1, Math.round(nw * ratio));
             const th = Math.max(1, Math.round(nh * ratio));

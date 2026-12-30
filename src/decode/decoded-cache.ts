@@ -149,7 +149,7 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         }
         this.pendingRevoke.delete(url);
         this.pendingRevokeBytes.delete(url);
-        this.opts.revokeUrl(url);
+        if (url.startsWith('blob:')) this.opts.revokeUrl(url);
         this.totalBytes = Math.max(0, this.totalBytes - tracked);
     }
 

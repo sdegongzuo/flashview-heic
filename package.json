@@ -1,6 +1,6 @@
 {
   "name": "flashview-heic",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Fast hardware-accelerated HEIC/HEIF & image viewer for Obsidian (desktop & mobile) with instant preview, HDR/P3 color, zero disk cache, and fullscreen lightbox.",
   "main": "main.js",
   "license": "MIT",

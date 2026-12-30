@@ -1835,28 +1835,32 @@ void main() {
         ) {
             return null;
         }
-        const offscreen = this.canvas as unknown as { transferToImageBitmap?: () => ImageBitmap };
+        const canvas = this.canvas;
+        const offscreen = canvas as unknown as { transferToImageBitmap?: () => ImageBitmap };
         if (typeof offscreen.transferToImageBitmap !== 'function') return null;
 
-        if (this.canvas.width !== target.width || this.canvas.height !== target.height) {
-            this.canvas.width = target.width;
-            this.canvas.height = target.height;
-        }
-        this.applyColorSpace(gl, colorSpace);
-        gl.useProgram(this.program);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, target.width, target.height);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, target.tex);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.fullQuadData);
-        if (this.uUvMaxLoc) gl.uniform2f(this.uUvMaxLoc, 1, 1);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        gl.flush();
         try {
+            if (canvas.width !== target.width || canvas.height !== target.height) {
+                canvas.width = target.width;
+                canvas.height = target.height;
+            }
+            this.applyColorSpace(gl, colorSpace);
+            gl.useProgram(this.program);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, target.width, target.height);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, target.tex);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.fullQuadData);
+            if (this.uUvMaxLoc) gl.uniform2f(this.uUvMaxLoc, 1, 1);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            gl.flush();
             return offscreen.transferToImageBitmap();
         } catch {
             return null;
+        } finally {
+            canvas.width = 1;
+            canvas.height = 1;
         }
     }
 

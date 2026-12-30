@@ -155,6 +155,26 @@ describe('DecodedEntryCache', () => {
         expect(revoked).toEqual(['blob:a']);
     });
 
+    it('does not call revokeUrl for non-blob URLs but still frees their budget bytes', () => {
+        const revoked: string[] = [];
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 100,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => new Set(),
+            revokeUrl: url => revoked.push(url)
+        });
+
+        cache.remember('std', { url: 'app://local/photo.jpg', inlineBytes: 80 });
+        cache.remember('next', { url: 'blob:next', inlineBytes: 80 });
+        expect(cache.get('std')).toBeUndefined();
+        expect(revoked).toEqual([]);
+        expect(cache.bytes).toBe(80);
+
+        cache.remember('third', { url: 'blob:third', inlineBytes: 80 });
+        expect(revoked).toEqual(['blob:next']);
+    });
+
     it('revokes protected URLs cleanly on clear()', () => {
         const revoked: string[] = [];
         const cache = new DecodedEntryCache<CachedUrlEntry>({

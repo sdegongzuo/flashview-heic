@@ -1,4 +1,4 @@
-import { setIcon } from 'obsidian';
+import { Platform, setIcon } from 'obsidian';
 
 export interface GalleryGridItem {
     id: string;
@@ -21,6 +21,8 @@ export class GalleryGridOverlay {
     private countEl: HTMLElement | null = null;
     private gridEl: HTMLElement | null = null;
     private observer: IntersectionObserver | null = null;
+    private unloadObserver: IntersectionObserver | null = null;
+    private activeThumbBoxes = new Set<HTMLElement>();
     private sentinelObserver: IntersectionObserver | null = null;
     private searchTimer: number | null = null;
     private items: GalleryGridItem[] = [];
@@ -29,7 +31,7 @@ export class GalleryGridOverlay {
     private loadingIds = new Set<string>();
     private loadQueue: Array<{ item: GalleryGridItem; imgBox: HTMLElement; token: number }> = [];
     private activeLoads = 0;
-    private static readonly THUMB_CONCURRENCY = 2;
+    private static readonly THUMB_CONCURRENCY = Platform.isMobileApp ? 1 : 2;
     private static readonly PAGE_SIZE = 60;
     private resolvedUrls = new Map<string, string>();
     private visibleIndices: number[] = [];
@@ -38,7 +40,8 @@ export class GalleryGridOverlay {
     constructor(
         private container: HTMLElement,
         private messages: GalleryGridMessages,
-        private onSelect: (index: number) => void
+        private onSelect: (index: number) => void,
+        private onClosed?: () => void
     ) {}
 
     isOpen(): boolean {
@@ -142,6 +145,7 @@ export class GalleryGridOverlay {
     }
 
     close(): void {
+        const wasOpen = this.overlayEl !== null;
         this.openToken++;
         if (this.searchTimer !== null) {
             window.clearTimeout(this.searchTimer);
@@ -150,6 +154,10 @@ export class GalleryGridOverlay {
         if (this.observer) {
             this.observer.disconnect();
             this.observer = null;
+        }
+        if (this.unloadObserver) {
+            this.unloadObserver.disconnect();
+            this.unloadObserver = null;
         }
         if (this.sentinelObserver) {
             this.sentinelObserver.disconnect();
@@ -165,6 +173,8 @@ export class GalleryGridOverlay {
         this.resolvedUrls.clear();
         this.visibleIndices = [];
         this.renderedMatches = 0;
+        this.activeThumbBoxes.clear();
+        if (wasOpen) this.onClosed?.();
     }
 
     private renderTiles(rawQuery: string): void {
@@ -173,11 +183,16 @@ export class GalleryGridOverlay {
             this.observer.disconnect();
             this.observer = null;
         }
+        if (this.unloadObserver) {
+            this.unloadObserver.disconnect();
+            this.unloadObserver = null;
+        }
         if (this.sentinelObserver) {
             this.sentinelObserver.disconnect();
             this.sentinelObserver = null;
         }
         this.loadQueue = [];
+        this.activeThumbBoxes.clear();
         this.gridEl.empty();
 
         const query = rawQuery.trim().toLowerCase();
@@ -200,6 +215,7 @@ export class GalleryGridOverlay {
         const sentinel = this.gridEl.createDiv({ cls: 'heic-grid-sentinel' });
         const token = this.openToken;
         const pendingTiles = new Map<Element, { item: GalleryGridItem; imgBox: HTMLElement }>();
+        const tileData = new Map<Element, { item: GalleryGridItem; imgBox: HTMLElement }>();
 
         if (typeof IntersectionObserver !== 'undefined') {
             this.observer = new IntersectionObserver(
@@ -210,10 +226,43 @@ export class GalleryGridOverlay {
                         if (!data) continue;
                         pendingTiles.delete(ioEntry.target);
                         this.observer?.unobserve(ioEntry.target);
-                        this.enqueueThumb(data.item, data.imgBox, token);
+                        if (!data.imgBox.querySelector('img')) {
+                            this.enqueueThumb(data.item, data.imgBox, token);
+                        }
                     }
                 },
                 { root: this.gridEl, rootMargin: '220px 0px' }
+            );
+
+            this.unloadObserver = new IntersectionObserver(
+                entries => {
+                    if (token !== this.openToken) return;
+                    const farBoxes = new Set<HTMLElement>();
+                    for (const entry of entries) {
+                        const data = tileData.get(entry.target);
+                        if (!data) continue;
+                        if (entry.isIntersecting) {
+                            if (!data.imgBox.querySelector('img')) {
+                                const known = this.resolvedUrls.get(data.item.id);
+                                if (known) this.mountImage(data.imgBox, known, data.item.name, data.item);
+                                else this.enqueueThumb(data.item, data.imgBox, token);
+                            }
+                        } else {
+                            farBoxes.add(data.imgBox);
+                            data.imgBox.querySelectorAll('img').forEach(img => {
+                                img.removeAttribute('src');
+                                img.remove();
+                            });
+                            if (!data.imgBox.firstElementChild) {
+                                data.imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
+                            }
+                        }
+                    }
+                    if (farBoxes.size > 0) {
+                        this.loadQueue = this.loadQueue.filter(j => !farBoxes.has(j.imgBox));
+                    }
+                },
+                { root: this.gridEl, rootMargin: '1200px 0px' }
             );
         }
 
@@ -238,14 +287,19 @@ export class GalleryGridOverlay {
                 });
 
                 const imgBox = tile.createDiv({ cls: 'heic-grid-thumb-box' });
+                tileData.set(tile, { item, imgBox });
                 const knownUrl = this.resolvedUrls.get(item.id);
                 if (knownUrl) {
                     this.mountImage(imgBox, knownUrl, item.name, item);
+                    this.unloadObserver?.observe(tile);
                 } else {
                     imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
                     if (this.observer) {
                         pendingTiles.set(tile, { item, imgBox });
                         this.observer.observe(tile);
+                    }
+                    if (this.unloadObserver) {
+                        this.unloadObserver.observe(tile);
                     } else if (mIdx < 24) {
                         this.enqueueThumb(item, imgBox, token);
                     }
@@ -282,12 +336,13 @@ export class GalleryGridOverlay {
     }
 
     private enqueueThumb(item: GalleryGridItem, imgBox: HTMLElement, token: number): void {
+        if (!imgBox.isConnected || imgBox.querySelector('img')) return;
         const cached = this.resolvedUrls.get(item.id);
         if (cached) {
-            this.mountImage(imgBox, cached, item.name);
+            this.mountImage(imgBox, cached, item.name, item);
             return;
         }
-        if (this.loadingIds.has(item.id)) return;
+        if (this.loadingIds.has(item.id) || this.activeThumbBoxes.has(imgBox) || this.loadQueue.some(j => j.imgBox === imgBox)) return;
         this.loadQueue.push({ item, imgBox, token });
         this.pumpThumbs();
     }
@@ -296,7 +351,7 @@ export class GalleryGridOverlay {
         while (this.activeLoads < GalleryGridOverlay.THUMB_CONCURRENCY && this.loadQueue.length > 0) {
             const job = this.loadQueue.shift();
             if (!job) return;
-            if (job.token !== this.openToken || !job.imgBox.isConnected) continue;
+            if (job.token !== this.openToken || !job.imgBox.isConnected || job.imgBox.querySelector('img')) continue;
             const cached = this.resolvedUrls.get(job.item.id);
             if (cached) {
                 this.mountImage(job.imgBox, cached, job.item.name, job.item);
@@ -304,19 +359,23 @@ export class GalleryGridOverlay {
             }
             if (this.loadingIds.has(job.item.id)) continue;
             this.loadingIds.add(job.item.id);
+            this.activeThumbBoxes.add(job.imgBox);
             this.activeLoads++;
             void job.item.resolveThumb()
                 .then(url => {
                     this.loadingIds.delete(job.item.id);
                     if (!url) return;
-                    if (job.token !== this.openToken || !job.imgBox.isConnected) return;
+                    if (job.token !== this.openToken) return;
                     this.resolvedUrls.set(job.item.id, url);
-                    this.mountImage(job.imgBox, url, job.item.name, job.item);
+                    if (job.imgBox.isConnected && !job.imgBox.querySelector('img') && (!this.unloadObserver || this.isBoxNearViewport(job.imgBox))) {
+                        this.mountImage(job.imgBox, url, job.item.name, job.item);
+                    }
                 })
                 .catch(() => {
                     this.loadingIds.delete(job.item.id);
                 })
                 .finally(() => {
+                    this.activeThumbBoxes.delete(job.imgBox);
                     this.activeLoads--;
                     this.pumpThumbs();
                 });
@@ -340,6 +399,14 @@ export class GalleryGridOverlay {
                 }
             }, { once: true });
         }
+    }
+
+    private isBoxNearViewport(box: HTMLElement): boolean {
+        const root = this.gridEl;
+        if (!root) return true;
+        const r = box.getBoundingClientRect();
+        const rr = root.getBoundingClientRect();
+        return r.bottom >= rr.top - 1200 && r.top <= rr.bottom + 1200;
     }
 
     private scrollActiveIntoView(): void {

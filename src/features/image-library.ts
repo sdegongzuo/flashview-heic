@@ -1,4 +1,4 @@
-import { App, ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { App, ItemView, Notice, Platform, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import { getMessages } from '../i18n';
 import { formatBytesCompact } from './batch-utils';
 import { confirmDialog } from './modals';
@@ -130,6 +130,7 @@ export interface ImageLibraryHost {
     resolveThumb(file: TFile): Promise<string | null>;
     openInLightbox(file: TFile): void;
     openBatch(files: TFile[]): void;
+    onClosed?: () => void;
 }
 
 export interface ImageLibraryPreset {
@@ -137,8 +138,8 @@ export interface ImageLibraryPreset {
     query?: string;
 }
 
-const THUMB_CONCURRENCY = 2;
-const MAX_THUMB_CACHE = 300;
+const THUMB_CONCURRENCY = Platform.isMobileApp ? 1 : 2;
+const MAX_THUMB_CACHE = Platform.isMobileApp ? 60 : 120;
 
 interface ThumbJob {
     file: TFile;
@@ -160,6 +161,8 @@ export class ImageLibraryView extends ItemView {
     private refreshTimer: number | null = null;
     private searchTimer: number | null = null;
     private observer: IntersectionObserver | null = null;
+    private unloadObserver: IntersectionObserver | null = null;
+    private activeThumbBoxes = new Set<HTMLElement>();
     private sentinelObserver: IntersectionObserver | null = null;
     private renderedCount = 0;
     private static readonly PAGE_SIZE = 60;
@@ -265,6 +268,7 @@ export class ImageLibraryView extends ItemView {
         this.allFiles = [];
         this.shownFiles = [];
         this.contentEl.empty();
+        this.host.onClosed?.();
     }
 
     /** Applies a preset filter/query (used by the "clean up unused images" command). */
@@ -539,6 +543,7 @@ export class ImageLibraryView extends ItemView {
         this.renderedCount = 0;
         const token = this.renderToken;
         const pending = new Map<Element, { file: TFile; imgBox: HTMLElement }>();
+        const boxFiles = new Map<HTMLElement, TFile>();
         const root = this.bodyEl;
 
         if (typeof IntersectionObserver !== 'undefined') {
@@ -549,9 +554,42 @@ export class ImageLibraryView extends ItemView {
                     if (!data) continue;
                     pending.delete(entry.target);
                     this.observer?.unobserve(entry.target);
-                    this.enqueueThumb(data.file, data.imgBox, token);
+                    if (!data.imgBox.querySelector('img')) {
+                        this.enqueueThumb(data.file, data.imgBox, token);
+                    }
                 }
             }, { root, rootMargin: '320px 0px' });
+
+            // Drop decoded <img> elements once cards scroll more than ~2-3 screens away,
+            // keeping only a lightweight placeholder; remount when they approach again.
+            this.unloadObserver = new IntersectionObserver(entries => {
+                if (token !== this.renderToken) return;
+                const farBoxes = new Set<HTMLElement>();
+                for (const entry of entries) {
+                    const box = entry.target as HTMLElement;
+                    const file = boxFiles.get(box);
+                    if (!file) continue;
+                    if (entry.isIntersecting) {
+                        if (!box.querySelector('img')) {
+                            const cached = this.getCachedThumb(file);
+                            if (cached) this.mountThumb(box, cached, file.name, file);
+                            else this.enqueueThumb(file, box, token);
+                        }
+                    } else {
+                        farBoxes.add(box);
+                        box.querySelectorAll('img').forEach(img => {
+                            img.removeAttribute('src');
+                            img.remove();
+                        });
+                        if (!box.querySelector('.flashview-library-thumb-placeholder')) {
+                            box.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
+                        }
+                    }
+                }
+                if (farBoxes.size > 0) {
+                    this.loadQueue = this.loadQueue.filter(j => !farBoxes.has(j.imgBox));
+                }
+            }, { root, rootMargin: '1200px 0px' });
         }
 
         const sentinel = body.createDiv({ cls: 'flashview-library-sentinel' });
@@ -587,14 +625,19 @@ export class ImageLibraryView extends ItemView {
                 });
                 thumbBox.addEventListener('click', () => this.host.openInLightbox(file));
 
+                boxFiles.set(thumbBox, file);
                 const cached = this.getCachedThumb(file);
                 if (cached) {
                     this.mountThumb(thumbBox, cached, file.name, file);
+                    this.unloadObserver?.observe(thumbBox);
                 } else {
                     thumbBox.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
                     if (this.observer) {
                         pending.set(thumbBox, { file, imgBox: thumbBox });
                         this.observer.observe(thumbBox);
+                    }
+                    if (this.unloadObserver) {
+                        this.unloadObserver.observe(thumbBox);
                     } else {
                         this.enqueueThumb(file, thumbBox, token);
                     }
@@ -629,6 +672,8 @@ export class ImageLibraryView extends ItemView {
     }
 
     private enqueueThumb(file: TFile, imgBox: HTMLElement, token: number): void {
+        if (!imgBox.isConnected || imgBox.querySelector('img')) return;
+        if (this.activeThumbBoxes.has(imgBox) || this.loadQueue.some(j => j.imgBox === imgBox)) return;
         this.loadQueue.push({ file, imgBox, token, mtime: file.stat.mtime, size: file.stat.size });
         this.pumpThumbs();
     }
@@ -638,6 +683,7 @@ export class ImageLibraryView extends ItemView {
             const job = this.loadQueue.shift();
             if (!job) return;
             if (job.token !== this.renderToken) continue;
+            if (!job.imgBox.isConnected || job.imgBox.querySelector('img')) continue;
             if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) continue;
             const cached = this.getCachedThumb(job.file);
             if (cached) {
@@ -645,6 +691,7 @@ export class ImageLibraryView extends ItemView {
                 continue;
             }
             this.activeLoads++;
+            this.activeThumbBoxes.add(job.imgBox);
             void this.host.resolveThumb(job.file)
                 .then(url => {
                     if (!url) return;
@@ -654,7 +701,8 @@ export class ImageLibraryView extends ItemView {
                     if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) return;
                     if (this.host.app.vault.getAbstractFileByPath(job.file.path) !== job.file) return;
                     this.setCachedThumb(job.file, url);
-                    if (job.imgBox.isConnected) {
+                    // Only mount if the card is still near the viewport (or no unload observer).
+                    if (job.imgBox.isConnected && !job.imgBox.querySelector('img') && (!this.unloadObserver || this.isBoxNearViewport(job.imgBox))) {
                         this.mountThumb(job.imgBox, url, job.file.name, job.file);
                     }
                 })
@@ -662,6 +710,7 @@ export class ImageLibraryView extends ItemView {
                     // Leave the placeholder in place when a thumbnail cannot be generated.
                 })
                 .finally(() => {
+                    this.activeThumbBoxes.delete(job.imgBox);
                     this.activeLoads--;
                     this.pumpThumbs();
                 });
@@ -688,12 +737,23 @@ export class ImageLibraryView extends ItemView {
         }
     }
 
+    private isBoxNearViewport(box: HTMLElement): boolean {
+        const root = this.bodyEl;
+        if (!root) return true;
+        const r = box.getBoundingClientRect();
+        const rr = root.getBoundingClientRect();
+        return r.bottom >= rr.top - 1200 && r.top <= rr.bottom + 1200;
+    }
+
     private teardownLoads(): void {
         this.observer?.disconnect();
         this.observer = null;
+        this.unloadObserver?.disconnect();
+        this.unloadObserver = null;
         this.sentinelObserver?.disconnect();
         this.sentinelObserver = null;
         this.loadQueue = [];
+        this.activeThumbBoxes.clear();
     }
 
     private selectedFiles(): TFile[] {

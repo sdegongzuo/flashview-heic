@@ -3364,6 +3364,9 @@ export class ImageLightbox {
                 },
                 selectedIndex => {
                     this.goTo(selectedIndex);
+                },
+                () => {
+                    this.host.onClosed?.();
                 }
             );
         }
