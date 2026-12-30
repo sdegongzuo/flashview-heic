@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting, TFile } from 'obsidian';
+import { App, Modal, Notice, Platform, Setting, TFile } from 'obsidian';
 import { getMessages } from '../i18n';
 import {
     BatchOperation,
@@ -181,59 +181,64 @@ async function processImageBytes(
             tw = Math.max(1, Math.round(sw * ratio));
             th = Math.max(1, Math.round(sh * ratio));
         }
-        if (exceedsCanvasLimit(tw, th)) return null;
+        if (exceedsCanvasLimit(tw, th, Platform.isMobileApp)) return null;
 
         const canvas = activeDocument.createElement('canvas');
         canvas.width = tw;
         canvas.height = th;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return null;
+        try {
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
 
-        const mime = mimeForPlan(plan.mime, ext);
-        if (mime === 'image/jpeg') {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, tw, th);
-        }
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(drawable.source, 0, 0, tw, th);
-
-        if (options.op === 'grayscale' || options.op === 'invert') {
-            try {
-                const imageData = ctx.getImageData(0, 0, tw, th);
-                const data = imageData.data;
-                if (options.op === 'grayscale') {
-                    for (let i = 0; i < data.length; i += 4) {
-                        const y = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
-                        data[i] = y;
-                        data[i + 1] = y;
-                        data[i + 2] = y;
-                    }
-                } else {
-                    for (let i = 0; i < data.length; i += 4) {
-                        data[i] = 255 - data[i];
-                        data[i + 1] = 255 - data[i + 1];
-                        data[i + 2] = 255 - data[i + 2];
-                    }
-                }
-                ctx.putImageData(imageData, 0, 0);
-            } catch {
-                // A tainted canvas (cross-origin source that slipped through) cannot be read.
-                return null;
+            const mime = mimeForPlan(plan.mime, ext);
+            if (mime === 'image/jpeg') {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, tw, th);
             }
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(drawable.source, 0, 0, tw, th);
+
+            if (options.op === 'grayscale' || options.op === 'invert') {
+                try {
+                    const imageData = ctx.getImageData(0, 0, tw, th);
+                    const data = imageData.data;
+                    if (options.op === 'grayscale') {
+                        for (let i = 0; i < data.length; i += 4) {
+                            const y = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
+                            data[i] = y;
+                            data[i + 1] = y;
+                            data[i + 2] = y;
+                        }
+                    } else {
+                        for (let i = 0; i < data.length; i += 4) {
+                            data[i] = 255 - data[i];
+                            data[i + 1] = 255 - data[i + 1];
+                            data[i + 2] = 255 - data[i + 2];
+                        }
+                    }
+                    ctx.putImageData(imageData, 0, 0);
+                } catch {
+                    // A tainted canvas (cross-origin source that slipped through) cannot be read.
+                    return null;
+                }
+            }
+
+            const quality = Math.max(0.05, Math.min(1, options.quality));
+            const outBlob = await canvasToBlob(canvas, mime, mime === 'image/png' ? undefined : quality);
+            if (!outBlob || outBlob.size === 0) return null;
+            // Canvas silently falls back to PNG when the requested encoder is unavailable.
+            const declaredMime = (outBlob.type || '').toLowerCase();
+            if (declaredMime && declaredMime !== mime) return null;
+            const outBytes = await outBlob.arrayBuffer();
+            if (!imageBytesMatchExt(outBytes, plan.ext)) return null;
+            if (options.op === 'compress' && outBytes.byteLength >= bytes.byteLength) return null;
+
+            return { bytes: outBytes, newExt: plan.ext };
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
         }
-
-        const quality = Math.max(0.05, Math.min(1, options.quality));
-        const outBlob = await canvasToBlob(canvas, mime, mime === 'image/png' ? undefined : quality);
-        if (!outBlob || outBlob.size === 0) return null;
-        // Canvas silently falls back to PNG when the requested encoder is unavailable.
-        const declaredMime = (outBlob.type || '').toLowerCase();
-        if (declaredMime && declaredMime !== mime) return null;
-        const outBytes = await outBlob.arrayBuffer();
-        if (!imageBytesMatchExt(outBytes, plan.ext)) return null;
-        if (options.op === 'compress' && outBytes.byteLength >= bytes.byteLength) return null;
-
-        return { bytes: outBytes, newExt: plan.ext };
     } finally {
         drawable.release();
     }

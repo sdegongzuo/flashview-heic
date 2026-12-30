@@ -2065,35 +2065,40 @@ export class ImageLightbox {
         watermark = ''
     ): Promise<Blob | null> {
         const normRot = ((this.rotation % 360) + 360) % 360;
-        const drawSource = (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
+        const drawSource = async (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
             const swap = normRot === 90 || normRot === 270;
             const canvas = activeDocument.createElement('canvas');
             canvas.width = swap ? h : w;
             canvas.height = swap ? w : h;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return Promise.resolve(null);
-            if (mime === 'image/jpeg') {
-                // JPEG has no alpha: flatten transparent regions onto white.
-                ctx.fillStyle = '#ffffff';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
-            }
-            ctx.save();
-            ctx.translate(canvas.width / 2, canvas.height / 2);
-            if (normRot !== 0) {
-                ctx.rotate((normRot * Math.PI) / 180);
-            }
-            ctx.drawImage(source, -w / 2, -h / 2, w, h);
-            ctx.restore();
-            if (watermark) {
-                drawWatermark(ctx, canvas.width, canvas.height, watermark);
-            }
-            return new Promise(resolve => {
-                try {
-                    canvas.toBlob(b => resolve(b), mime, quality);
-                } catch {
-                    resolve(null);
+            try {
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return null;
+                if (mime === 'image/jpeg') {
+                    // JPEG has no alpha: flatten transparent regions onto white.
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
                 }
-            });
+                ctx.save();
+                ctx.translate(canvas.width / 2, canvas.height / 2);
+                if (normRot !== 0) {
+                    ctx.rotate((normRot * Math.PI) / 180);
+                }
+                ctx.drawImage(source, -w / 2, -h / 2, w, h);
+                ctx.restore();
+                if (watermark) {
+                    drawWatermark(ctx, canvas.width, canvas.height, watermark);
+                }
+                return await new Promise<Blob | null>(resolve => {
+                    try {
+                        canvas.toBlob(b => resolve(b), mime, quality);
+                    } catch {
+                        resolve(null);
+                    }
+                });
+            } finally {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
         };
 
         try {

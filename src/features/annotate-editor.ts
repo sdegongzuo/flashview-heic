@@ -1,4 +1,4 @@
-import { setIcon } from 'obsidian';
+import { Platform, setIcon } from 'obsidian';
 
 export interface AnnotateLabels {
     title: string;
@@ -52,7 +52,8 @@ type HistoryEntry =
     | { kind: 'op'; op: AnnotationOp }
     | { kind: 'crop'; prevCrop: CropRect | null; nextCrop: CropRect | null };
 
-const MAX_CANVAS_EDGE = 4096;
+const MAX_CANVAS_EDGE_DESKTOP = 4096;
+const MAX_CANVAS_EDGE_MOBILE = 2048;
 const COLOR_PALETTE = ['#ff3b30', '#ffcc00', '#34c759', '#007aff', '#ffffff'] as const;
 const STROKE_MULTIPLIER: Record<StrokeSize, number> = { S: 1.5, M: 3, L: 6 };
 const MOSAIC_RADIUS_MULT: Record<StrokeSize, number> = { S: 8, M: 15, L: 26 };
@@ -87,7 +88,6 @@ export class AnnotateOverlay {
     private sizeBtns = new Map<StrokeSize, HTMLButtonElement>();
 
     private baseCanvas: HTMLCanvasElement | null = null;
-    private baseImageData: ImageData | null = null;
     private workingBaseCanvas: HTMLCanvasElement | null = null;
     private workingBaseCtx: CanvasRenderingContext2D | null = null;
     private baseW = 0;
@@ -195,11 +195,22 @@ export class AnnotateOverlay {
         this.activeCrop = null;
         this.history = [];
         this.ops = [];
-        this.baseCanvas = null;
-        this.baseImageData = null;
-        this.workingBaseCanvas = null;
+        if (this.baseCanvas) {
+            this.baseCanvas.width = 0;
+            this.baseCanvas.height = 0;
+            this.baseCanvas = null;
+        }
+        if (this.workingBaseCanvas) {
+            this.workingBaseCanvas.width = 0;
+            this.workingBaseCanvas.height = 0;
+            this.workingBaseCanvas = null;
+        }
         this.workingBaseCtx = null;
-        this.displayCanvas = null;
+        if (this.displayCanvas) {
+            this.displayCanvas.width = 0;
+            this.displayCanvas.height = 0;
+            this.displayCanvas = null;
+        }
         this.displayCtx = null;
         this.applyCropBtn = null;
         this.resetCropBtn = null;
@@ -225,7 +236,8 @@ export class AnnotateOverlay {
 
         const rotW = swap ? nh : nw;
         const rotH = swap ? nw : nh;
-        const edgeScale = Math.min(1, MAX_CANVAS_EDGE / Math.max(rotW, rotH));
+        const maxEdge = Platform.isMobileApp ? MAX_CANVAS_EDGE_MOBILE : MAX_CANVAS_EDGE_DESKTOP;
+        const edgeScale = Math.min(1, maxEdge / Math.max(rotW, rotH));
 
         this.baseW = Math.max(1, Math.round(rotW * edgeScale));
         this.baseH = Math.max(1, Math.round(rotH * edgeScale));
@@ -245,7 +257,6 @@ export class AnnotateOverlay {
             bctx.restore();
         }
         this.baseCanvas = base;
-        this.baseImageData = null;
 
         const working = activeDocument.createElement('canvas');
         working.width = this.baseW;
@@ -494,9 +505,13 @@ export class AnnotateOverlay {
                         break;
                     }
                     case 'mosaic': {
-                        this.draftOp.points.push(pt);
-                        if (this.mosaicStrokeCells) {
-                            this.applyMosaicAtPoint(pt, this.draftOp.radius, this.draftOp.blockSize, this.mosaicStrokeCells);
+                        const last = this.draftOp.points[this.draftOp.points.length - 1];
+                        const minStep = Math.max(4, this.draftOp.blockSize * 0.45);
+                        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minStep) {
+                            this.draftOp.points.push(pt);
+                            if (this.mosaicStrokeCells) {
+                                this.applyMosaicAtPoint(pt, this.draftOp.radius, this.draftOp.blockSize, this.mosaicStrokeCells);
+                            }
                         }
                         break;
                     }
@@ -577,21 +592,11 @@ export class AnnotateOverlay {
         };
     }
 
-    private ensureBaseImageData(): ImageData | null {
-        if (this.baseImageData) return this.baseImageData;
-        if (!this.baseCanvas) return null;
-        const ctx = this.baseCanvas.getContext('2d');
-        if (!ctx) return null;
-        this.baseImageData = ctx.getImageData(0, 0, this.baseW, this.baseH);
-        return this.baseImageData;
-    }
-
     private applyMosaicAtPoint(pt: Point, radius: number, blockSize: number, painted: Set<string>): void {
         const wctx = this.workingBaseCtx;
-        const imgData = this.ensureBaseImageData();
-        if (!wctx || !imgData) return;
+        const bctx = this.baseCanvas?.getContext('2d');
+        if (!wctx || !bctx) return;
 
-        const data = imgData.data;
         const w = this.baseW;
         const h = this.baseH;
         const minBx = Math.max(0, Math.floor((pt.x - radius) / blockSize));
@@ -617,21 +622,22 @@ export class AnnotateOverlay {
 
                 painted.add(key);
 
+                let blockData: Uint8ClampedArray;
+                try {
+                    blockData = bctx.getImageData(px, py, bw, bh).data;
+                } catch {
+                    continue;
+                }
                 let sumR = 0;
                 let sumG = 0;
                 let sumB = 0;
                 let sumA = 0;
-                let count = 0;
-                for (let y = py; y < py + bh; y++) {
-                    const rowOffset = y * w;
-                    for (let x = px; x < px + bw; x++) {
-                        const idx = (rowOffset + x) * 4;
-                        sumR += data[idx];
-                        sumG += data[idx + 1];
-                        sumB += data[idx + 2];
-                        sumA += data[idx + 3];
-                        count++;
-                    }
+                const count = bw * bh;
+                for (let idx = 0; idx < blockData.length; idx += 4) {
+                    sumR += blockData[idx];
+                    sumG += blockData[idx + 1];
+                    sumB += blockData[idx + 2];
+                    sumA += blockData[idx + 3];
                 }
                 if (count > 0) {
                     const avgR = Math.round(sumR / count);
@@ -674,15 +680,22 @@ export class AnnotateOverlay {
         if (!canvas || !ctx || !working) return;
 
         const bounds = this.getCurrentCropBounds();
-        const cw = Math.max(1, Math.round(bounds.w));
-        const ch = Math.max(1, Math.round(bounds.h));
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(2, activeWindow.devicePixelRatio || 1);
+        const maxDisplayW = rect.width > 16 ? Math.ceil(rect.width * dpr) : bounds.w;
+        const maxDisplayH = rect.height > 16 ? Math.ceil(rect.height * dpr) : bounds.h;
+        const dispScale = Math.min(1, maxDisplayW / Math.max(1, bounds.w), maxDisplayH / Math.max(1, bounds.h));
+        const cw = Math.max(1, Math.round(bounds.w * dispScale));
+        const ch = Math.max(1, Math.round(bounds.h * dispScale));
         if (canvas.width !== cw || canvas.height !== ch) {
             canvas.width = cw;
             canvas.height = ch;
         }
 
+        ctx.save();
         ctx.clearRect(0, 0, cw, ch);
-        ctx.drawImage(working, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, cw, ch);
+        ctx.scale(cw / Math.max(1, bounds.w), ch / Math.max(1, bounds.h));
+        ctx.drawImage(working, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, bounds.w, bounds.h);
 
         ctx.save();
         ctx.translate(-bounds.x, -bounds.y);
@@ -697,6 +710,7 @@ export class AnnotateOverlay {
         if (this.pendingCrop) {
             this.drawCropOverlay(ctx, bounds, this.pendingCrop);
         }
+        ctx.restore();
     }
 
     private drawVectorOp(ctx: CanvasRenderingContext2D, op: AnnotationOp): void {
@@ -939,25 +953,30 @@ export class AnnotateOverlay {
         const out = activeDocument.createElement('canvas');
         out.width = outW;
         out.height = outH;
-        const ctx = out.getContext('2d');
-        if (!ctx) return null;
+        try {
+            const ctx = out.getContext('2d');
+            if (!ctx) return null;
 
-        if (mime === 'image/jpeg') {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, outW, outH);
-        }
-        ctx.drawImage(this.workingBaseCanvas, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, outW, outH);
-        ctx.save();
-        ctx.translate(-bounds.x, -bounds.y);
-        for (const op of this.ops) {
-            this.drawVectorOp(ctx, op);
-        }
-        ctx.restore();
+            if (mime === 'image/jpeg') {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, outW, outH);
+            }
+            ctx.drawImage(this.workingBaseCanvas, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, outW, outH);
+            ctx.save();
+            ctx.translate(-bounds.x, -bounds.y);
+            for (const op of this.ops) {
+                this.drawVectorOp(ctx, op);
+            }
+            ctx.restore();
 
-        const quality = mime === 'image/jpeg' ? 0.92 : undefined;
-        return new Promise<Blob | null>((resolve) => {
-            out.toBlob((blob) => resolve(blob), mime, quality);
-        });
+            const quality = mime === 'image/jpeg' ? 0.92 : undefined;
+            return await new Promise<Blob | null>((resolve) => {
+                out.toBlob((blob) => resolve(blob), mime, quality);
+            });
+        } finally {
+            out.width = 0;
+            out.height = 0;
+        }
     }
 
     private async handleCopy(): Promise<void> {

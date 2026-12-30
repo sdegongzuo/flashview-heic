@@ -266,7 +266,7 @@ export class ImagePasteHandler {
                     `${baseName}.${outExt}`,
                     sourcePath || undefined
                 );
-                const buffer = await outBlob.arrayBuffer();
+                const buffer = outBlob === file ? sourceBytes : await outBlob.arrayBuffer();
                 const created = await app.vault.createBinary(targetPath, buffer);
                 const link = app.fileManager.generateMarkdownLink(created, sourcePath || '');
                 embeds.push(`!${link}`);

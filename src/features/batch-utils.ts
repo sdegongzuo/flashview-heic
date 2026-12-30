@@ -209,13 +209,17 @@ export function bytesEqual(a: ArrayBuffer, b: ArrayBuffer): boolean {
     return true;
 }
 
-/** Upper bound for a canvas we are willing to allocate (64 MP ≈ 256 MB RGBA). */
+/** Upper bound for a canvas we are willing to allocate (64 MP desktop / 24 MP mobile). */
 export const MAX_CANVAS_PIXELS = 64 * 1024 * 1024;
+export const MAX_CANVAS_PIXELS_MOBILE = 24 * 1024 * 1024;
 /** Upper bound for a single canvas edge in pixels. */
 export const MAX_CANVAS_EDGE = 16384;
+export const MAX_CANVAS_EDGE_MOBILE = 8192;
 
 /** True when an image of this size is too large to decode into a canvas safely. */
-export function exceedsCanvasLimit(width: number, height: number): boolean {
+export function exceedsCanvasLimit(width: number, height: number, isMobile = false): boolean {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return true;
-    return width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE || width * height > MAX_CANVAS_PIXELS;
+    const maxEdge = isMobile ? MAX_CANVAS_EDGE_MOBILE : MAX_CANVAS_EDGE;
+    const maxPixels = isMobile ? MAX_CANVAS_PIXELS_MOBILE : MAX_CANVAS_PIXELS;
+    return width > maxEdge || height > maxEdge || width * height > maxPixels;
 }
