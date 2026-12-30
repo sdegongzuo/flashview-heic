@@ -32,6 +32,11 @@ import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { BatchProcessModal, BatchScope } from './features/batch-process';
 import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrenceAtCursor, findEmbedOccurrences, findImageSyntaxAtCursor, readEmbedWidthAt, updateEmbedWidthInEditor } from './features/embed-width';
 import {
+    EmbedScanScheduler,
+    collectMutationScanTargets,
+    isHeicEmbedSrc
+} from './features/embed-observer';
+import {
     ImageLibraryHost,
     ImageLibraryPreset,
     ImageLibraryView,
@@ -1226,9 +1231,9 @@ export default class FlashViewHeicPlugin extends Plugin {
     private observedMap = new WeakMap<Element, ObservedEmbed>();
     private processedEmbeds = new WeakSet<HTMLElement>();
     private mutationObserver: MutationObserver | null = null;
-    private pendingScanRoots = new Set<ParentNode>();
-    private scanScheduled = false;
-    private scanRafId: number | null = null;
+    private observedDocs = new Set<Document>();
+    private windowCleanups = new Map<Window, () => void>();
+    private scanScheduler: EmbedScanScheduler<ParentNode> | null = null;
     private resizeHoverRafId: number | null = null;
     private pendingResizeHoverEvent: { target: EventTarget | null; clientX: number; clientY: number } | null = null;
     private autoInvertMayHaveApplied = false;
@@ -1280,6 +1285,24 @@ export default class FlashViewHeicPlugin extends Plugin {
             { rootMargin: '1000px 0px' }
         );
 
+        this.scanScheduler = new EmbedScanScheduler<ParentNode>({
+            requestAnimationFrame: cb => window.requestAnimationFrame(cb),
+            cancelAnimationFrame: id => window.cancelAnimationFrame(id),
+            setTimeout: (cb, ms) => window.setTimeout(cb, ms),
+            clearTimeout: id => window.clearTimeout(id),
+            scanRoot: root => this.scanRoot(root),
+            getFallbackRoots: () => {
+                const docs = new Set<ParentNode>(this.observedDocs);
+                docs.add(activeDocument);
+                return [...docs];
+            },
+            resolveDisconnectedFallback: root => {
+                const ownerDoc = (root as Node).ownerDocument;
+                if (ownerDoc && ownerDoc.defaultView) return ownerDoc;
+                return activeDocument;
+            }
+        });
+
         // 2. Reading View: instant trigger when already mounted (unmounted nodes are caught by MutationObserver).
         this.registerMarkdownPostProcessor(el => {
             if (el.isConnected) {
@@ -1287,53 +1310,34 @@ export default class FlashViewHeicPlugin extends Plugin {
             }
         });
 
-        // 3. Live Preview / Canvas / Thino / dynamic DOM: MutationObserver batched to animation frame.
+        // 3. Live Preview / Canvas / Knomo / Thino / dynamic DOM: MutationObserver batched to animation frame
+        // with background timer fallback when rAF is paused/throttled during background sync.
         // Attached inside onLayoutReady so we don't scan hundreds of unrelated workspace DOM nodes during startup.
         this.mutationObserver = new MutationObserver(mutations => {
-            for (const m of mutations) {
-                if (m.type === 'attributes') {
-                    const target = m.target;
-                    if (target && target.instanceOf(HTMLElement) && target.classList.contains('internal-embed')) {
-                        this.scheduleScan(target);
-                    }
-                    continue;
-                }
-                const target = m.target;
-                if (
-                    target &&
-                    target.instanceOf(HTMLElement) &&
-                    target.classList.contains('internal-embed') &&
-                    !target.querySelector('.heic-own')
-                ) {
-                    this.scheduleScan(target);
-                }
-                for (let i = 0; i < m.addedNodes.length; i++) {
-                    const node = m.addedNodes[i];
-                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
-                    const el = node as HTMLElement;
-                    if (el.classList.contains('heic-own')) continue;
-                    if (
-                        el.classList.contains('internal-embed') ||
-                        el.querySelector('.internal-embed')
-                    ) {
-                        this.scheduleScan(el.parentElement || el);
-                    }
-                }
+            for (const target of collectMutationScanTargets(mutations)) {
+                this.scheduleScan(target as unknown as ParentNode);
             }
         });
 
-        // 4. Event-driven vault/workspace/visibility triggers (no idle polling interval).
-        this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
+        // 4. Event-driven vault/workspace/visibility/focus triggers (no idle polling interval).
+        this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleAllDocsScan()));
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
             this.pool?.sweepCancelled();
             this.flushPendingCacheRevokes();
             this.scheduleScan(activeDocument);
         }));
-        this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.workspace.on('window-open', (_win, openedWin) => {
+            this.observeWindow(openedWin);
+            this.scheduleScan(openedWin.document);
+        }));
+        this.registerEvent(this.app.workspace.on('window-close', (_win, closedWin) => {
+            this.unobserveWindow(closedWin);
+        }));
+        this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleAllDocsScan()));
         this.registerEvent(this.app.vault.on('create', f => {
             if (f instanceof TFile && this.isHeicPath(f.path)) {
                 if (this.heicIndexBuilt) this.indexHeicFile(f);
-                this.scheduleScan(activeDocument);
+                this.scheduleAllDocsScan();
             }
         }));
         this.registerEvent(this.app.vault.on('delete', f => {
@@ -1347,61 +1351,66 @@ export default class FlashViewHeicPlugin extends Plugin {
             }
             if (f instanceof TFile && this.isHeicPath(f.path)) {
                 if (this.heicIndexBuilt) this.indexHeicFile(f);
-                this.scheduleScan(activeDocument);
+                this.scheduleAllDocsScan();
             }
         }));
         this.registerEvent(this.app.vault.on('modify', f => {
             if (!(f instanceof TFile)) return;
-            if (!this.isHeicPath(f.path)) return;
+            if (!this.isHeicPath(f.path)) {
+                // External sync updates to .md notes can trigger async re-renders in dynamic views
+                // (e.g. Knomo/Thino/Dataview) after metadataCache.resolved; schedule one debounced rescan.
+                if (f.extension.toLowerCase() === 'md') {
+                    this.scanScheduler?.scheduleDeferred(180);
+                }
+                return;
+            }
             const newKey = this.cacheKey(f);
             // Only re-render embeds whose rendered file version actually changed.
-            activeDocument.querySelectorAll('.internal-embed').forEach(el => {
-                if (!(el.instanceOf(HTMLElement))) return;
-                const rawSrc = el.getAttribute('src');
-                if (!rawSrc) return;
-                const src = rawSrc.split('|')[0].trim();
-                const resolved = this.resolveHeicFile(src);
-                if (resolved && resolved.path === f.path && el.getAttribute('data-heic-key') !== newKey) {
-                    this.processedEmbeds.delete(el);
-                    this.scheduleScan(el);
-                }
-            });
-        }));
-        this.registerDomEvent(activeDocument, 'visibilitychange', () => {
-            if (activeDocument.visibilityState === 'visible') {
-                this.scheduleScan(activeDocument);
+            const docs = new Set<Document>(this.observedDocs);
+            docs.add(activeDocument);
+            for (const doc of docs) {
+                doc.querySelectorAll('.internal-embed').forEach(el => {
+                    if (!(el.instanceOf(HTMLElement))) return;
+                    const rawSrc = el.getAttribute('src');
+                    if (!rawSrc) return;
+                    const src = rawSrc.split('|')[0].trim();
+                    const resolved = this.resolveHeicFile(src);
+                    if (resolved && resolved.path === f.path && el.getAttribute('data-heic-key') !== newKey) {
+                        this.processedEmbeds.delete(el);
+                        this.scheduleScan(el);
+                    }
+                });
             }
-        });
+        }));
         this.app.workspace.onLayoutReady(() => {
             if (this.unloaded) return;
-            this.mutationObserver?.observe(activeDocument.body, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ['src']
-            });
-            this.scheduleScan(activeDocument);
+            this.observeWindow(window);
+            if (activeWindow && activeWindow !== window) {
+                this.observeWindow(activeWindow);
+            }
+            this.scheduleAllDocsScan();
         });
     }
 
     onunload() {
         this.unloaded = true;
-        if (this.scanRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.scanRafId);
-            this.scanRafId = null;
-        }
-        this.scanScheduled = false;
+        this.scanScheduler?.dispose();
+        this.scanScheduler = null;
         if (this.resizeHoverRafId !== null) {
             activeWindow.cancelAnimationFrame(this.resizeHoverRafId);
             this.resizeHoverRafId = null;
         }
         this.pendingResizeHoverEvent = null;
         this.autoInvertCache.clear();
+        for (const cleanup of this.windowCleanups.values()) {
+            cleanup();
+        }
+        this.windowCleanups.clear();
+        this.observedDocs.clear();
         this.mutationObserver?.disconnect();
         this.mutationObserver = null;
         this.intersectionObserver?.disconnect();
         this.intersectionObserver = null;
-        this.pendingScanRoots.clear();
 
         this.pool?.dispose();
         this.webCodecsWorker?.dispose();
@@ -1454,23 +1463,69 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     /* ---- Instant DOM scanning (no 300ms polling) --------------------------- */
 
+    private observeWindow(win: Window) {
+        if (this.unloaded) return;
+        const doc = win.document;
+        if (doc?.body && this.mutationObserver && !this.observedDocs.has(doc)) {
+            this.observedDocs.add(doc);
+            this.mutationObserver.observe(doc.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['src', 'class']
+            });
+        }
+        if (this.windowCleanups.has(win)) return;
+        const onVisible = () => {
+            if (doc.visibilityState === 'visible') {
+                this.scheduleScan(doc);
+            }
+        };
+        const onFocus = () => {
+            this.scheduleScan(doc);
+        };
+        doc.addEventListener('visibilitychange', onVisible);
+        win.addEventListener('focus', onFocus);
+        this.windowCleanups.set(win, () => {
+            doc.removeEventListener('visibilitychange', onVisible);
+            win.removeEventListener('focus', onFocus);
+            this.observedDocs.delete(doc);
+        });
+    }
+
+    private unobserveWindow(win: Window) {
+        const cleanup = this.windowCleanups.get(win);
+        if (cleanup) {
+            this.windowCleanups.delete(win);
+            cleanup();
+        }
+    }
+
+    private scheduleAllDocsScan() {
+        const docs = new Set<ParentNode>(this.observedDocs);
+        docs.add(activeDocument);
+        for (const doc of docs) {
+            this.scheduleScan(doc);
+        }
+    }
+
     private scheduleScan(root: ParentNode) {
         if (this.unloaded) return;
-        this.pendingScanRoots.add(root);
-        if (this.scanScheduled) return;
-        this.scanScheduled = true;
-        this.scanRafId = activeWindow.requestAnimationFrame(() => {
-            this.scanRafId = null;
-            this.scanScheduled = false;
-            if (this.unloaded) {
-                this.pendingScanRoots.clear();
+        this.scanScheduler?.schedule(root);
+    }
+
+    private hideNativeEmbedChildren(el: HTMLElement) {
+        el.childNodes.forEach(child => {
+            if (child.nodeType === Node.TEXT_NODE) {
+                if (child.textContent && child.textContent.trim().length > 0) {
+                    child.textContent = '';
+                }
                 return;
             }
-            const roots = [...this.pendingScanRoots];
-            this.pendingScanRoots.clear();
-            for (const r of roots) {
-                this.scanRoot(r);
-            }
+            if (!(child.instanceOf(HTMLElement))) return;
+            if (child.hasClass('heic-own')) return;
+            if (child.hasClass('heic-hidden')) return;
+            child.addClass('heic-hidden');
         });
     }
 
@@ -1486,29 +1541,15 @@ export default class FlashViewHeicPlugin extends Plugin {
         for (const el of embeds) {
             if (!el.isConnected) continue;
             const rawSrc = el.getAttribute('src');
-            if (!rawSrc) continue;
+            if (!isHeicEmbedSrc(rawSrc)) continue;
 
-            const src = rawSrc.split('|')[0].trim();
-            const lower = src.toLowerCase();
-            if (!lower.endsWith('.heic') && !lower.endsWith('.heif')) continue;
-
-            this.ensureRendered(el, src);
+            const src = (rawSrc as string).split('|')[0].trim();
+            if (!this.ensureRendered(el, src)) continue;
 
             const visual = el.querySelector('.heic-image');
             if (visual && visual.instanceOf(HTMLElement)) this.applySize(el, visual);
 
-            el.childNodes.forEach(child => {
-                if (child.nodeType === Node.TEXT_NODE) {
-                    if (child.textContent && child.textContent.trim().length > 0) {
-                        child.textContent = '';
-                    }
-                    return;
-                }
-                if (!(child.instanceOf(HTMLElement))) return;
-                if (child.hasClass('heic-own')) return;
-                if (child.hasClass('heic-hidden')) return;
-                child.addClass('heic-hidden');
-            });
+            this.hideNativeEmbedChildren(el);
         }
 
         // Skip scanning all standard <img> elements when auto-invert is off and nothing remains to clear.
@@ -1613,13 +1654,16 @@ export default class FlashViewHeicPlugin extends Plugin {
         return null;
     }
 
-    private ensureRendered(embed: HTMLElement, src: string) {
-        if (this.processedEmbeds.has(embed) && embed.querySelector('.heic-own')) return;
+    private ensureRendered(embed: HTMLElement, src: string): boolean {
+        if (this.processedEmbeds.has(embed) && embed.querySelector('.heic-own')) return true;
 
         const file = this.resolveHeicFile(src);
-        if (!file) return;
+        if (!file) return false;
 
         const key = this.cacheKey(file);
+        if (this.pendingImageSwaps.has(embed) && embed.getAttribute('data-heic-key') === key) {
+            return true;
+        }
         this.processedEmbeds.add(embed);
         embed.setAttribute('data-heic-key', key);
         // Remove any stale cloned .heic-own placeholders left over from framework innerHTML copies.
@@ -1631,7 +1675,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             this.debugLog('ensure:cache', file.name);
             this.remember(key, cached);
             this.showCachedImage(embed, file, cached, src);
-            return;
+            return true;
         }
 
         // 2. Active decode job for this exact file version -> instant zero-flash handoff / join!
@@ -1655,7 +1699,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 if (cloneCtx) {
                     cloneCtx.drawImage(activeJob.fullCanvas, 0, 0);
                     clone.setAttribute('data-heic-painted', 'full');
-                    return;
+                    return true;
                 }
                 clone.remove();
             }
@@ -1686,7 +1730,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                         mountedCanvas: previewClone,
                         paintedFull: false
                     });
-                    return;
+                    return true;
                 }
                 previewClone.remove();
             }
@@ -1712,7 +1756,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 mountedCanvas: null,
                 paintedFull: false
             });
-            return;
+            return true;
         }
 
         // 3. No active job yet: mount clean empty box (only show "Decoding HEIC…" if still waiting
@@ -1751,11 +1795,12 @@ export default class FlashViewHeicPlugin extends Plugin {
             this.debugLog('ensure:start-sync', file.name);
             armDelayedLabel();
             void this.startOrJoinDecode(obsEntry);
-            return;
+            return true;
         }
 
         this.observedMap.set(placeholder, obsEntry);
         this.intersectionObserver?.observe(placeholder);
+        return true;
     }
 
     private handleIntersections(entries: IntersectionObserverEntry[]) {
@@ -3863,7 +3908,14 @@ export default class FlashViewHeicPlugin extends Plugin {
         const commit = (ok: boolean) => {
             if (settled) return;
             settled = true;
-            if (this.pendingImageSwaps.get(embed) !== token || !embed.isConnected) {
+            const isCurrent = this.pendingImageSwaps.get(embed) === token;
+            if (isCurrent) {
+                this.pendingImageSwaps.delete(embed);
+            }
+            if (!isCurrent || !embed.isConnected) {
+                if (isCurrent) {
+                    this.processedEmbeds.delete(embed);
+                }
                 if (replaceEl && replaceEl.tagName === 'CANVAS' && !replaceEl.isConnected) {
                     resetCanvasSize(replaceEl as HTMLCanvasElement);
                 }
@@ -3895,6 +3947,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             } else if (!img.isConnected) {
                 embed.appendChild(img);
             }
+            this.hideNativeEmbedChildren(embed);
         };
 
         img.addEventListener('load', () => {
