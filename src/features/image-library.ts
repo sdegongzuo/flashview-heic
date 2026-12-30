@@ -174,6 +174,7 @@ export class ImageLibraryView extends ItemView {
     /** Cached result of indexState.isReady() for render/delete checks. */
     private indexReady = false;
     private linksVersion = 0;
+    private deleting = false;
 
     private countEl: HTMLElement | null = null;
     private selectedEl: HTMLElement | null = null;
@@ -534,7 +535,27 @@ export class ImageLibraryView extends ItemView {
 
         if (this.shownFiles.length === 0) {
             if (this.filter === 'unused' && !this.indexReady) return;
-            body.createDiv({ cls: 'flashview-library-empty', text: msg.libraryEmpty });
+            const hasFilter = this.filter !== 'all' || this.query.trim().length > 0;
+            if (hasFilter && this.allFiles.length > 0) {
+                const empty = body.createDiv({ cls: 'flashview-library-empty' });
+                empty.createDiv({ cls: 'flashview-library-empty-text', text: msg.libraryNoMatch });
+                const clearBtn = empty.createEl('button', {
+                    cls: 'flashview-library-btn flashview-library-empty-btn',
+                    text: msg.libraryClearFilter,
+                    attr: { type: 'button' }
+                });
+                clearBtn.addEventListener('click', () => {
+                    this.query = '';
+                    this.filter = 'all';
+                    if (this.searchInput) this.searchInput.value = '';
+                    if (this.filterSelect) this.filterSelect.value = 'all';
+                    this.shownFiles = this.computeShown();
+                    this.pruneSelectionToShown();
+                    this.render();
+                });
+            } else {
+                body.createDiv({ cls: 'flashview-library-empty', text: msg.libraryEmpty });
+            }
             return;
         }
 
@@ -779,7 +800,7 @@ export class ImageLibraryView extends ItemView {
         this.selectedEl?.setText(count > 0 ? getMessages().librarySelected(count) : '');
         this.selectedEl?.toggleClass('is-visible', count > 0);
         if (this.deleteBtn) {
-            this.deleteBtn.disabled = count === 0;
+            this.deleteBtn.disabled = count === 0 || this.deleting;
             this.deleteBtn.toggleClass('is-hidden', count === 0);
         }
         if (this.batchBtn) {
@@ -808,9 +829,13 @@ export class ImageLibraryView extends ItemView {
     }
 
     private async deleteSelected(): Promise<void> {
-        const msg = getMessages();
+        if (this.deleting) return;
         const files = this.selectedFiles();
         if (files.length === 0) return;
+        this.deleting = true;
+        if (this.deleteBtn) this.deleteBtn.disabled = true;
+        try {
+        const msg = getMessages();
         const shownSet = new Set(this.shownFiles.map(f => f.path));
         const hidden = files.filter(f => !shownSet.has(f.path)).length;
         const sample = files.slice(0, 6).map(f => f.path).join(', ') + (files.length > 6 ? `, +${files.length - 6}` : '');
@@ -864,5 +889,9 @@ export class ImageLibraryView extends ItemView {
         if (skippedReferenced > 0) new Notice(msg.librarySkipReferenced(skippedReferenced), 6000);
         if (failed > 0) new Notice(msg.libraryTrashFailed(failed), 5000);
         this.refresh();
+        } finally {
+            this.deleting = false;
+            this.updateSelectionState();
+        }
     }
 }

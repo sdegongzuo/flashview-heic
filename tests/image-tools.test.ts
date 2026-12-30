@@ -86,6 +86,10 @@ describe('embed-width helpers', () => {
         expect(readEmbedWidth('![alt|480](img/a.png)', file)).toEqual({ matched: true, width: 480 });
         expect(readEmbedWidth('![alt](img/a.png)', file)).toEqual({ matched: true, width: null });
         expect(readEmbedWidth('![[b.png|300]]', file)).toEqual({ matched: false, width: null });
+        const paren = { path: 'img/photo (1).heic', name: 'photo (1).heic' };
+        expect(readEmbedWidth('![alt|320](img/photo (1).heic)', paren)).toEqual({ matched: true, width: 320 });
+        expect(readEmbedWidth('![alt](<img/photo (1).heic>)', paren)).toEqual({ matched: true, width: null });
+        expect(readEmbedWidth('![[photo (1).heic|280]]', paren)).toEqual({ matched: true, width: 280 });
     });
 
     it('finds the nearest embed line to the cursor', () => {
@@ -214,6 +218,8 @@ describe('paste naming and format helpers', () => {
         expect(buildPastedBaseNames('clip', { noteName: '', date }, 3)).toEqual(['clip-1', 'clip-2', 'clip-3']);
         expect(buildPastedBaseNames('  ', { noteName: 'A', date }, 1)).toEqual(['image-01']);
         expect(buildPastedBaseNames('bad/name:{n}', { noteName: 'A', date }, 1)).toEqual(['badname01']);
+        // $ patterns in the note name must be inserted literally, not expanded by String.replace.
+        expect(buildPastedBaseNames('{note}-{n}', { noteName: 'A$&B$$C$`D', date }, 1)).toEqual(['A$&B$$C$`D-01']);
     });
 
     it('only re-encodes screenshot-like formats', () => {

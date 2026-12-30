@@ -259,6 +259,7 @@ export class ImageLightbox {
 
     private onKeyDown = (event: KeyboardEvent) => {
         if (this.closed) return;
+        if (event.isComposing || event.keyCode === 229) return;
 
         if (this.shortcutsOverlay?.isOpen()) {
             this.shortcutsOverlay.handleKeyDown(event);
@@ -299,6 +300,20 @@ export class ImageLightbox {
         const key = event.key;
         const lower = key.toLowerCase();
         const mod = event.ctrlKey || event.metaKey;
+
+        // Let form controls and keyboard-focused buttons handle their own keys natively
+        // (range sliders, checkboxes, Space/Enter button activation) instead of being
+        // hijacked as lightbox shortcuts.
+        const target = event.target as HTMLElement | null;
+        if (target && typeof target.tagName === 'string') {
+            const tag = target.tagName;
+            if (target.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                return;
+            }
+            if (tag === 'BUTTON' && (key === ' ' || key === 'Enter')) {
+                return;
+            }
+        }
 
         if (mod && lower === 'c') {
             const selectedText = activeWindow.getSelection()?.toString() ?? '';
@@ -341,7 +356,7 @@ export class ImageLightbox {
                     this.closeExportMenu();
                 } else if (this.infoOpen) {
                     this.toggleInfo(false);
-                } else if (this.slideshow?.isPlaying()) {
+                } else if (this.slideshow?.isActive()) {
                     this.slideshow.stop();
                 } else {
                     this.close();
@@ -369,7 +384,7 @@ export class ImageLightbox {
             case ' ':
                 event.preventDefault();
                 event.stopPropagation();
-                if (this.slideshow?.isPlaying()) {
+                if (this.slideshow?.isActive() && !event.shiftKey) {
                     this.slideshow.toggle();
                 } else {
                     this.navigate(event.shiftKey ? -1 : 1);
@@ -560,6 +575,13 @@ export class ImageLightbox {
                 item.url = undefined;
                 item.fullUrl = undefined;
                 this.showCurrentItem();
+                return;
+            }
+            // Only surface a failure when an image was actually requested; clearing src or
+            // switching to an item with no URL must not show a stale error toast.
+            if (this.imgEl.getAttribute('src')) {
+                this.setLoading(false);
+                this.showToast(getMessages().unableToLoadImage);
             }
         });
 
@@ -843,6 +865,8 @@ export class ImageLightbox {
         this.updateChrome();
         this.updateActiveThumbnail();
         this.closeExportMenu();
+        this.closeMoreMenu();
+        this.closeScopeMenu();
         this.shareReady = null;
         if (this.infoOpen) void this.refreshInfoPanel();
         if (this.livePhoto && this.host.app) {
@@ -856,6 +880,11 @@ export class ImageLightbox {
                 this.imgEl.removeClass('is-invisible');
                 this.imgEl.src = item.url;
                 this.imgEl.alt = item.name;
+            } else {
+                // Never leave the previous image visible/copyable when the new item has no URL.
+                this.imgEl.removeAttribute('src');
+                this.imgEl.addClass('is-invisible');
+                this.showToast(getMessages().unableToLoadImage);
             }
             this.schedulePrefetchNeighbors();
             return;
@@ -880,6 +909,8 @@ export class ImageLightbox {
             this.imgEl.src = item.previewUrl;
             this.imgEl.alt = item.name;
         } else {
+            // Drop any previous item's image so annotate/copy can never act on a stale picture.
+            this.imgEl.removeAttribute('src');
             this.imgEl.addClass('is-invisible');
             this.setLoading(true, getMessages().decodingFile(item.name));
         }
@@ -1412,7 +1443,7 @@ export class ImageLightbox {
             setIcon(this.renameBtn, 'pencil');
             this.renameBtn.addEventListener('click', event => {
                 event.stopPropagation();
-                this.renameBtn?.blur();
+                if (event.detail > 0) this.renameBtn?.blur();
                 this.openInlineRename();
             });
         }
@@ -1423,7 +1454,7 @@ export class ImageLightbox {
         });
         this.counterBtn.addEventListener('click', event => {
             event.stopPropagation();
-            this.counterBtn.blur();
+            if (event.detail > 0) this.counterBtn.blur();
             if (this.currentItem?.file && this.host.collectGalleryForScope) {
                 this.toggleScopeMenu();
             }
@@ -1435,7 +1466,7 @@ export class ImageLightbox {
         });
         this.statusBadgeEl.addEventListener('click', event => {
             event.stopPropagation();
-            this.statusBadgeEl.blur();
+            if (event.detail > 0) this.statusBadgeEl.blur();
             this.resetTransform(true);
         });
 
@@ -1448,11 +1479,12 @@ export class ImageLightbox {
         // Mobile always uses the compact toolbar so the bar stays inside the pill and the
         // remaining actions live in the overflow menu.
         const compactToolbar = this.isMobile || this.host.settings.toolbarStyle !== 'expanded';
+        const modKey = Platform.isMacOS ? '⌘' : 'Ctrl';
 
         // Group 1: Core image actions
         this.button(bar, 'rotate-cw', msg.rotate90, () => this.rotateBy(90));
         this.annotateBtn = this.button(bar, 'crop', msg.annotateButton, () => this.openAnnotate());
-        this.button(bar, 'copy', msg.copyImage, () => { void this.copyCurrentImage(); });
+        this.button(bar, 'copy', msg.copyImage(modKey), () => { void this.copyCurrentImage(); });
         this.infoBtn = this.button(bar, 'info', msg.infoButton, () => this.toggleInfo());
         this.exportBtn = this.button(bar, 'download', msg.exportMenu, () => this.toggleExportMenu());
 
@@ -1505,7 +1537,7 @@ export class ImageLightbox {
             });
             this.oneToOneBtn.addEventListener('click', event => {
                 event.stopPropagation();
-                this.oneToOneBtn?.blur();
+                if (event.detail > 0) this.oneToOneBtn?.blur();
                 this.toggleOneToOneZoom();
             });
             this.button(bar, 'zoom-in', msg.zoomInShortcut, () => this.zoomBy(1.35));
@@ -1536,7 +1568,7 @@ export class ImageLightbox {
         setIcon(btn, icon);
         btn.addEventListener('click', event => {
             event.stopPropagation();
-            btn.blur();
+            if (event.detail > 0) btn.blur();
             onClick();
         });
         return btn;
@@ -1552,7 +1584,7 @@ export class ImageLightbox {
             btn.addEventListener('pointerdown', event => event.stopPropagation());
             btn.addEventListener('click', event => {
                 event.stopPropagation();
-                btn.blur();
+                if (event.detail > 0) btn.blur();
                 this.navigate(delta);
             });
             return btn;
@@ -1632,7 +1664,7 @@ export class ImageLightbox {
             }
             tile.addEventListener('click', event => {
                 event.stopPropagation();
-                tile.blur();
+                if (event.detail > 0) tile.blur();
                 this.goTo(idx);
             });
             this.thumbEls[idx] = tile;
@@ -2134,7 +2166,7 @@ export class ImageLightbox {
         setIcon(closeBtn, 'x');
         closeBtn.addEventListener('click', event => {
             event.stopPropagation();
-            closeBtn.blur();
+            if (event.detail > 0) closeBtn.blur();
             this.toggleInfo(false);
         });
 
@@ -2304,7 +2336,7 @@ export class ImageLightbox {
             copyBtn.createSpan({ text: msg.copyEmbedLink });
             copyBtn.addEventListener('click', event => {
                 event.stopPropagation();
-                copyBtn.blur();
+                if (event.detail > 0) copyBtn.blur();
                 const embed = `![[${vaultPath}]]`;
                 void this.copyText(embed).then(ok => {
                     this.showToast(ok ? msg.embedLinkCopied : msg.copyTextFailed);
@@ -2320,7 +2352,7 @@ export class ImageLightbox {
             });
             resizedBtn.addEventListener('click', event => {
                 event.stopPropagation();
-                resizedBtn.blur();
+                if (event.detail > 0) resizedBtn.blur();
                 void this.copyText(`![[${vaultPath}|600]]`).then(ok => {
                     this.showToast(ok ? msg.resizedEmbedCopied : msg.copyTextFailed);
                 });
@@ -2335,7 +2367,7 @@ export class ImageLightbox {
                 });
                 captionBtn.addEventListener('click', event => {
                     event.stopPropagation();
-                    captionBtn.blur();
+                    if (event.detail > 0) captionBtn.blur();
                     void this.copyText(captionText).then(ok => {
                         this.showToast(ok ? msg.captionCopied : msg.copyTextFailed);
                     });
@@ -2365,7 +2397,7 @@ export class ImageLightbox {
                     noteBtn.createSpan({ cls: 'heic-info-backlink-name', text: note.basename });
                     noteBtn.addEventListener('click', event => {
                         event.stopPropagation();
-                        noteBtn.blur();
+                        if (event.detail > 0) noteBtn.blur();
                         this.close();
                         void app.workspace.getLeaf(false).openFile(note);
                     });
@@ -2415,7 +2447,7 @@ export class ImageLightbox {
             btn.createSpan({ text: label });
             btn.addEventListener('click', event => {
                 event.stopPropagation();
-                btn.blur();
+                if (event.detail > 0) btn.blur();
                 onClick();
             });
         };
@@ -2434,8 +2466,7 @@ export class ImageLightbox {
     private toggleExportMenu(force?: boolean) {
         const open = force ?? !this.exportOpen;
         if (open) {
-            if (this.filmstripMenuOpen) this.closeFilmstripMenu();
-            if (this.moreMenuOpen) this.closeMoreMenu();
+            this.closeAllPopovers();
             if (!this.exportMenuEl) this.buildExportMenu();
         }
         this.exportOpen = open;
@@ -2469,6 +2500,15 @@ export class ImageLightbox {
         }
     }
 
+    /** Close every mutually exclusive top-bar popover. */
+    private closeAllPopovers() {
+        this.closeExportMenu();
+        this.closeMoreMenu();
+        this.closeFilmstripMenu();
+        this.closeScopeMenu();
+        this.closeTrashConfirm();
+    }
+
     private closeExportMenu() {
         if (!this.exportOpen) return;
         this.exportOpen = false;
@@ -2496,7 +2536,7 @@ export class ImageLightbox {
         toggleBtn.createSpan({ cls: 'heic-filmstrip-switch-knob' });
         toggleBtn.addEventListener('click', event => {
             event.stopPropagation();
-            toggleBtn.blur();
+            if (event.detail > 0) toggleBtn.blur();
             this.toggleFilmstrip();
         });
         this.filmstripToggleBtn = toggleBtn;
@@ -2520,7 +2560,7 @@ export class ImageLightbox {
             btn.createSpan({ text: item.label });
             btn.addEventListener('click', event => {
                 event.stopPropagation();
-                btn.blur();
+                if (event.detail > 0) btn.blur();
                 this.setFilmstripPosition(item.value);
             });
             this.filmstripPosBtns.set(item.value, btn);
@@ -2598,8 +2638,7 @@ export class ImageLightbox {
         if (this.items.length <= 1) return;
         const open = force ?? !this.filmstripMenuOpen;
         if (open) {
-            if (this.exportOpen) this.closeExportMenu();
-            if (this.moreMenuOpen) this.closeMoreMenu();
+            this.closeAllPopovers();
             if (!this.filmstripMenuEl) this.buildFilmstripMenu();
         }
         this.filmstripMenuOpen = open;
@@ -2839,11 +2878,7 @@ export class ImageLightbox {
         const item = this.currentItem;
         if (!item?.file || !this.host.app || this.renaming) return;
         this.slideshow?.stop();
-        this.closeScopeMenu();
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
 
         this.renaming = true;
         this.nameEl.addClass('is-hidden');
@@ -3000,10 +3035,7 @@ export class ImageLightbox {
     private openTrashConfirm() {
         if (!this.currentItem?.file || !this.host.app) return;
         this.slideshow?.stop();
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
+        this.closeAllPopovers();
         if (!this.trashMenuEl) this.buildTrashConfirm();
         if (this.trashRemoveEmbedsInput) {
             this.trashRemoveEmbedsInput.checked = this.currentScope === 'note';
@@ -3111,7 +3143,7 @@ export class ImageLightbox {
             btn.createSpan({ text: entry.label });
             btn.addEventListener('click', event => {
                 event.stopPropagation();
-                btn.blur();
+                if (event.detail > 0) btn.blur();
                 this.switchGalleryScope(entry.value);
             });
             this.scopeBtns.set(entry.value, btn);
@@ -3142,10 +3174,7 @@ export class ImageLightbox {
     private toggleScopeMenu(force?: boolean) {
         const open = force ?? !this.scopeMenuOpen;
         if (open) {
-            this.closeExportMenu();
-            this.closeMoreMenu();
-            this.closeFilmstripMenu();
-            this.closeTrashConfirm();
+            this.closeAllPopovers();
             if (!this.scopeMenuEl) this.buildScopeMenu();
         }
         this.scopeMenuOpen = open;
@@ -3216,11 +3245,9 @@ export class ImageLightbox {
         }
         this.slideshow?.stop();
         this.livePhoto?.stop();
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
+        this.cancelInlineRename();
+        if (this.infoOpen) this.toggleInfo(false);
 
         if (!this.compareOverlay) {
             this.compareOverlay = new CompareOverlay(this.root, {
@@ -3231,7 +3258,8 @@ export class ImageLightbox {
                 swap: msg.compareSwap,
                 close: msg.closeShortcut,
                 selectSecondImage: msg.compareSelectSecond,
-                loading: msg.compareLoading
+                loading: msg.compareLoading,
+                failed: msg.compareFailed
             });
         }
 
@@ -3268,11 +3296,9 @@ export class ImageLightbox {
         }
         this.slideshow?.stop();
         this.livePhoto?.stop();
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
+        this.cancelInlineRename();
+        if (this.infoOpen) this.toggleInfo(false);
 
         if (!this.annotateOverlay) {
             this.annotateOverlay = new AnnotateOverlay(
@@ -3286,7 +3312,7 @@ export class ImageLightbox {
                     toolMosaic: msg.annotateMosaic,
                     applyCrop: msg.annotateApplyCrop,
                     resetCrop: msg.annotateResetCrop,
-                    undo: msg.annotateUndo,
+                    undo: msg.annotateUndo(Platform.isMacOS ? '⌘' : 'Ctrl'),
                     clear: msg.annotateClear,
                     copyImage: msg.annotateCopy,
                     exportPng: msg.annotateExportPng,
@@ -3294,7 +3320,8 @@ export class ImageLightbox {
                     close: msg.closeShortcut,
                     copiedToast: msg.annotateCopied,
                     cropAppliedToast: msg.annotateCropApplied,
-                    nothingToUndo: msg.annotateNothingToUndo
+                    nothingToUndo: msg.annotateNothingToUndo,
+                    discardConfirm: msg.annotateDiscardConfirm
                 },
                 {
                     onCopyBlob: async blob => {
@@ -3328,11 +3355,7 @@ export class ImageLightbox {
 
     private toggleSlideshow() {
         if (this.items.length <= 1 || !this.slideshow) return;
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
         this.slideshow.toggle();
     }
 
@@ -3346,11 +3369,9 @@ export class ImageLightbox {
         }
         this.slideshow?.stop();
         this.livePhoto?.stop();
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
+        this.cancelInlineRename();
+        if (this.infoOpen) this.toggleInfo(false);
 
         if (!this.gridOverlay) {
             this.gridOverlay = new GalleryGridOverlay(
@@ -3366,7 +3387,13 @@ export class ImageLightbox {
                     this.goTo(selectedIndex);
                 },
                 () => {
-                    this.host.onClosed?.();
+                    if (!this.closed) {
+                        try {
+                            this.root.focus({ preventScroll: true });
+                        } catch {
+                            // Ignore focus errors.
+                        }
+                    }
                 }
             );
         }
@@ -3413,11 +3440,7 @@ export class ImageLightbox {
     /* ---- Keyboard Shortcuts Cheatsheet (?) -------------------------------- */
 
     private toggleShortcuts() {
-        this.closeExportMenu();
-        this.closeMoreMenu();
-        this.closeFilmstripMenu();
-        this.closeScopeMenu();
-        this.closeTrashConfirm();
+        this.closeAllPopovers();
 
         if (!this.shortcutsOverlay) {
             this.shortcutsOverlay = new ShortcutsOverlay(this.root, () => {
@@ -3429,7 +3452,9 @@ export class ImageLightbox {
                         {
                             title: msg.shortcutsGroupNav,
                             items: [
-                                { keys: ['←', '→', 'Space'], desc: msg.shortcutNavPrevNext },
+                                { keys: ['←', '→', 'PageUp', 'PageDown'], desc: msg.shortcutNavPrevNext },
+                                { keys: ['A', 'D', 'J', 'K'], desc: msg.shortcutNavVim },
+                                { keys: ['Shift+Space'], desc: msg.shortcutNavPrevAlt },
                                 { keys: ['Home', 'End'], desc: msg.shortcutNavFirstLast },
                                 { keys: ['G'], desc: msg.shortcutNavGrid },
                                 { keys: ['P'], desc: msg.shortcutNavSlideshow },
@@ -3438,10 +3463,10 @@ export class ImageLightbox {
                         {
                             title: msg.shortcutsGroupView,
                             items: [
-                                { keys: ['+', '-'], desc: msg.shortcutViewZoom },
+                                { keys: ['+', '-', '=', '↑', '↓'], desc: msg.shortcutViewZoom },
                                 { keys: ['0'], desc: msg.shortcutViewReset },
                                 { keys: ['1'], desc: msg.shortcutViewOneToOne },
-                                { keys: ['R'], desc: msg.shortcutViewRotate },
+                                { keys: ['R', 'Shift+R'], desc: msg.shortcutViewRotate },
                                 { keys: ['T'], desc: msg.shortcutViewFilmstrip },
                                 { keys: ['H'], desc: msg.shortcutViewChrome },
                                 { keys: ['B'], desc: msg.shortcutViewBg },
@@ -3454,7 +3479,7 @@ export class ImageLightbox {
                                 { keys: ['E'], desc: msg.shortcutToolInfo },
                                 { keys: ['C'], desc: msg.shortcutToolCompare },
                                 { keys: ['M'], desc: msg.shortcutToolAnnotate },
-                                { keys: ['Ctrl+C'], desc: msg.shortcutToolCopy },
+                                { keys: [Platform.isMacOS ? '⌘C' : 'Ctrl+C'], desc: msg.shortcutToolCopy },
                                 { keys: ['Delete'], desc: msg.shortcutToolTrash },
                                 { keys: ['?'], desc: msg.shortcutToolShortcuts },
                                 { keys: ['Esc'], desc: msg.shortcutToolClose },
@@ -3501,7 +3526,7 @@ export class ImageLightbox {
             }
             btn.addEventListener('click', event => {
                 event.stopPropagation();
-                btn.blur();
+                if (event.detail > 0) btn.blur();
                 this.closeMoreMenu();
                 onClick();
             });
@@ -3587,10 +3612,7 @@ export class ImageLightbox {
     private toggleMoreMenu(force?: boolean) {
         const open = force ?? !this.moreMenuOpen;
         if (open) {
-            this.closeExportMenu();
-            this.closeFilmstripMenu();
-            this.closeScopeMenu();
-            this.closeTrashConfirm();
+            this.closeAllPopovers();
             this.populateMoreMenu();
         }
         this.moreMenuOpen = open;

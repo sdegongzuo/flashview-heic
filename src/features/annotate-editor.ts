@@ -18,6 +18,7 @@ export interface AnnotateLabels {
     copiedToast: string;
     cropAppliedToast: string;
     nothingToUndo: string;
+    discardConfirm: string;
 }
 
 export interface AnnotateCallbacks {
@@ -50,7 +51,8 @@ type AnnotationOp =
 
 type HistoryEntry =
     | { kind: 'op'; op: AnnotationOp }
-    | { kind: 'crop'; prevCrop: CropRect | null; nextCrop: CropRect | null };
+    | { kind: 'crop'; prevCrop: CropRect | null; nextCrop: CropRect | null }
+    | { kind: 'clear'; prevOps: AnnotationOp[]; prevActiveCrop: CropRect | null; prevPendingCrop: CropRect | null };
 
 const MAX_CANVAS_EDGE_DESKTOP = 4096;
 const MAX_CANVAS_EDGE_MOBILE = 2048;
@@ -110,6 +112,8 @@ export class AnnotateOverlay {
     private dragStart: Point | null = null;
     private rafId: number | null = null;
     private busyExport = false;
+    /** Timestamp until which a second Esc/× is required to discard edits. */
+    private closeConfirmUntil = 0;
 
     constructor(
         private root: HTMLElement,
@@ -130,6 +134,7 @@ export class AnnotateOverlay {
         this.ops = [];
         this.draftOp = null;
         this.mosaicStrokeCells = null;
+        this.closeConfirmUntil = 0;
 
         this.initBaseCanvases(sourceImg, rotationDeg);
         this.buildDom();
@@ -173,7 +178,7 @@ export class AnnotateOverlay {
                 this.syncToolbarState();
                 this.scheduleRender();
             } else {
-                this.close();
+                this.requestClose();
             }
             return true;
         }
@@ -195,6 +200,7 @@ export class AnnotateOverlay {
         this.activeCrop = null;
         this.history = [];
         this.ops = [];
+        this.closeConfirmUntil = 0;
         if (this.baseCanvas) {
             this.baseCanvas.width = 0;
             this.baseCanvas.height = 0;
@@ -369,7 +375,7 @@ export class AnnotateOverlay {
             attr: { type: 'button', title: this.labels.close, 'aria-label': this.labels.close },
         });
         setIcon(closeBtn, 'x');
-        closeBtn.addEventListener('click', () => this.close());
+        closeBtn.addEventListener('click', () => this.requestClose());
 
         // Canvas workspace
         const wrap = overlay.createDiv({ cls: 'heic-annotate-canvas-wrap' });
@@ -911,6 +917,11 @@ export class AnnotateOverlay {
 
         if (last.kind === 'crop') {
             this.activeCrop = last.prevCrop ? { ...last.prevCrop } : null;
+        } else if (last.kind === 'clear') {
+            this.ops = last.prevOps.slice();
+            this.activeCrop = last.prevActiveCrop ? { ...last.prevActiveCrop } : null;
+            this.pendingCrop = last.prevPendingCrop ? { ...last.prevPendingCrop } : null;
+            this.rebuildWorkingBaseCanvas();
         } else {
             const idx = this.ops.lastIndexOf(last.op);
             if (idx >= 0) {
@@ -925,13 +936,30 @@ export class AnnotateOverlay {
     }
 
     private clearAll(): void {
+        if (this.ops.length === 0 && !this.activeCrop && !this.pendingCrop) return;
+        // Keep a snapshot so Clear can be undone with Ctrl/Cmd+Z like any other edit.
+        this.history.push({
+            kind: 'clear',
+            prevOps: this.ops.slice(),
+            prevActiveCrop: this.activeCrop ? { ...this.activeCrop } : null,
+            prevPendingCrop: this.pendingCrop ? { ...this.pendingCrop } : null,
+        });
         this.pendingCrop = null;
         this.activeCrop = null;
         this.ops = [];
-        this.history = [];
         this.rebuildWorkingBaseCanvas();
         this.syncToolbarState();
         this.scheduleRender();
+    }
+
+    /** Esc / × ask for a second press when there are edits to discard; public close() stays immediate. */
+    private requestClose(): void {
+        if (this.history.length === 0 || Date.now() <= this.closeConfirmUntil) {
+            this.close();
+            return;
+        }
+        this.closeConfirmUntil = Date.now() + 2500;
+        this.callbacks.onToast(this.labels.discardConfirm);
     }
 
     private syncToolbarState(): void {

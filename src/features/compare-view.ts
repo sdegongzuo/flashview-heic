@@ -17,6 +17,7 @@ export interface CompareLabels {
     close: string;
     selectSecondImage: string;
     loading: string;
+    failed: string;
 }
 
 const MIN_COMPARE_SCALE = 0.5;
@@ -93,6 +94,8 @@ export class CompareOverlay {
         this.splitPct = 50;
         this.leftUrl = null;
         this.rightUrl = null;
+        this.leftLoading = false;
+        this.rightLoading = false;
 
         this.buildDom();
         this.applyMode();
@@ -115,6 +118,10 @@ export class CompareOverlay {
     private closeInternal(notify: boolean): void {
         this.leftToken++;
         this.rightToken++;
+        this.leftLoading = false;
+        this.rightLoading = false;
+        this.leftUrl = null;
+        this.rightUrl = null;
         this.panState = null;
         this.dividerDragging = false;
         this.dividerPointerId = null;
@@ -616,10 +623,25 @@ export class CompareOverlay {
         }
     }
 
+    private updateLoader(loader: HTMLElement | null, loading: boolean, failed: boolean): void {
+        if (!loader) return;
+        loader.toggleClass('is-visible', loading || failed);
+        loader.toggleClass('is-error', !loading && failed);
+        const text = loader.querySelector<HTMLElement>('.heic-compare-loader-text');
+        if (text) {
+            const label = !loading && failed ? this.labels.failed : this.labels.loading;
+            if (text.textContent !== label) text.textContent = label;
+        }
+    }
+
     private syncLoaders(): void {
-        this.leftLoaderSbs?.toggleClass('is-visible', this.leftLoading);
-        this.rightLoaderSbs?.toggleClass('is-visible', this.rightLoading);
-        this.curtainLoader?.toggleClass('is-visible', this.leftLoading || this.rightLoading);
+        const leftFailed = !this.leftLoading && this.leftUrl === null;
+        const rightFailed = !this.rightLoading && this.rightUrl === null;
+        this.updateLoader(this.leftLoaderSbs, this.leftLoading, leftFailed);
+        this.updateLoader(this.rightLoaderSbs, this.rightLoading, rightFailed);
+        const curtainLoading = this.leftLoading || this.rightLoading;
+        const curtainFailed = !curtainLoading && (leftFailed || rightFailed);
+        this.updateLoader(this.curtainLoader, curtainLoading, curtainFailed);
     }
 
     private async loadSide(side: 'left' | 'right', index: number): Promise<void> {

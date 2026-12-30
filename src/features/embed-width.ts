@@ -68,36 +68,9 @@ export function readEmbedWidthAt(line: string, file: EmbedFileRef, occurrenceInd
 
 /** Reads the explicit display width (px) of the first embed for `file` on a line. */
 export function readEmbedWidth(line: string, file: EmbedFileRef): EmbedWidthInfo {
-    let matched = false;
-    let width: number | null = null;
-
-    line.replace(/!\[\[([^\]\n]+)\]\]/g, (full, inner: string) => {
-        const pipe = inner.indexOf('|');
-        const targetPart = (pipe >= 0 ? inner.slice(0, pipe) : inner).trim();
-        if (!targetMatches(targetPart, file)) return full;
-        matched = true;
-        if (pipe >= 0) {
-            const alias = inner.slice(pipe + 1).trim();
-            if (SIZE_ALIAS_RE.test(alias)) {
-                const m = /^(\d+)/.exec(alias);
-                if (m) width = Number(m[1]);
-            }
-        }
-        return full;
-    });
-
-    line.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/g, (full, alt: string, dest: string) => {
-        if (!targetMatches(extractMarkdownDest(dest), file)) return full;
-        matched = true;
-        const suffix = ALT_SIZE_SUFFIX_RE.exec(alt);
-        if (suffix) {
-            const m = /(\d+)(?:\s*[x×]\s*\d+)?\s*$/.exec(alt);
-            if (m) width = Number(m[1]);
-        }
-        return full;
-    });
-
-    return { matched, width };
+    // Delegate to the balanced-parentheses scanner so paths like `photo (1).heic`
+    // are not truncated by the old `[^)]+` regex.
+    return readEmbedWidthAt(line, file, 0);
 }
 
 export interface WidthChangeResult {

@@ -167,9 +167,15 @@ export class SlideshowController {
         }
     }
 
+    /** True while playing or while the paused HUD is still visible. */
+    isActive(): boolean {
+        return this.playing || this.hudVisible;
+    }
+
     toggle(): void {
         if (this.playing) {
-            this.stop();
+            // Pause keeps the HUD visible so the user can resume; only stop() hides it.
+            this.pause();
         } else {
             this.start();
         }

@@ -2772,7 +2772,7 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private showPlaceholderError(placeholder: HTMLElement, src: string, error: unknown) {
         if (error instanceof JobCancelledError) return;
-        placeholder.setText(`Failed to convert ${src}: ${error instanceof Error ? error.message : String(error)}`);
+        placeholder.setText(getMessages().embedConvertFailed(src, error instanceof Error ? error.message : String(error)));
         placeholder.addClass('heic-error');
         stylePlaceholder(placeholder, true);
     }
@@ -3925,7 +3925,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             if (!ok) {
                 const msg = activeDocument.createElement('div');
                 msg.className = 'heic-own heic-placeholder heic-error';
-                msg.textContent = `Couldn't display ${src}.`;
+                msg.textContent = getMessages().fileViewError(src);
                 stylePlaceholder(msg, true);
                 if (replaceEl && replaceEl.isConnected) {
                     replaceEl.replaceWith(msg);
@@ -4592,7 +4592,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
         const parsed = Math.round(Number(trimmed));
         if (!Number.isFinite(parsed) || parsed <= 0) {
-            new Notice(msg.noticeWidthFailed);
+            new Notice(msg.noticeWidthInvalid);
             return;
         }
         this.applyEmbedWidthToEditor(editor, file, clampEmbedWidth(parsed), target, true);

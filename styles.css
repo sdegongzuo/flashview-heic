@@ -3585,3 +3585,92 @@ body.heic-resize-active {
         background-color: rgba(0, 0, 0, 0.85);
     }
 }
+
+/* ---- Focus visibility --------------------------------------------------- */
+
+.heic-lightbox button:focus-visible,
+.heic-lightbox input:focus-visible,
+.heic-lightbox select:focus-visible,
+.heic-lightbox [tabindex]:focus-visible,
+.flashview-library button:focus-visible,
+.flashview-library input:focus-visible,
+.flashview-library select:focus-visible,
+.modal button:focus-visible,
+.modal input:focus-visible,
+.modal select:focus-visible,
+.modal textarea:focus-visible {
+    outline: 2px solid var(--interactive-accent);
+    outline-offset: 2px;
+}
+
+/* ---- Compare loader error state ----------------------------------------- */
+
+.heic-compare-loader.is-error .heic-lightbox-spinner-ring {
+    display: none;
+}
+
+.heic-compare-loader.is-error .heic-compare-loader-text {
+    color: var(--text-warning);
+}
+
+/* ---- Image library empty state ------------------------------------------ */
+
+.flashview-library-empty-text {
+    margin-bottom: 12px;
+}
+
+/* ---- Touch-friendly hit targets on mobile / coarse pointers ------------- */
+
+.heic-lightbox.is-mobile button.heic-lightbox-inline-btn,
+.heic-lightbox.is-mobile button.heic-lightbox-info-close,
+.heic-lightbox.is-mobile button.heic-annotate-swatch,
+.heic-lightbox.is-mobile button.heic-live-badge,
+.heic-lightbox.is-mobile button.heic-live-mute,
+.heic-lightbox.is-mobile button.heic-slideshow-btn,
+.heic-lightbox.is-mobile button.heic-slideshow-chip,
+.is-mobile .flashview-library-btn,
+.is-mobile .flashview-library-icon-btn {
+    min-width: 36px;
+    min-height: 36px;
+}
+
+@media (pointer: coarse) {
+    .heic-lightbox button.heic-lightbox-inline-btn,
+    .heic-lightbox button.heic-lightbox-info-close,
+    .heic-lightbox button.heic-annotate-swatch,
+    .heic-lightbox button.heic-live-badge,
+    .heic-lightbox button.heic-live-mute,
+    .heic-lightbox button.heic-slideshow-btn,
+    .heic-lightbox button.heic-slideshow-chip,
+    .flashview-library-btn,
+    .flashview-library-icon-btn {
+        min-width: 36px;
+        min-height: 36px;
+    }
+}
+
+/* ---- Reduced motion ------------------------------------------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+    .heic-lightbox *,
+    .heic-lightbox *::before,
+    .heic-lightbox *::after,
+    .heic-grid-overlay *,
+    .heic-shortcuts-backdrop *,
+    .flashview-library *,
+    .flashview-library *::before,
+    .flashview-library *::after,
+    .modal *,
+    .modal *::before,
+    .modal *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+
+    .heic-lightbox .heic-slideshow-progress.is-running {
+        animation: none !important;
+        transform: scaleX(1);
+    }
+}

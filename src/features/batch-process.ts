@@ -583,7 +583,11 @@ export function showBatchResult(result: BatchResult): void {
         new Notice(msg.batchRollbackFailed(result.rollbackFailed ?? 0), 8000);
     }
     if (result.backupsKept && result.backupsKept.length > 0) {
-        new Notice(msg.batchBackupsKept(result.backupsKept), 12000);
+        const kept = result.backupsKept;
+        // Keep the notice readable when many backups are left behind; full list goes to console.
+        const shown = kept.length > 6 ? [...kept.slice(0, 6), `(+${kept.length - 6})`] : kept;
+        if (kept.length > 6) console.warn('[flashview-heic] Backups kept:', kept.join(', '));
+        new Notice(msg.batchBackupsKept(shown), 12000);
     }
 }
 

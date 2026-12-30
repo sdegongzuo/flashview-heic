@@ -34,10 +34,10 @@ export function buildPastedBaseNames(template: string, ctx: PasteNameContext, co
     for (let i = 0; i < count; i++) {
         const seq = padSequence(start + i);
         let name = tpl
-            .replace(/\{note\}/gi, ctx.noteName || 'Untitled')
-            .replace(/\{date\}/gi, date)
-            .replace(/\{time\}/gi, time)
-            .replace(/\{n\}/gi, seq);
+            .replace(/\{note\}/gi, () => ctx.noteName || 'Untitled')
+            .replace(/\{date\}/gi, () => date)
+            .replace(/\{time\}/gi, () => time)
+            .replace(/\{n\}/gi, () => seq);
         if (!hasSeq && count > 1) name = `${name}-${i + 1}`;
         names.push(sanitizeLooseBaseName(name) || `image-${seq}`);
     }

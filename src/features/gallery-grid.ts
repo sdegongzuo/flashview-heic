@@ -34,6 +34,8 @@ export class GalleryGridOverlay {
     private static readonly THUMB_CONCURRENCY = Platform.isMobileApp ? 1 : 2;
     private static readonly PAGE_SIZE = 60;
     private resolvedUrls = new Map<string, string>();
+    /** Item ids whose failed blob: thumbnail has already been retried once in this open session. */
+    private retriedBlobIds = new Set<string>();
     private visibleIndices: number[] = [];
     private renderedMatches = 0;
 
@@ -55,6 +57,7 @@ export class GalleryGridOverlay {
         this.openToken++;
         this.loadingIds.clear();
         this.resolvedUrls.clear();
+        this.retriedBlobIds.clear();
         for (const item of items) {
             if (item.initialThumbUrl) {
                 this.resolvedUrls.set(item.id, item.initialThumbUrl);
@@ -171,6 +174,7 @@ export class GalleryGridOverlay {
         this.loadingIds.clear();
         this.loadQueue = [];
         this.resolvedUrls.clear();
+        this.retriedBlobIds.clear();
         this.visibleIndices = [];
         this.renderedMatches = 0;
         this.activeThumbBoxes.clear();
@@ -256,7 +260,7 @@ export class GalleryGridOverlay {
                                 img.remove();
                             });
                             if (!data.imgBox.firstElementChild) {
-                                data.imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
+                                data.imgBox.createSpan({ cls: 'heic-grid-placeholder', text: this.formatPlaceholder(data.item.name) });
                             }
                         }
                     }
@@ -295,7 +299,7 @@ export class GalleryGridOverlay {
                     this.mountImage(imgBox, knownUrl, item.name, item);
                     this.unloadObserver?.observe(tile);
                 } else {
-                    imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
+                    imgBox.createSpan({ cls: 'heic-grid-placeholder', text: this.formatPlaceholder(item.name) });
                     if (this.observer) {
                         pendingTiles.set(tile, { item, imgBox });
                         this.observer.observe(tile);
@@ -399,13 +403,20 @@ export class GalleryGridOverlay {
                     this.resolvedUrls.delete(item.id);
                 }
                 if (imgBox.isConnected && !imgBox.firstElementChild) {
-                    imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
+                    imgBox.createSpan({ cls: 'heic-grid-placeholder', text: this.formatPlaceholder(item.name) });
                 }
-                if (imgBox.isConnected) {
+                if (imgBox.isConnected && !this.retriedBlobIds.has(item.id)) {
+                    this.retriedBlobIds.add(item.id);
                     this.enqueueThumb(item, imgBox, this.openToken);
                 }
             }, { once: true });
         }
+    }
+
+    private formatPlaceholder(name: string): string {
+        const dot = name.lastIndexOf('.');
+        const ext = dot > 0 ? name.slice(dot + 1) : '';
+        return (ext || 'IMG').toUpperCase().slice(0, 4);
     }
 
     private isBoxNearViewport(box: HTMLElement): boolean {
