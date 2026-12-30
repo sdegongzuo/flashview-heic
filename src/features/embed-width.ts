@@ -139,7 +139,7 @@ function extractMarkdownDest(inner: string): string {
         const close = trimmed.indexOf('>');
         if (close > 1) return trimmed.slice(1, close);
     }
-    const titleMatch = /\s+(?:"[^"]*"|'[^']*')\s*$/.exec(trimmed);
+    const titleMatch = /\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/.exec(trimmed);
     return titleMatch ? trimmed.slice(0, titleMatch.index).trim() : trimmed;
 }
 
@@ -200,7 +200,9 @@ export function applyWidthToLineOccurrence(
     line: string,
     file: EmbedFileRef,
     occurrenceIndex: number,
-    width: number | null
+    width: number | null,
+    lineOffset = 0,
+    excluded?: ReadonlyArray<[number, number]>
 ): WidthChangeResult {
     let matched = false;
     let changed = false;
@@ -212,6 +214,7 @@ export function applyWidthToLineOccurrence(
     let next = '';
     let cursor = 0;
     for (const m of matches) {
+        if (excluded && isOffsetInRanges(excluded, lineOffset + m.start)) continue;
         if (m.kind === 'wiki') {
             const res = rewriteWikilink(m.innerOrAlt, file, width);
             if (!res.matched) continue;
@@ -387,7 +390,12 @@ export function updateEmbedWidthInEditor(
         idx = best.line;
         occurrence = best.indexOnLine;
     }
-    const res = applyWidthToLineOccurrence(lines[idx], file, occurrence, width);
+    let lineOffset = 0;
+    for (let i = 0; i < idx; i++) {
+        lineOffset += lines[i].length + 1;
+    }
+    const excluded = computeMarkdownExcludedRanges(content);
+    const res = applyWidthToLineOccurrence(lines[idx], file, occurrence, width, lineOffset, excluded);
     if (!res.matched) return 'not-found';
     if (!res.changed) return 'unchanged';
     editor.replaceRange(res.line, { line: idx, ch: 0 }, { line: idx, ch: lines[idx].length });

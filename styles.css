@@ -3453,7 +3453,6 @@ body.heic-resize-active {
 .heic-lightbox.is-mobile .heic-lightbox-topbar.is-split .heic-lightbox-controls,
 .heic-lightbox.is-mobile .heic-lightbox-topbar.is-center,
 .heic-lightbox.is-mobile button.heic-lightbox-nav,
-.heic-lightbox.is-mobile .heic-lightbox-toast,
 .heic-lightbox.is-mobile .heic-lightbox-filmstrip,
 .heic-lightbox.is-mobile .heic-lightbox-info,
 .heic-lightbox.is-mobile .heic-lightbox-export-menu,
@@ -3465,26 +3464,37 @@ body.heic-resize-active {
 .heic-lightbox.is-mobile .heic-slideshow-hud,
 .heic-lightbox.is-mobile .heic-minimap,
 .heic-lightbox.is-mobile .heic-compare-bar,
-.heic-lightbox.is-mobile .heic-compare-divider-handle,
-.heic-lightbox.is-mobile .heic-compare-tag,
 .heic-lightbox.is-mobile .heic-annotate-bar,
-.heic-lightbox.is-mobile .heic-lightbox-more-menu,
-.heic-lightbox.is-mobile .heic-grid-overlay,
-.heic-lightbox.is-mobile .heic-shortcuts-backdrop {
+.heic-lightbox.is-mobile .heic-lightbox-more-menu {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background-color: color-mix(in srgb, var(--background-primary) 92%, transparent);
 }
 
+/* Keep always-light-text overlays on opaque dark surfaces (never --background-primary). */
+.heic-lightbox.is-mobile .heic-lightbox-toast,
+.heic-lightbox.is-mobile .heic-compare-divider-handle,
+.heic-lightbox.is-mobile .heic-compare-tag {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background-color: rgba(20, 20, 24, 0.9);
+}
+
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-title-group,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-controls,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-topbar.is-center,
+.heic-lightbox.is-mobile.heic-bg-dark button.heic-lightbox-nav,
+.heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-filmstrip,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-info,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-more-menu,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-export-menu,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-filmstrip-menu,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-scope-menu,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-lightbox-trash-menu,
+.heic-lightbox.is-mobile.heic-bg-dark button.heic-live-badge,
+.heic-lightbox.is-mobile.heic-bg-dark button.heic-live-mute,
+.heic-lightbox.is-mobile.heic-bg-dark .heic-slideshow-hud,
+.heic-lightbox.is-mobile.heic-bg-dark .heic-minimap,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-compare-bar,
 .heic-lightbox.is-mobile.heic-bg-dark .heic-annotate-bar {
     background-color: rgba(20, 20, 22, 0.92);
@@ -3493,12 +3503,18 @@ body.heic-resize-active {
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-topbar.is-split .heic-lightbox-title-group,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-topbar.is-split .heic-lightbox-controls,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-topbar.is-center,
+.heic-lightbox.is-mobile.heic-bg-light button.heic-lightbox-nav,
+.heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-filmstrip,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-info,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-more-menu,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-export-menu,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-filmstrip-menu,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-scope-menu,
 .heic-lightbox.is-mobile.heic-bg-light .heic-lightbox-trash-menu,
+.heic-lightbox.is-mobile.heic-bg-light button.heic-live-badge,
+.heic-lightbox.is-mobile.heic-bg-light button.heic-live-mute,
+.heic-lightbox.is-mobile.heic-bg-light .heic-slideshow-hud,
+.heic-lightbox.is-mobile.heic-bg-light .heic-minimap,
 .heic-lightbox.is-mobile.heic-bg-light .heic-compare-bar,
 .heic-lightbox.is-mobile.heic-bg-light .heic-annotate-bar {
     background-color: rgba(255, 255, 255, 0.94);
@@ -3506,6 +3522,8 @@ body.heic-resize-active {
 
 .heic-lightbox.is-mobile .heic-grid-overlay,
 .heic-lightbox.is-mobile .heic-shortcuts-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     background-color: rgba(0, 0, 0, 0.72);
 }
 
@@ -3514,7 +3532,6 @@ body.heic-resize-active {
     .heic-lightbox-topbar.is-split .heic-lightbox-controls,
     .heic-lightbox-topbar.is-center,
     .heic-lightbox button.heic-lightbox-nav,
-    .heic-lightbox-toast,
     .heic-lightbox-filmstrip,
     .heic-lightbox-info,
     .heic-lightbox-export-menu,
@@ -3526,19 +3543,45 @@ body.heic-resize-active {
     .heic-slideshow-hud,
     .heic-minimap,
     .heic-compare-bar,
-    .heic-compare-divider-handle,
-    .heic-compare-tag,
     .heic-annotate-bar,
-    .heic-lightbox-more-menu,
-    .heic-grid-overlay,
-    .heic-shortcuts-backdrop {
+    .heic-lightbox-more-menu {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
         background-color: var(--background-primary);
     }
 
+    .heic-lightbox-toast,
+    .heic-compare-divider-handle,
+    .heic-compare-tag {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+        background-color: rgba(20, 20, 24, 0.94);
+    }
+
+    .heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-title-group,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-split .heic-lightbox-controls,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-topbar.is-center,
+    .heic-lightbox.heic-bg-dark button.heic-lightbox-nav,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-filmstrip,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-info,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-more-menu,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-export-menu,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-filmstrip-menu,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-scope-menu,
+    .heic-lightbox.heic-bg-dark .heic-lightbox-trash-menu,
+    .heic-lightbox.heic-bg-dark button.heic-live-badge,
+    .heic-lightbox.heic-bg-dark button.heic-live-mute,
+    .heic-lightbox.heic-bg-dark .heic-slideshow-hud,
+    .heic-lightbox.heic-bg-dark .heic-minimap,
+    .heic-lightbox.heic-bg-dark .heic-compare-bar,
+    .heic-lightbox.heic-bg-dark .heic-annotate-bar {
+        background-color: rgba(20, 20, 22, 0.96);
+    }
+
     .heic-grid-overlay,
     .heic-shortcuts-backdrop {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
         background-color: rgba(0, 0, 0, 0.85);
     }
 }

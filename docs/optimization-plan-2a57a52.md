@@ -7,16 +7,16 @@
 
 | # | 优先级 | 优化点 | 核心文件 | 核实状态 | 修复状态 | Commit |
 |---|---|---|---|---|---|---|
-| 1 | P0 | 修复 `webcodecs-worker` 因 `window` 报错导致整体失效 | `src/decode/webcodecs-heic.ts`, `src/workers/webcodecs-worker.ts` | 已核实（11 处 `window`） | 待修复 | — |
-| 2 | P0 | 消除 `copyToBroken` 全局永久毒化与缩略图 `VideoFrame` 泄漏 | `src/decode/webcodecs-heic.ts` | 已核实（缺 `lumaBits === 8`、`pendingThumbFrame` 未在 `finally` 关闭） | 待修复 | — |
-| 3 | P0 | 修正位图内存低估 8 倍问题并为 `revokeObjectURL` 加引用保护 | `src/main.ts` | 已核实（`0.5 bytes/px`、无引用保护、`filter` 重排） | 待修复 | — |
-| 4 | P0 | 消除灯箱手势 Layout Thrashing + 修复移动端双指捏合锚点与模糊降级 | `src/lightbox.ts`, `src/features/compare-view.ts`, `styles.css` | 已核实（37 条 `backdrop-filter` 含 `-webkit-` 前缀） | 待修复 | — |
-| 5 | P1 | 收紧 `0×0` 嵌入绕过 IO，补全 WASM 与灯箱预取的真实取消 | `src/main.ts`, `src/workers/wasm-worker.ts`, `src/lightbox.ts` | 已核实 | 待修复 | — |
-| 6 | P1 | EXIF 缩略图改流式只读文件头，去除图库永久 Base64 驻留 | `src/main.ts` | 已核实 | 待修复 | — |
-| 7 | P1 | 图库/网格/胶片条虚拟化 + 搜索防抖 + 消除批量删图 `O(N × M)` 扫描 | `src/features/image-library.ts`, `src/features/gallery-grid.ts`, `src/lightbox.ts` | 已核实（搜索无防抖，`deleteSelected` 每图重建全库反链） | 待修复 | — |
-| 8 | P1 | 压降标注与批处理移动端 Canvas 峰值内存并显式释放显存 | `src/features/annotate-editor.ts`, `src/features/batch-utils.ts`, `src/features/batch-process.ts`, `src/features/image-paste.ts`, `src/lightbox.ts` | 已核实（`MAX_CANVAS_PIXELS = 64MP`，`image-paste.ts` 重复 `arrayBuffer()`） | 待修复 | — |
-| 9 | P1 | 消除实况照片检测全文件双拷贝与 WASM 边缘 tile 抖动 / P3 丢色 | `src/features/live-photo.ts`, `src/workers/wasm-worker.ts` | 已核实（`slice().buffer` 双拷贝、`!==` 抖动、缺 `drawingBufferColorSpace`） | 待修复 | — |
-| 10 | P1 | 加固链接重写器、P3 ICC 识别与卸载后残余回调守卫 | `src/features/vault-actions.ts`, `src/features/embed-width.ts`, `src/features/note-image-utils.ts`, `src/decode/webcodecs-heic.ts`, `src/main.ts` | 已核实（缺排除区间、暴力扫 `P3`、`auxC` 展开、`iloc` 缺边界检查、回调缺 `unloaded` 守卫） | 待修复 | — |
+| 1 | P0 | 修复 `webcodecs-worker` 因 `window` 报错导致整体失效 | `src/decode/webcodecs-heic.ts`, `src/workers/webcodecs-worker.ts` | 已核实（11 处 `window`） | 已修复 | `7909a1f` |
+| 2 | P0 | 消除 `copyToBroken` 全局永久毒化与缩略图 `VideoFrame` 泄漏 | `src/decode/webcodecs-heic.ts` | 已核实（缺 `lumaBits === 8`、`pendingThumbFrame` 未在 `finally` 关闭） | 已修复 | `f5993a7` |
+| 3 | P0 | 修正位图内存低估 8 倍问题并为 `revokeObjectURL` 加引用保护 | `src/main.ts` | 已核实（`0.5 bytes/px`、无引用保护、`filter` 重排） | 已修复 | `2634bc9` |
+| 4 | P0 | 消除灯箱手势 Layout Thrashing + 修复移动端双指捏合锚点与模糊降级 | `src/lightbox.ts`, `src/features/compare-view.ts`, `styles.css` | 已核实（37 条 `backdrop-filter` 含 `-webkit-` 前缀） | 已修复 | `e0f3c4b` |
+| 5 | P1 | 收紧 `0×0` 嵌入绕过 IO，补全 WASM 与灯箱预取的真实取消 | `src/main.ts`, `src/workers/wasm-worker.ts`, `src/lightbox.ts` | 已核实 | 已修复 | `a4ca3a9` |
+| 6 | P1 | EXIF 缩略图改流式只读文件头，去除图库永久 Base64 驻留 | `src/main.ts` | 已核实 | 已修复 | `853aa12` |
+| 7 | P1 | 图库/网格/胶片条虚拟化 + 搜索防抖 + 消除批量删图 `O(N × M)` 扫描 | `src/features/image-library.ts`, `src/features/gallery-grid.ts`, `src/lightbox.ts` | 已核实（搜索无防抖，`deleteSelected` 每图重建全库反链） | 已修复 | `ed7eaba` |
+| 8 | P1 | 压降标注与批处理移动端 Canvas 峰值内存并显式释放显存 | `src/features/annotate-editor.ts`, `src/features/batch-utils.ts`, `src/features/batch-process.ts`, `src/features/image-paste.ts`, `src/lightbox.ts` | 已核实（`MAX_CANVAS_PIXELS = 64MP`，`image-paste.ts` 重复 `arrayBuffer()`） | 已修复 | `c5788e6` |
+| 9 | P1 | 消除实况照片检测全文件双拷贝与 WASM 边缘 tile 抖动 / P3 丢色 | `src/features/live-photo.ts`, `src/workers/wasm-worker.ts` | 已核实（`slice().buffer` 双拷贝、`!==` 抖动、缺 `drawingBufferColorSpace`） | 已修复 | `d000ffb` |
+| 10 | P1 | 加固链接重写器、P3 ICC 识别与卸载后残余回调守卫 | `src/features/vault-actions.ts`, `src/features/embed-width.ts`, `src/features/note-image-utils.ts`, `src/decode/webcodecs-heic.ts`, `src/main.ts` | 已核实（缺排除区间、暴力扫 `P3`、`auxC` 展开、`iloc` 缺边界检查、回调缺 `unloaded` 守卫） | 已修复 | `37a592e` |
 
 ## 核实备注与工作区状态
 
@@ -88,7 +88,7 @@
 - `src/main.ts`：`finalizeCanvasToCache()` / `scheduleScan()` 增加 `unloaded` 守卫与取消句柄；`scanRoot()` 仅在开启 `autoInvertWhiteInDark` 或需清理时扫描，`isMostlyLightSource()` 按 `src` 缓存；`handleEmbedResizeHover()` 增加 rAF 节流。
 
 ## 总体 Review 清单
-- [ ] 全量 `git diff 2a57a52..HEAD` 审查，确认无遗漏、无回归、无多余改动。
-- [ ] 核查所有修改的单元测试覆盖与边界条件。
-- [ ] 跑通 `pnpm run check`（`typecheck` + `lint` + `test` + `build`）。
-- [ ] 如 review 发现问题，单独修复并提交后再推送 `origin/main`。
+- [x] 全量 `git diff 2a57a52..HEAD` 审查，确认无遗漏、无回归、无多余改动。
+- [x] 核查所有修改的单元测试覆盖与边界条件（新增 19 条测试，总计 95/95 通过）。
+- [x] 跑通 `pnpm run check`（`typecheck` + `lint` 0 error + `test` 95/95 + `build`）。
+- [x] Review 发现的 13 处问题已全部修复并补充回归测试，随后推送 `origin/main`。

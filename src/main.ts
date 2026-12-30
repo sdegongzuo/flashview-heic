@@ -2619,6 +2619,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                         ctx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
                         const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                        if (cancelled()) throw new JobCancelledError();
                         const fullUrl = URL.createObjectURL(blob);
                         this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height));
                         return fullUrl;
@@ -2645,6 +2646,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                         if (cancelled()) throw new JobCancelledError();
                         if (hwOk) {
                             const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            if (cancelled()) throw new JobCancelledError();
                             const fullUrl = URL.createObjectURL(blob);
                             this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
                             return fullUrl;
@@ -2733,6 +2735,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 }
             }
 
+            if (cancelled()) throw new JobCancelledError();
             const fullUrl = URL.createObjectURL(blob);
             this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
             return fullUrl;

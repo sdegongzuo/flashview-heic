@@ -209,14 +209,12 @@ function getHeicPrimaryEndOffset(bytes: Uint8Array): number {
 export function extractEmbeddedMotionPhotoMp4(bytes: Uint8Array): Uint8Array | null {
     if (bytes.length < MIN_MP4_BYTES + 16) return null;
 
-    // 1. For HEIC containers, check right after top-level boxes first so we skip
-    //    expensive full-file marker scans on ordinary HEIC photos.
+    // 1. For HEIC containers, check right after top-level boxes first; if absent,
+    //    still fall through to XMP/Samsung marker checks (e.g. Samsung SEFD/MotionPhoto_Data),
+    //    and only skip the raw full-file ftyp fallback scan below.
     const heicEnd = getHeicPrimaryEndOffset(bytes);
-    if (heicEnd >= 0) {
-        if (isValidMp4FtypAt(bytes, heicEnd)) {
-            return bytes.subarray(heicEnd);
-        }
-        return null;
+    if (heicEnd >= 0 && isValidMp4FtypAt(bytes, heicEnd)) {
+        return bytes.subarray(heicEnd);
     }
 
     // 2. Check XMP metadata (Google Pixel MicroVideo / MotionPhoto v2)
@@ -237,6 +235,9 @@ export function extractEmbeddedMotionPhotoMp4(bytes: Uint8Array): Uint8Array | n
             return bytes.subarray(mp4Start);
         }
     }
+
+    // Do not run the raw ftyp fallback scan inside HEIC containers.
+    if (heicEnd >= 0) return null;
 
     // 4. Fallback scan for an ISO BMFF ftyp box with a valid MP4 brand after primary image start.
     const limit = bytes.length - MIN_MP4_BYTES;

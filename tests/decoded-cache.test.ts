@@ -88,6 +88,47 @@ describe('DecodedEntryCache', () => {
         expect(revoked).toContain('blob:a');
     });
 
+    it('never immediately drops fullUrl of pinnedKey even when protected inline entries fill budget', () => {
+        const revoked: string[] = [];
+        const protectedUrls = new Set<string>(['blob:inline1', 'blob:inline2']);
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 120,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => protectedUrls,
+            revokeUrl: url => revoked.push(url)
+        });
+
+        const e1: CachedUrlEntry = { url: 'blob:inline1', inlineBytes: 50 };
+        const e2: CachedUrlEntry = { url: 'blob:inline2', inlineBytes: 50 };
+        cache.remember('1', e1);
+        cache.remember('2', e2);
+        // Attach a large fullUrl to e2 before it is mounted in DOM
+        cache.attachFullUrl(e2, 'blob:full2', 100);
+        expect(e2.fullUrl).toBe('blob:full2');
+        expect(revoked).not.toContain('blob:full2');
+    });
+
+    it('revokes orphaned fullUrl without inflating bytes when entry was evicted mid-flight', () => {
+        const revoked: string[] = [];
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 100,
+            minEntries: 1,
+            maxFullEntries: 1,
+            getProtectedUrls: () => new Set(),
+            revokeUrl: url => revoked.push(url)
+        });
+
+        const e1: CachedUrlEntry = { url: 'blob:1', inlineBytes: 80 };
+        cache.remember('1', e1);
+        cache.remember('2', { url: 'blob:2', inlineBytes: 80 });
+        expect(cache.get('1')).toBeUndefined();
+        const bytesBefore = cache.bytes;
+        cache.attachFullUrl(e1, 'blob:1-full', 120);
+        expect(cache.bytes).toBe(bytesBefore);
+        expect(revoked).toContain('blob:1-full');
+    });
+
     it('revokes protected URLs cleanly on clear()', () => {
         const revoked: string[] = [];
         const cache = new DecodedEntryCache<CachedUrlEntry>({

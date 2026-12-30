@@ -110,4 +110,25 @@ describe('extractEmbeddedMotionPhotoMp4', () => {
         const heic = concatBytes(ftyp, mdat);
         expect(extractEmbeddedMotionPhotoMp4(heic)).toBeNull();
     });
+
+    it('extracts Samsung MotionPhoto_Data MP4 embedded inside/after a HEIC container', () => {
+        const ftyp = new Uint8Array(24);
+        new DataView(ftyp.buffer).setUint32(0, 24, false);
+        const tag = 'ftypheic\0\0\0\0mif1heic';
+        for (let i = 0; i < tag.length; i++) ftyp[4 + i] = tag.charCodeAt(i);
+
+        const mp4 = makeFakeMp4('mp42', 4096);
+        const marker = new TextEncoder().encode('MotionPhoto_Data');
+        const payload = concatBytes(marker, mp4);
+        const mdatSize = 8 + payload.byteLength;
+        const mdat = new Uint8Array(mdatSize);
+        new DataView(mdat.buffer).setUint32(0, mdatSize, false);
+        mdat[4] = 0x6d; mdat[5] = 0x64; mdat[6] = 0x61; mdat[7] = 0x74;
+        mdat.set(payload, 8);
+
+        const heic = concatBytes(ftyp, mdat);
+        const extracted = extractEmbeddedMotionPhotoMp4(heic);
+        expect(extracted).not.toBeNull();
+        expect(extracted!).toEqual(mp4);
+    });
 });

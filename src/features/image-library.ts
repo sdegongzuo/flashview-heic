@@ -589,7 +589,7 @@ export class ImageLibraryView extends ItemView {
 
                 const cached = this.getCachedThumb(file);
                 if (cached) {
-                    this.mountThumb(thumbBox, cached, file.name);
+                    this.mountThumb(thumbBox, cached, file.name, file);
                 } else {
                     thumbBox.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
                     if (this.observer) {
@@ -641,7 +641,7 @@ export class ImageLibraryView extends ItemView {
             if (job.file.stat.mtime !== job.mtime || job.file.stat.size !== job.size) continue;
             const cached = this.getCachedThumb(job.file);
             if (cached) {
-                this.mountThumb(job.imgBox, cached, job.file.name);
+                this.mountThumb(job.imgBox, cached, job.file.name, job.file);
                 continue;
             }
             this.activeLoads++;
@@ -655,7 +655,7 @@ export class ImageLibraryView extends ItemView {
                     if (this.host.app.vault.getAbstractFileByPath(job.file.path) !== job.file) return;
                     this.setCachedThumb(job.file, url);
                     if (job.imgBox.isConnected) {
-                        this.mountThumb(job.imgBox, url, job.file.name);
+                        this.mountThumb(job.imgBox, url, job.file.name, job.file);
                     }
                 })
                 .catch(() => {
@@ -668,13 +668,24 @@ export class ImageLibraryView extends ItemView {
         }
     }
 
-    private mountThumb(box: HTMLElement, src: string, alt: string): void {
+    private mountThumb(box: HTMLElement, src: string, alt: string, file?: TFile): void {
         box.empty();
         const img = box.createEl('img', {
             cls: 'flashview-library-thumb-img',
             attr: { src, alt, loading: 'lazy', decoding: 'async' }
         });
         img.draggable = false;
+        if (file && src.startsWith('blob:')) {
+            const key = this.thumbKey(file);
+            img.addEventListener('error', () => {
+                if (this.thumbCache.get(key) === src) {
+                    this.thumbCache.delete(key);
+                    if (box.isConnected) {
+                        this.enqueueThumb(file, box, this.renderToken);
+                    }
+                }
+            }, { once: true });
+        }
     }
 
     private teardownLoads(): void {

@@ -71,6 +71,24 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
     }
 
     attachFullUrl(entry: T, fullUrl: string, fullBytes: number): void {
+        let pinnedKey: string | undefined;
+        for (const [k, v] of this.map.entries()) {
+            if (v === entry) {
+                pinnedKey = k;
+                break;
+            }
+        }
+        // Entry was evicted while full-res decode was in flight; do not leak totalBytes.
+        if (pinnedKey === undefined) {
+            const protectedUrls = this.opts.getProtectedUrls();
+            if (entry.fullUrl && entry.fullUrl !== fullUrl) {
+                this.deferOrRevoke(entry.fullUrl, protectedUrls);
+            }
+            entry.fullUrl = fullUrl;
+            entry.fullBytes = 0;
+            this.deferOrRevoke(fullUrl, protectedUrls);
+            return;
+        }
         const protectedUrls = this.opts.getProtectedUrls();
         if (entry.fullUrl && entry.fullUrl !== fullUrl) {
             this.deferOrRevoke(entry.fullUrl, protectedUrls);
@@ -81,13 +99,6 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         }
         entry.fullUrl = fullUrl;
         entry.fullBytes = Math.max(0, fullBytes);
-        let pinnedKey: string | undefined;
-        for (const [k, v] of this.map.entries()) {
-            if (v === entry) {
-                pinnedKey = k;
-                break;
-            }
-        }
         this.evictIfNeeded(protectedUrls, pinnedKey);
     }
 
@@ -135,13 +146,12 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
             if (entry.fullUrl) fullCount++;
         }
 
-        // Pass 1: drop heavy full-res blobs from oldest entries first (prefer unprotected, non-pinned ones).
+        // Pass 1: drop heavy full-res blobs from oldest entries first (never drop pinnedKey).
         if (fullCount > this.opts.maxFullEntries || this.totalBytes > this.opts.maxBytes) {
             for (const preferUnprotected of [true, false]) {
                 for (const [key, entry] of this.map.entries()) {
                     if (fullCount <= this.opts.maxFullEntries && this.totalBytes <= this.opts.maxBytes) break;
-                    if (!entry.fullUrl) continue;
-                    if (preferUnprotected && key === pinnedKey) continue;
+                    if (!entry.fullUrl || key === pinnedKey) continue;
                     const isProtected = protectedUrls.has(entry.fullUrl);
                     if (preferUnprotected && isProtected) continue;
                     this.deferOrRevoke(entry.fullUrl, protectedUrls);
@@ -153,12 +163,12 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
             }
         }
 
-        // Pass 2: evict oldest entries until under budget (prefer unprotected, non-pinned entries first).
+        // Pass 2: evict oldest entries until under budget (never evict pinnedKey).
         if (this.totalBytes > this.opts.maxBytes && this.map.size > this.opts.minEntries) {
             for (const preferUnprotected of [true, false]) {
                 for (const [key, entry] of [...this.map.entries()]) {
                     if (this.totalBytes <= this.opts.maxBytes || this.map.size <= this.opts.minEntries) break;
-                    if (preferUnprotected && key === pinnedKey) continue;
+                    if (key === pinnedKey) continue;
                     const isProtected = protectedUrls.has(entry.url) || Boolean(entry.fullUrl && protectedUrls.has(entry.fullUrl));
                     if (preferUnprotected && isProtected) continue;
                     this.deferOrRevoke(entry.url, protectedUrls);

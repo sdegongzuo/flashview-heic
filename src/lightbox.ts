@@ -653,15 +653,17 @@ export class ImageLightbox {
             if (this.hostModal && this.root.isConnected) {
                 return;
             }
-            if (this.hostModal) {
-                this.hostModal = null;
-                try {
-                    modal.close();
-                } catch {
-                    // Ignore if the host modal failed to close.
-                }
+        if (this.hostModal) {
+            // Fall through only when modal host did not stay open and lightbox was not closed.
+            this.hostModal = null;
+            try {
+                modal.close();
+            } catch {
+                // Ignore if the host modal failed to close.
             }
         }
+        }
+        if (this.closed) return;
 
         activeDocument.body.appendChild(this.root);
         this.activateDialog();
@@ -676,6 +678,7 @@ export class ImageLightbox {
     }
 
     onHostModalClosed() {
+        this.hostModal = null;
         if (!this.closed) {
             this.close();
         }
@@ -832,18 +835,6 @@ export class ImageLightbox {
         }
         const token = ++this.loadToken;
 
-        if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
         this.cancelInlineRename();
         this.closeTrashConfirm();
         this.updateChrome();
@@ -1788,10 +1779,6 @@ export class ImageLightbox {
     }
 
     private flushGestureEnd() {
-        if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
         if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
@@ -1810,6 +1797,7 @@ export class ImageLightbox {
         }
         this.gestureEndTimer = window.setTimeout(() => {
             this.gestureEndTimer = null;
+            this.invalidateLayoutCache();
             if (!this.closed && this.pointers.size === 0) {
                 this.flushGestureEnd();
             }
@@ -2884,19 +2872,7 @@ export class ImageLightbox {
         setIcon(cancelBtn, 'x');
         cancelBtn.addEventListener('click', event => {
             event.stopPropagation();
-            if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
-        this.cancelInlineRename();
+            this.cancelInlineRename();
         });
 
         input.addEventListener('keydown', event => {
@@ -2906,19 +2882,7 @@ export class ImageLightbox {
                 void this.commitInlineRename();
             } else if (event.key === 'Escape') {
                 event.preventDefault();
-                if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
-        this.cancelInlineRename();
+                this.cancelInlineRename();
             }
         });
 
@@ -2948,38 +2912,14 @@ export class ImageLightbox {
         const app = this.host.app;
         const raw = this.renameInputEl?.value ?? '';
         if (!item?.file || !app) {
-            if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
-        this.cancelInlineRename();
+            this.cancelInlineRename();
             return;
         }
         const msg = getMessages();
         const result = await renameVaultImage(app, item.file, raw);
         if (!result.ok) {
             if (result.reason === 'unchanged') {
-                if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
-        this.cancelInlineRename();
+                this.cancelInlineRename();
                 return;
             }
             const errText = result.reason === 'empty'
@@ -2995,18 +2935,6 @@ export class ImageLightbox {
         const updated = result.file;
         item.file = updated;
         item.name = updated.name;
-        if (this.prefetchTimer !== null) {
-            window.clearTimeout(this.prefetchTimer);
-            this.prefetchTimer = null;
-        }
-        if (this.gestureRafId !== null) {
-            activeWindow.cancelAnimationFrame(this.gestureRafId);
-            this.gestureRafId = null;
-        }
-        if (this.gestureEndTimer !== null) {
-            window.clearTimeout(this.gestureEndTimer);
-            this.gestureEndTimer = null;
-        }
         this.cancelInlineRename();
         this.updateChrome();
         const tile = this.thumbEls[this.currentIndex];
@@ -3878,6 +3806,9 @@ export class ImageLightbox {
 
         surface.addEventListener('wheel', event => {
             event.preventDefault();
+            if (this.gestureEndTimer === null) {
+                this.invalidateLayoutCache();
+            }
             const factor = Math.exp(-event.deltaY * 0.0018);
             this.setScale(this.scale * factor, true, event.clientX, event.clientY, true);
             this.scheduleGestureSettle();

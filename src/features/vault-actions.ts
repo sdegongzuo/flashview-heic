@@ -110,7 +110,7 @@ function extractMarkdownImagePath(dest: string): string {
         const closeIdx = trimmed.indexOf('>');
         if (closeIdx > 1) return trimmed.slice(1, closeIdx);
     }
-    const titleMatch = /\s+(?:"[^"]*"|'[^']*')\s*$/.exec(trimmed);
+    const titleMatch = /\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/.exec(trimmed);
     return titleMatch ? trimmed.slice(0, titleMatch.index).trim() : trimmed;
 }
 

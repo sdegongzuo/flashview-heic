@@ -245,6 +245,77 @@ function iccBytesLookLikeP3(bytes: Uint8Array, start: number, end: number): bool
     return false;
 }
 
+function parseIlocBox(
+    bytes: Uint8Array,
+    view: DataView,
+    box: BoxHeader,
+    ilocMap: Map<number, HeicTileLocation>
+): boolean {
+    if (box.dataStart + 8 > box.end) return true;
+    try {
+        const version = bytes[box.dataStart];
+        let p = box.dataStart + 4;
+        const sizeByte0 = bytes[p++];
+        const sizeByte1 = bytes[p++];
+        const offsetSize = (sizeByte0 >> 4) & 0x0f;
+        const lengthSize = sizeByte0 & 0x0f;
+        const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
+        const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
+
+        const countBytes = version < 2 ? 2 : 4;
+        if (p + countBytes > box.end) return true;
+        const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+        p += countBytes;
+
+        const idBytes = version < 2 ? 2 : 4;
+        for (let i = 0; i < itemCount && p + idBytes <= box.end; i++) {
+            const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+            p += idBytes;
+
+            let constructionMethod = 0;
+            if (version === 1 || version === 2) {
+                if (p + 2 > box.end) break;
+                constructionMethod = view.getUint16(p, false) & 0x0f;
+                p += 2;
+            }
+
+            if (p + 2 + baseOffsetSize + 2 > box.end) break;
+            const dataRefIdx = view.getUint16(p, false);
+            p += 2;
+
+            const baseOffset = readUIntBE(view, p, baseOffsetSize);
+            p += baseOffsetSize;
+
+            const extentCount = view.getUint16(p, false);
+            p += 2;
+
+            const extentStride = ((version === 1 || version === 2) ? indexSize : 0) + offsetSize + lengthSize;
+            const extents: Array<{ offset: number; length: number }> = [];
+            let truncated = false;
+            for (let e = 0; e < extentCount; e++) {
+                if (p + extentStride > box.end) {
+                    truncated = true;
+                    break;
+                }
+                if ((version === 1 || version === 2) && indexSize > 0) p += indexSize;
+                const extOffset = readUIntBE(view, p, offsetSize);
+                p += offsetSize;
+                const extLength = readUIntBE(view, p, lengthSize);
+                p += lengthSize;
+                extents.push({ offset: baseOffset + extOffset, length: extLength });
+            }
+            if (truncated) break;
+
+            if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
+                ilocMap.set(itemId, { itemId, extents, constructionMethod });
+            }
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs | null {
     const bytes = new Uint8Array(buffer);
     const view = new DataView(buffer);
@@ -328,72 +399,7 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
                 }
             }
         } else if (box.type === 'iloc') {
-            if (box.dataStart + 8 > box.end) continue;
-            try {
-                const version = bytes[box.dataStart];
-                let p = box.dataStart + 4;
-                const sizeByte0 = bytes[p++];
-                const sizeByte1 = bytes[p++];
-                const offsetSize = (sizeByte0 >> 4) & 0x0f;
-                const lengthSize = sizeByte0 & 0x0f;
-                const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
-                const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
-
-                const countBytes = version < 2 ? 2 : 4;
-                if (p + countBytes > box.end) continue;
-                const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-                p += countBytes;
-
-                const idBytes = version < 2 ? 2 : 4;
-                for (let i = 0; i < itemCount && p + idBytes <= box.end; i++) {
-                    const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-                    p += idBytes;
-
-                    let constructionMethod = 0;
-                    if (version === 1 || version === 2) {
-                        if (p + 2 > box.end) break;
-                        const cmWord = view.getUint16(p, false);
-                        constructionMethod = cmWord & 0x0f;
-                        p += 2;
-                    }
-
-                    // data_reference_index (2 bytes)
-                    if (p + 2 + baseOffsetSize + 2 > box.end) break;
-                    const dataRefIdx = view.getUint16(p, false);
-                    p += 2;
-
-                    const baseOffset = readUIntBE(view, p, baseOffsetSize);
-                    p += baseOffsetSize;
-
-                    const extentCount = view.getUint16(p, false);
-                    p += 2;
-
-                    const extentStride = ((version === 1 || version === 2) ? indexSize : 0) + offsetSize + lengthSize;
-                    const extents: Array<{ offset: number; length: number }> = [];
-                    let truncated = false;
-                    for (let e = 0; e < extentCount; e++) {
-                        if (p + extentStride > box.end) {
-                            truncated = true;
-                            break;
-                        }
-                        if ((version === 1 || version === 2) && indexSize > 0) {
-                            p += indexSize;
-                        }
-                        const extOffset = readUIntBE(view, p, offsetSize);
-                        p += offsetSize;
-                        const extLength = readUIntBE(view, p, lengthSize);
-                        p += lengthSize;
-                        extents.push({ offset: baseOffset + extOffset, length: extLength });
-                    }
-                    if (truncated) break;
-
-                    // Only support local file / idat references (dataRefIdx === 0)
-                    if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
-                        ilocMap.set(itemId, { itemId, extents, constructionMethod });
-                    }
-                }
-            } catch {
-                // Treat malformed/truncated iloc boxes gracefully so WASM fallback can try.
+            if (!parseIlocBox(bytes, view, box, ilocMap)) {
                 return null;
             }
         } else if (box.type === 'iprp') {
@@ -783,44 +789,8 @@ export function extractExifJpegThumbnail(buffer: ArrayBuffer): ExifJpegPreview |
                 }
             }
         } else if (box.type === 'iloc') {
-            if (box.dataStart + 8 > box.end) continue;
-            const version = bytes[box.dataStart];
-            let p = box.dataStart + 4;
-            const sizeByte0 = bytes[p++];
-            const sizeByte1 = bytes[p++];
-            const offsetSize = (sizeByte0 >> 4) & 0x0f;
-            const lengthSize = sizeByte0 & 0x0f;
-            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
-            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
-            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-            p += version < 2 ? 2 : 4;
-
-            for (let i = 0; i < itemCount && p < box.end; i++) {
-                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-                p += version < 2 ? 2 : 4;
-                let constructionMethod = 0;
-                if (version === 1 || version === 2) {
-                    constructionMethod = view.getUint16(p, false) & 0x0f;
-                    p += 2;
-                }
-                const dataRefIdx = view.getUint16(p, false);
-                p += 2;
-                const baseOffset = readUIntBE(view, p, baseOffsetSize);
-                p += baseOffsetSize;
-                const extentCount = view.getUint16(p, false);
-                p += 2;
-                const extents: Array<{ offset: number; length: number }> = [];
-                for (let e = 0; e < extentCount; e++) {
-                    if ((version === 1 || version === 2) && indexSize > 0) p += indexSize;
-                    const extOffset = readUIntBE(view, p, offsetSize);
-                    p += offsetSize;
-                    const extLength = readUIntBE(view, p, lengthSize);
-                    p += lengthSize;
-                    extents.push({ offset: baseOffset + extOffset, length: extLength });
-                }
-                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
-                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
-                }
+            if (!parseIlocBox(bytes, view, box, ilocMap)) {
+                return null;
             }
         } else if (box.type === 'iprp') {
             const iprpChildren = iterateBoxes(bytes, view, box.dataStart, box.end);
@@ -1045,45 +1015,7 @@ function readExifItemPayloads(buffer: ArrayBuffer): Uint8Array[] {
                 }
             }
         } else if (box.type === 'iloc') {
-            if (box.dataStart + 8 > box.end) continue;
-            const version = bytes[box.dataStart];
-            let p = box.dataStart + 4;
-            const sizeByte0 = bytes[p++];
-            const sizeByte1 = bytes[p++];
-            const offsetSize = (sizeByte0 >> 4) & 0x0f;
-            const lengthSize = sizeByte0 & 0x0f;
-            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
-            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
-            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-            p += version < 2 ? 2 : 4;
-
-            for (let i = 0; i < itemCount && p < box.end; i++) {
-                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-                p += version < 2 ? 2 : 4;
-                let constructionMethod = 0;
-                if (version === 1 || version === 2) {
-                    constructionMethod = view.getUint16(p, false) & 0x0f;
-                    p += 2;
-                }
-                const dataRefIdx = view.getUint16(p, false);
-                p += 2;
-                const baseOffset = readUIntBE(view, p, baseOffsetSize);
-                p += baseOffsetSize;
-                const extentCount = view.getUint16(p, false);
-                p += 2;
-                const extents: Array<{ offset: number; length: number }> = [];
-                for (let e = 0; e < extentCount; e++) {
-                    if ((version === 1 || version === 2) && indexSize > 0) p += indexSize;
-                    const extOffset = readUIntBE(view, p, offsetSize);
-                    p += offsetSize;
-                    const extLength = readUIntBE(view, p, lengthSize);
-                    p += lengthSize;
-                    extents.push({ offset: baseOffset + extOffset, length: extLength });
-                }
-                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
-                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
-                }
-            }
+            parseIlocBox(bytes, view, box, ilocMap);
         }
     }
 
@@ -2577,55 +2509,58 @@ export class WebCodecsHeicDecoder {
                     const copyView = pooledBuf.length === needed ? pooledBuf : pooledBuf.subarray(0, needed);
                     activeCopies++;
 
-                    const task = frame.copyTo(copyView, copyOpts).then(layouts => {
-                        try { frame.close(); } catch { /* ignore */ }
-                        activeCopies = Math.max(0, activeCopies - 1);
-                        try {
-                            if (glFailed || isCancelled()) return;
-                            const layout0 = layouts && layouts.length > 0 ? layouts[0] : null;
-                            const byteOffset = layout0 ? layout0.offset : 0;
-                            const strideBytes = layout0 ? layout0.stride : texW * 4;
-                            const pixelData = byteOffset > 0 ? copyView.subarray(byteOffset) : copyView;
-                            const ok = this.glCompositor.drawRgbaTile(
-                                glTarget,
-                                pixelData,
-                                texW,
-                                texH,
-                                strideBytes,
-                                parsed.colorSpace,
-                                vx,
-                                vy,
-                                validW,
-                                validH,
-                                dx0 / postRotW,
-                                dy0 / postRotH,
-                                Math.max(dx0 + 1, dx1) / postRotW,
-                                Math.max(dy0 + 1, dy1) / postRotH,
-                                parsed.rotationCCW,
-                                parsed.mirrorAxis
-                            );
-                            if (!ok) {
-                                glFailed = true;
-                                return;
+                    const task = frame.copyTo(copyView, copyOpts).then(
+                        layouts => {
+                            try { frame.close(); } catch { /* ignore */ }
+                            activeCopies = Math.max(0, activeCopies - 1);
+                            try {
+                                if (glFailed || isCancelled()) return;
+                                const layout0 = layouts && layouts.length > 0 ? layouts[0] : null;
+                                const byteOffset = layout0 ? layout0.offset : 0;
+                                const strideBytes = layout0 ? layout0.stride : texW * 4;
+                                const pixelData = byteOffset > 0 ? copyView.subarray(byteOffset) : copyView;
+                                const ok = this.glCompositor.drawRgbaTile(
+                                    glTarget,
+                                    pixelData,
+                                    texW,
+                                    texH,
+                                    strideBytes,
+                                    parsed.colorSpace,
+                                    vx,
+                                    vy,
+                                    validW,
+                                    validH,
+                                    dx0 / postRotW,
+                                    dy0 / postRotH,
+                                    Math.max(dx0 + 1, dx1) / postRotW,
+                                    Math.max(dy0 + 1, dy1) / postRotH,
+                                    parsed.rotationCCW,
+                                    parsed.mirrorAxis
+                                );
+                                if (!ok) {
+                                    glFailed = true;
+                                    return;
+                                }
+                                this.resetCopyToFailure(supportedCodec, fmt);
+                                decodedFrames++;
+                                if (!firstFrameFired) {
+                                    firstFrameFired = true;
+                                    onFirstFrame?.();
+                                }
+                            } finally {
+                                this.releaseRgbaBuffer(pooledBuf);
+                                notifyCopyDone();
                             }
-                            this.resetCopyToFailure(supportedCodec, fmt);
-                            decodedFrames++;
-                            if (!firstFrameFired) {
-                                firstFrameFired = true;
-                                onFirstFrame?.();
-                            }
-                        } finally {
+                        },
+                        () => {
+                            try { frame.close(); } catch { /* ignore */ }
+                            activeCopies = Math.max(0, activeCopies - 1);
                             this.releaseRgbaBuffer(pooledBuf);
+                            this.recordCopyToFailure(supportedCodec, fmt);
+                            glFailed = true;
                             notifyCopyDone();
                         }
-                    }).catch(() => {
-                        try { frame.close(); } catch { /* ignore */ }
-                        activeCopies = Math.max(0, activeCopies - 1);
-                        this.releaseRgbaBuffer(pooledBuf);
-                        this.recordCopyToFailure(supportedCodec, fmt);
-                        glFailed = true;
-                        notifyCopyDone();
-                    });
+                    );
                     copyTasks.push(task);
                 },
                 error: (err: Error) => {

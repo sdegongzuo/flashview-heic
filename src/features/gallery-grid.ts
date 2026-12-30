@@ -162,6 +162,7 @@ export class GalleryGridOverlay {
         this.gridEl = null;
         this.loadingIds.clear();
         this.loadQueue = [];
+        this.resolvedUrls.clear();
         this.visibleIndices = [];
         this.renderedMatches = 0;
     }
@@ -239,7 +240,7 @@ export class GalleryGridOverlay {
                 const imgBox = tile.createDiv({ cls: 'heic-grid-thumb-box' });
                 const knownUrl = this.resolvedUrls.get(item.id);
                 if (knownUrl) {
-                    this.mountImage(imgBox, knownUrl, item.name);
+                    this.mountImage(imgBox, knownUrl, item.name, item);
                 } else {
                     imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
                     if (this.observer) {
@@ -298,7 +299,7 @@ export class GalleryGridOverlay {
             if (job.token !== this.openToken || !job.imgBox.isConnected) continue;
             const cached = this.resolvedUrls.get(job.item.id);
             if (cached) {
-                this.mountImage(job.imgBox, cached, job.item.name);
+                this.mountImage(job.imgBox, cached, job.item.name, job.item);
                 continue;
             }
             if (this.loadingIds.has(job.item.id)) continue;
@@ -310,7 +311,7 @@ export class GalleryGridOverlay {
                     if (!url) return;
                     this.resolvedUrls.set(job.item.id, url);
                     if (job.token !== this.openToken || !job.imgBox.isConnected) return;
-                    this.mountImage(job.imgBox, url, job.item.name);
+                    this.mountImage(job.imgBox, url, job.item.name, job.item);
                 })
                 .catch(() => {
                     this.loadingIds.delete(job.item.id);
@@ -322,13 +323,23 @@ export class GalleryGridOverlay {
         }
     }
 
-    private mountImage(imgBox: HTMLElement, src: string, alt: string): void {
+    private mountImage(imgBox: HTMLElement, src: string, alt: string, item?: GalleryGridItem): void {
         imgBox.empty();
         const img = imgBox.createEl('img', {
             cls: 'heic-grid-thumb-img',
             attr: { src, alt, loading: 'lazy', decoding: 'async' }
         });
         img.draggable = false;
+        if (item && src.startsWith('blob:')) {
+            img.addEventListener('error', () => {
+                if (this.resolvedUrls.get(item.id) === src) {
+                    this.resolvedUrls.delete(item.id);
+                    if (imgBox.isConnected) {
+                        this.enqueueThumb(item, imgBox, this.openToken);
+                    }
+                }
+            }, { once: true });
+        }
     }
 
     private scrollActiveIntoView(): void {

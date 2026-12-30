@@ -175,6 +175,16 @@ describe('P1-10 hardening', () => {
         expect(parsedP3?.colorSpace).toBe('display-p3');
     });
 
+    it('handles parenthesized markdown titles and skips inline code during width rewrite', () => {
+        const file = makeFile('attachments/photo.heic');
+        const line = 'Example `![[photo.heic]]` and real ![[photo.heic]] and ![alt](photo.heic (my title))';
+        const occs = findEmbedOccurrences(line, file);
+        expect(occs).toHaveLength(2);
+
+        const removed = removeImageEmbedsFromContent('![alt](photo.heic (my title))', file);
+        expect(removed.removedCount).toBe(1);
+    });
+
     it('returns null safely on truncated iloc instead of throwing RangeError', () => {
         const srgb = makeFakeIcc('sRGB IEC61966-2.1');
         expect(() => parseHeicForWebCodecs(makeSingleHeicWithIcc(srgb, true))).not.toThrow();

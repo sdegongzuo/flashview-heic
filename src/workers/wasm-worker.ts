@@ -1298,6 +1298,10 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (req.type === 'cancel') {
+        if (cancelledIds.size >= 256) {
+            const oldest = cancelledIds.values().next();
+            if (!oldest.done) cancelledIds.delete(oldest.value);
+        }
         cancelledIds.add(req.id);
         return;
     }
@@ -1331,11 +1335,12 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
             await handleDecodeFull(m, req);
         }
     })().catch((err: unknown) => {
-        cancelledIds.delete(req.id);
         (self as unknown as Worker).postMessage({
             id: req.id,
             ok: false,
             error: err instanceof Error ? err.message : String(err)
         });
+    }).finally(() => {
+        cancelledIds.delete(req.id);
     });
 });
