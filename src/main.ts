@@ -8,7 +8,7 @@ import {
     extractHeicExifInfo,
     parseHeicForWebCodecs
 } from './decode/webcodecs-heic';
-import { DecodedEntryCache, estimateCachedEntryBytes } from './decode/decoded-cache';
+import { CachedUrlEntry, DecodedEntryCache, estimateCachedEntryBytes } from './decode/decoded-cache';
 import { loadLibheifWasmBytes } from './decode/wasm-loader';
 import { getMessages } from './i18n';
 import {
@@ -1124,7 +1124,16 @@ export default class FlashViewHeicPlugin extends Plugin {
     private activeJobs = new Map<string, ActiveDecodeJob>();
     private pendingLightboxDecode = new Map<string, Promise<DecodedEntry>>();
     private pendingFull = new Map<string, Promise<string>>();
+    private readonly MAX_THUMB_CACHE_BYTES = Platform.isMobileApp ? 12 * 1024 * 1024 : 32 * 1024 * 1024;
+    private thumbCache = new DecodedEntryCache<CachedUrlEntry>({
+        maxBytes: this.MAX_THUMB_CACHE_BYTES,
+        minEntries: 16,
+        maxFullEntries: 0,
+        getProtectedUrls: () => this.collectProtectedThumbUrls(),
+        revokeUrl: url => URL.revokeObjectURL(url)
+    });
     private readPrefetch = new Map<string, Promise<ArrayBuffer>>();
+    private readPrefetchTimers = new Set<number>();
     private activeLightbox: ImageLightbox | null = null;
     private stdPointerDown: { img: HTMLImageElement; x: number; y: number; time: number } | null = null;
     private suppressStdClickUntil = 0;
@@ -1313,6 +1322,11 @@ export default class FlashViewHeicPlugin extends Plugin {
         activeDocument.querySelectorAll('.heic-lightbox').forEach(el => el.remove());
         activeDocument.getElementById('heic-lightbox-runtime-style')?.remove();
         this.cache.clear();
+        this.thumbCache.clear();
+        for (const timer of this.readPrefetchTimers) {
+            window.clearTimeout(timer);
+        }
+        this.readPrefetchTimers.clear();
         this.activeJobs.clear();
         this.pendingLightboxDecode.clear();
         this.pendingFull.clear();
@@ -1754,6 +1768,55 @@ export default class FlashViewHeicPlugin extends Plugin {
         return buf;
     }
 
+    private async readFileHeadOnce(file: TFile, maxBytes = 131072): Promise<ArrayBuffer> {
+        try {
+            const resourceUrl = this.app.vault.getResourcePath(file);
+            if (resourceUrl) {
+                const res = await fetch(resourceUrl);
+                if (res.ok && res.body && typeof res.body.getReader === 'function') {
+                    const reader = res.body.getReader();
+                    const chunks: Uint8Array[] = [];
+                    let total = 0;
+                    try {
+                        for (;;) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            if (value && value.byteLength > 0) {
+                                chunks.push(value);
+                                total += value.byteLength;
+                                if (total >= maxBytes) {
+                                    void reader.cancel().catch(() => {});
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        try { reader.releaseLock(); } catch { /* ignore */ }
+                    }
+                    if (total > 0) {
+                        const outLen = Math.min(total, maxBytes);
+                        const out = new Uint8Array(outLen);
+                        let pos = 0;
+                        for (const c of chunks) {
+                            const take = Math.min(c.byteLength, outLen - pos);
+                            out.set(c.subarray(0, take), pos);
+                            pos += take;
+                            if (pos >= outLen) break;
+                        }
+                        return out.buffer;
+                    }
+                } else if (res.ok) {
+                    const buf = await res.arrayBuffer();
+                    return buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf;
+                }
+            }
+        } catch {
+            // Fall back to Obsidian's vault.readBinary.
+        }
+        const buf = await this.app.vault.readBinary(file);
+        return buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf;
+    }
+
     private readBinaryPrefetched(
         file: TFile,
         onHead?: (headBuf: ArrayBuffer) => void
@@ -1765,12 +1828,20 @@ export default class FlashViewHeicPlugin extends Plugin {
         const task = this.readFileBinaryFast(file, onHead);
         this.readPrefetch.set(key, task);
         void task.finally(() => {
-            // Keep briefly for concurrent tile/duplicate embeds, then release reference to free RAM.
-            window.setTimeout(() => {
+            if (this.unloaded) {
                 if (this.readPrefetch.get(key) === task) {
                     this.readPrefetch.delete(key);
                 }
-            }, 2000);
+                return;
+            }
+            // Keep briefly for same-frame concurrent callers, then release raw buffer promptly.
+            const timer = window.setTimeout(() => {
+                this.readPrefetchTimers.delete(timer);
+                if (this.readPrefetch.get(key) === task) {
+                    this.readPrefetch.delete(key);
+                }
+            }, 250);
+            this.readPrefetchTimers.add(timer);
         });
         return task;
     }
@@ -2637,6 +2708,25 @@ export default class FlashViewHeicPlugin extends Plugin {
         return task;
     }
 
+    private collectProtectedThumbUrls(): Set<string> {
+        const urls = new Set<string>();
+        try {
+            activeDocument
+                .querySelectorAll('.flashview-library img, .heic-lightbox img, .heic-grid-overlay img')
+                .forEach(node => {
+                    if (node instanceof HTMLImageElement) {
+                        const cur = node.currentSrc || node.getAttribute('src') || '';
+                        if (cur.startsWith('blob:')) urls.add(cur);
+                        const attr = node.src || '';
+                        if (attr.startsWith('blob:')) urls.add(attr);
+                    }
+                });
+        } catch {
+            // Ignore DOM query errors in detached windows.
+        }
+        return urls;
+    }
+
     private collectProtectedUrls(): Set<string> {
         const urls = new Set<string>();
         try {
@@ -3255,24 +3345,32 @@ export default class FlashViewHeicPlugin extends Plugin {
         return task;
     }
 
-    private async extractQuickHeicThumbDataUrl(file: TFile): Promise<string | null> {
-        const cached = this.cache.get(this.cacheKey(file));
+    private async extractQuickHeicThumbUrl(file: TFile): Promise<string | null> {
+        const key = this.cacheKey(file);
+        const thumbHit = this.thumbCache.get(key);
+        if (thumbHit) {
+            this.thumbCache.remember(key, thumbHit);
+            return thumbHit.url;
+        }
+        const cached = this.cache.get(key);
         if (cached) return cached.url;
 
         let head: ArrayBuffer;
         try {
-            head = await this.readFileBinaryOnce(file);
+            head = await this.readFileHeadOnce(file, 131072);
         } catch {
             return null;
         }
+        if (this.unloaded) return null;
         const exif = extractExifJpegThumbnail(head);
         if (!exif || typeof createImageBitmap !== 'function') return null;
 
         let bmp: ImageBitmap | null = null;
+        let canvas: HTMLCanvasElement | null = null;
         try {
             bmp = await createImageBitmap(new Blob([exif.jpeg], { type: 'image/jpeg' }));
             const size = Math.min(384, Math.max(96, Math.round((this.settings.filmstripSize || 48) * 2)));
-            const canvas = activeDocument.createElement('canvas');
+            canvas = activeDocument.createElement('canvas');
             canvas.width = size;
             canvas.height = size;
             const ctx = canvas.getContext('2d');
@@ -3296,11 +3394,24 @@ export default class FlashViewHeicPlugin extends Plugin {
             ctx.drawImage(bmp, (-bmp.width * cover) / 2, (-bmp.height * cover) / 2, bmp.width * cover, bmp.height * cover);
             ctx.restore();
 
-            return canvas.toDataURL('image/jpeg', 0.72);
+            const blob = await new Promise<Blob | null>(resolve => {
+                canvas!.toBlob(b => resolve(b), 'image/jpeg', 0.72);
+            });
+            if (!blob || blob.size === 0 || this.unloaded) return null;
+            const url = URL.createObjectURL(blob);
+            this.thumbCache.remember(key, {
+                url,
+                inlineBytes: estimateCachedEntryBytes(blob.size, size, size)
+            });
+            return url;
         } catch {
             return null;
         } finally {
             bmp?.close();
+            if (canvas) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
         }
     }
 
@@ -3359,7 +3470,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 if (!entry.downscaled) return entry.url;
                 return await this.decodeFullResolution(file, entry);
             },
-            resolveHeicQuickThumb: file => this.extractQuickHeicThumbDataUrl(file),
+            resolveHeicQuickThumb: file => this.extractQuickHeicThumbUrl(file),
             resolveImageInfo: file => this.resolveImageInfo(file),
             collectGalleryForScope: (file, scope) => this.buildGalleryForScope(file, scope),
             openExternalFile: file => this.openExternalFile(file),
@@ -4182,28 +4293,51 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
     }
 
-    /** Copies the bytes behind a blob: URL into a data URL so it survives cache eviction. */
-    private blobUrlToDataUrl(url: string): Promise<string | null> {
-        return new Promise(resolve => {
-            try {
-                const xhr = new XMLHttpRequest();
-                xhr.open('GET', url, true);
-                xhr.responseType = 'arraybuffer';
-                xhr.onload = () => {
-                    const buf = xhr.response as ArrayBuffer | null;
-                    if (!buf || buf.byteLength === 0) {
-                        resolve(null);
-                        return;
-                    }
-                    const mime = (xhr.getResponseHeader('content-type') ?? 'image/png').split(';')[0].trim() || 'image/png';
-                    resolve(`data:${mime};base64,${arrayBufferToBase64(buf)}`);
-                };
-                xhr.onerror = () => resolve(null);
-                xhr.send();
-            } catch {
-                resolve(null);
+    /** Downscales a decoded blob: URL into a compact JPEG thumbnail stored in the bounded thumb LRU. */
+    private async createBoundedThumbFromUrl(key: string, sourceUrl: string): Promise<string | null> {
+        let img: HTMLImageElement | null = null;
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+            img = activeDocument.createElement('img');
+            await new Promise<void>((resolve, reject) => {
+                img!.onload = () => resolve();
+                img!.onerror = () => reject(new Error('thumb load failed'));
+                img!.src = sourceUrl;
+            });
+            if (this.unloaded) return null;
+            const nw = img.naturalWidth || 1;
+            const nh = img.naturalHeight || 1;
+            const targetEdge = Math.min(320, Math.max(128, Math.round((this.settings.filmstripSize || 48) * 3)));
+            const ratio = Math.min(1, targetEdge / Math.max(nw, nh));
+            const tw = Math.max(1, Math.round(nw * ratio));
+            const th = Math.max(1, Math.round(nh * ratio));
+            canvas = activeDocument.createElement('canvas');
+            canvas.width = tw;
+            canvas.height = th;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'medium';
+            ctx.drawImage(img, 0, 0, tw, th);
+            const blob = await new Promise<Blob | null>(resolve => {
+                canvas!.toBlob(b => resolve(b), 'image/jpeg', 0.75);
+            });
+            if (!blob || blob.size === 0 || this.unloaded) return null;
+            const url = URL.createObjectURL(blob);
+            this.thumbCache.remember(key, {
+                url,
+                inlineBytes: estimateCachedEntryBytes(blob.size, tw, th)
+            });
+            return url;
+        } catch {
+            return null;
+        } finally {
+            if (img) img.src = '';
+            if (canvas) {
+                canvas.width = 0;
+                canvas.height = 0;
             }
-        });
+        }
     }
 
     private async openImageLibrary(preset?: ImageLibraryPreset): Promise<void> {
@@ -4228,13 +4362,18 @@ export default class FlashViewHeicPlugin extends Plugin {
                 return null;
             }
         }
-        const quick = await this.extractQuickHeicThumbDataUrl(file);
+        const key = this.cacheKey(file);
+        const hit = this.thumbCache.get(key);
+        if (hit) {
+            this.thumbCache.remember(key, hit);
+            return hit.url;
+        }
+        const quick = await this.extractQuickHeicThumbUrl(file);
         if (quick) return quick;
         try {
             const entry = await this.decodeHeicForLightbox(file, false);
-            // The decoded entry is a blob: URL owned by the decode cache, which may
-            // revoke it at any time; copy the bytes into a stable data URL instead.
-            return await this.blobUrlToDataUrl(entry.url);
+            const thumb = await this.createBoundedThumbFromUrl(key, entry.url);
+            return thumb ?? entry.url;
         } catch {
             return null;
         }
