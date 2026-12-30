@@ -1,4 +1,4 @@
-import { App, Platform, TFile, requestUrl, setIcon } from 'obsidian';
+import { App, Modal, Platform, TFile, requestUrl, setIcon } from 'obsidian';
 import type { HeicExifInfo } from './decode/webcodecs-heic';
 import { AnnotateOverlay } from './features/annotate-editor';
 import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
@@ -109,6 +109,30 @@ function formatExifDate(raw: string): string {
 
 type LightboxBackground = 'default' | 'black' | 'white';
 
+class LightboxModalHost extends Modal {
+    private mounted = false;
+
+    constructor(app: App, private lightbox: ImageLightbox) {
+        super(app);
+    }
+
+    onOpen(): void {
+        this.mounted = true;
+        this.containerEl.addClass('heic-lightbox-modal-container');
+        this.modalEl.addClass('heic-lightbox-modal');
+        this.contentEl.addClass('heic-lightbox-modal-content');
+        this.lightbox.mountInHostModal(this.contentEl, this);
+    }
+
+    onClose(): void {
+        this.contentEl.empty();
+        if (this.mounted) {
+            this.mounted = false;
+            this.lightbox.onHostModalClosed();
+        }
+    }
+}
+
 export class ImageLightbox {
     private root: HTMLElement;
     private topBarEl!: HTMLElement;
@@ -183,6 +207,7 @@ export class ImageLightbox {
     private isMobile = false;
     private closed = false;
     private usingModal = false;
+    private hostModal: Modal | null = null;
     private currentIndex: number;
     private loadToken = 0;
     private fullRequestedIds = new Set<string>();
@@ -595,10 +620,57 @@ export class ImageLightbox {
 
     open() {
         activeDocument.body.addClass('heic-lightbox-open');
-        activeDocument.body.appendChild(this.root);
         activeWindow.addEventListener('keydown', this.onKeyDown, { capture: true });
         activeWindow.addEventListener('resize', this.onResize);
 
+        // On mobile, host the lightbox inside an Obsidian Modal so Obsidian (including its
+        // native mobile interface) dismisses its own chrome and routes back-button/close
+        // handling through the modal lifecycle.
+        if (this.isMobile && this.host.app) {
+            const modal = new LightboxModalHost(this.host.app, this);
+            this.hostModal = modal;
+            try {
+                modal.open();
+            } catch {
+                this.hostModal = null;
+                try {
+                    modal.close();
+                } catch {
+                    // Ignore if the host modal failed to close.
+                }
+            }
+            if (this.hostModal && this.root.isConnected) {
+                return;
+            }
+            if (this.hostModal) {
+                this.hostModal = null;
+                try {
+                    modal.close();
+                } catch {
+                    // Ignore if the host modal failed to close.
+                }
+            }
+        }
+
+        activeDocument.body.appendChild(this.root);
+        this.activateDialog();
+        this.showCurrentItem();
+    }
+
+    mountInHostModal(container: HTMLElement, host: Modal) {
+        if (this.closed || this.hostModal !== host) return;
+        container.appendChild(this.root);
+        this.activateDialog();
+        this.showCurrentItem();
+    }
+
+    onHostModalClosed() {
+        if (!this.closed) {
+            this.close();
+        }
+    }
+
+    private activateDialog() {
         const dialog = this.root as unknown as { showModal?: () => void };
         if (typeof dialog.showModal === 'function') {
             try {
@@ -614,8 +686,6 @@ export class ImageLightbox {
         } catch {
             // Ignore focus errors.
         }
-
-        this.showCurrentItem();
     }
 
     close() {
@@ -675,6 +745,15 @@ export class ImageLightbox {
             this.usingModal = false;
         }
         this.root.remove();
+        const hostModal = this.hostModal;
+        this.hostModal = null;
+        if (hostModal) {
+            try {
+                hostModal.close();
+            } catch {
+                // Ignore if the host modal is already closed.
+            }
+        }
     }
 
     /* ---- Navigation & Item Loading ---------------------------------------- */
@@ -1321,7 +1400,9 @@ export class ImageLightbox {
         bar.addEventListener('pointerdown', event => event.stopPropagation());
         bar.addEventListener('click', event => event.stopPropagation());
 
-        const isCompact = this.host.settings.toolbarStyle !== 'expanded';
+        // Mobile always uses the compact toolbar so the bar stays inside the pill and the
+        // remaining actions live in the overflow menu.
+        const compactToolbar = this.isMobile || this.host.settings.toolbarStyle !== 'expanded';
 
         // Group 1: Core image actions
         this.button(bar, 'rotate-cw', msg.rotate90, () => this.rotateBy(90));
@@ -1330,7 +1411,7 @@ export class ImageLightbox {
         this.infoBtn = this.button(bar, 'info', msg.infoButton, () => this.toggleInfo());
         this.exportBtn = this.button(bar, 'download', msg.exportMenu, () => this.toggleExportMenu());
 
-        if (!isCompact) {
+        if (!compactToolbar) {
             if (this.host.app) {
                 this.trashBtn = this.button(bar, 'trash-2', msg.trashImageBtn, () => this.openTrashConfirm());
             }
@@ -1354,7 +1435,7 @@ export class ImageLightbox {
         bar.createSpan({ cls: 'heic-lightbox-divider', attr: { 'aria-hidden': 'true' } });
 
         // Group 2: Gallery, view & zoom controls
-        if (!isCompact) {
+        if (!compactToolbar) {
             this.gridBtn = this.button(bar, 'layout-grid', msg.gridButton, () => this.openGrid());
             this.compareBtn = this.button(bar, 'columns-2', msg.compareButton, () => this.openCompare());
             this.slideshowBtn = this.button(bar, 'play', msg.slideshowButton, () => this.toggleSlideshow());
@@ -1363,26 +1444,29 @@ export class ImageLightbox {
         this.filmstripBtn = this.button(bar, 'images', msg.toggleFilmstrip, () => this.toggleFilmstripMenu());
         this.syncFilmstripButtonState();
 
-        if (!isCompact) {
+        if (!compactToolbar) {
             this.toggleChromeBtn = this.button(bar, 'eye-off', msg.hideChromeShortcut, () => this.toggleChromeHidden(!this.isMobile));
             this.button(bar, 'contrast', msg.invertShortcut, () => this.toggleInvert());
             this.button(bar, 'paintbrush', msg.cycleBackgroundShortcut, () => this.cycleBackground());
         }
 
-        this.button(bar, 'zoom-out', msg.zoomOutShortcut, () => this.zoomBy(1 / 1.35));
-        this.oneToOneBtn = bar.createEl('button', {
-            cls: 'heic-lightbox-button heic-lightbox-one-to-one',
-            text: '1:1',
-            attr: { type: 'button', title: msg.oneToOneShortcut, 'aria-label': msg.oneToOneShortcut }
-        });
-        this.oneToOneBtn.addEventListener('click', event => {
-            event.stopPropagation();
-            this.oneToOneBtn?.blur();
-            this.toggleOneToOneZoom();
-        });
-        this.button(bar, 'zoom-in', msg.zoomInShortcut, () => this.zoomBy(1.35));
+        // On mobile pinch-to-zoom is available; keep zoom actions in the overflow menu.
+        if (!this.isMobile) {
+            this.button(bar, 'zoom-out', msg.zoomOutShortcut, () => this.zoomBy(1 / 1.35));
+            this.oneToOneBtn = bar.createEl('button', {
+                cls: 'heic-lightbox-button heic-lightbox-one-to-one',
+                text: '1:1',
+                attr: { type: 'button', title: msg.oneToOneShortcut, 'aria-label': msg.oneToOneShortcut }
+            });
+            this.oneToOneBtn.addEventListener('click', event => {
+                event.stopPropagation();
+                this.oneToOneBtn?.blur();
+                this.toggleOneToOneZoom();
+            });
+            this.button(bar, 'zoom-in', msg.zoomInShortcut, () => this.zoomBy(1.35));
+        }
 
-        if (isCompact) {
+        if (compactToolbar) {
             this.moreBtn = this.button(bar, 'ellipsis', msg.moreMenuButton, () => this.toggleMoreMenu());
         } else {
             this.shortcutsBtn = this.button(bar, 'help-circle', msg.shortcutsButton, () => this.toggleShortcuts());
@@ -3265,6 +3349,13 @@ export class ImageLightbox {
             addItem('play', msg.slideshowButton.replace(/\s*\(P\)\s*$/, ''), 'P', () => this.toggleSlideshow(), {
                 active: Boolean(this.slideshow?.isPlaying())
             });
+            addDivider();
+        }
+
+        if (this.isMobile) {
+            addItem('zoom-out', msg.zoomOutShortcut.replace(/\s*\([^)]*\)\s*$/, ''), '', () => this.zoomBy(1 / 1.35));
+            addItem('scan', msg.oneToOneShortcut.replace(/\s*\([^)]*\)\s*$/, ''), '', () => this.toggleOneToOneZoom());
+            addItem('zoom-in', msg.zoomInShortcut.replace(/\s*\([^)]*\)\s*$/, ''), '', () => this.zoomBy(1.35));
             addDivider();
         }
 

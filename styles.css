@@ -70,6 +70,7 @@ dialog.heic-lightbox,
     display: flex !important;
     flex-direction: column !important;
     user-select: none;
+    pointer-events: auto !important;
     background: var(--heic-lightbox-bg, var(--background-primary));
 }
 
@@ -87,10 +88,67 @@ dialog.heic-lightbox::backdrop {
     background: var(--background-primary) !important;
 }
 
-/* Hide Obsidian's mobile top bar, floating search pill, and '+' FAB while lightbox is open
-   without resetting scroll position (visibility: hidden preserves layout). */
-body.heic-lightbox-open > :not(.heic-lightbox) {
+/* Hide Obsidian's UI (including mobile floating navbar, search pill, and '+' FAB) while
+   lightbox is open. opacity: 0 cannot be undone by descendant visibility/opacity rules
+   and preserves scroll position; visibility keeps layout intact as well. */
+body.heic-lightbox-open > :not(.heic-lightbox):not(.heic-lightbox-modal-container) {
     visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+/* Defense in depth for Obsidian mobile chrome that may be portaled outside .app-container. */
+body.heic-lightbox-open .mobile-navbar,
+body.heic-lightbox-open .mobile-toolbar,
+body.heic-lightbox-open .mobile-navbar-container,
+body.heic-lightbox-open .view-header,
+body.heic-lightbox-open .workspace-drawer-toggle-button,
+body.heic-lightbox-open .workspace-tab-header-container,
+body.heic-lightbox-open .status-bar {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+/* Host modal used on mobile to make Obsidian (including its native interface) yield the
+   screen to the lightbox. Only the lightbox dialog itself should be visible. */
+.heic-lightbox-modal-container {
+    position: fixed !important;
+    inset: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: transparent !important;
+    pointer-events: none !important;
+    z-index: 2147483646 !important;
+}
+
+.heic-lightbox-modal-container .modal-bg {
+    display: none !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+.heic-lightbox-modal-container .modal {
+    width: 100vw !important;
+    max-width: none !important;
+    height: 100dvh !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    transform: none !important;
+    animation: none !important;
+    overflow: visible !important;
+    pointer-events: none !important;
+}
+
+.heic-lightbox-modal-content {
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
     pointer-events: none !important;
 }
 
@@ -171,12 +229,37 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
 }
 
 .heic-lightbox.is-mobile .heic-lightbox-topbar {
-    top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 10px);
+    top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 12px) + 10px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    transform: none;
     flex-wrap: wrap;
+    justify-content: center;
     gap: 6px;
     border-radius: 18px;
     padding: 8px 10px;
     z-index: 5;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-topbar.is-center {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    transform: none;
+    gap: 6px;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-title-group {
+    width: 100%;
+    max-width: 100%;
+    justify-content: center;
+}
+
+.heic-lightbox.is-mobile .heic-lightbox-filename {
+    max-width: min(240px, 56vw);
 }
 
 .heic-lightbox.is-chrome-hidden .heic-lightbox-topbar,
@@ -369,6 +452,11 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
 .heic-lightbox.is-mobile .heic-lightbox-controls {
     flex-wrap: wrap;
     justify-content: center;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    flex-shrink: 1;
+    gap: 4px;
 }
 
 .heic-lightbox-divider {
@@ -1307,7 +1395,7 @@ body.heic-lightbox-open > :not(.heic-lightbox) {
 /* Mobile adjustments */
 
 .heic-lightbox.is-mobile .heic-lightbox-info {
-    top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 112px);
+    top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 12px) + 128px);
     left: 10px;
     right: 10px;
     width: auto;
