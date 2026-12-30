@@ -1594,14 +1594,34 @@ export class ImageLightbox {
         this.rebuildFilmstripTiles();
     }
 
+    private filmstripWindowStart = 0;
+    private filmstripWindowEnd = -1;
+    private static readonly FILMSTRIP_VIRTUAL_THRESHOLD = 200;
+    private static readonly FILMSTRIP_WINDOW_RADIUS = 60;
+
     private rebuildFilmstripTiles() {
         if (!this.filmstripEl) return;
         this.filmstripEl.empty();
         this.thumbEls = [];
+        this.filmstripWindowStart = 0;
+        this.filmstripWindowEnd = -1;
         if (this.items.length <= 1) return;
 
-        this.thumbEls = this.items.map((item, idx) => {
-            const tile = this.filmstripEl!.createEl('button', {
+        const total = this.items.length;
+        const start = total > ImageLightbox.FILMSTRIP_VIRTUAL_THRESHOLD
+            ? Math.max(0, this.currentIndex - ImageLightbox.FILMSTRIP_WINDOW_RADIUS)
+            : 0;
+        const end = total > ImageLightbox.FILMSTRIP_VIRTUAL_THRESHOLD
+            ? Math.min(total - 1, this.currentIndex + ImageLightbox.FILMSTRIP_WINDOW_RADIUS)
+            : total - 1;
+
+        this.filmstripWindowStart = start;
+        this.filmstripWindowEnd = end;
+        this.thumbEls = new Array<HTMLButtonElement>(total);
+
+        for (let idx = start; idx <= end; idx++) {
+            const item = this.items[idx];
+            const tile = this.filmstripEl.createEl('button', {
                 cls: 'heic-lightbox-thumb',
                 attr: { type: 'button', title: `${idx + 1}. ${item.name}`, 'aria-label': item.name }
             });
@@ -1616,8 +1636,8 @@ export class ImageLightbox {
                 tile.blur();
                 this.goTo(idx);
             });
-            return tile;
-        });
+            this.thumbEls[idx] = tile;
+        }
     }
 
     private mountThumbImage(tile: HTMLElement, src: string, alt: string) {
@@ -1644,10 +1664,20 @@ export class ImageLightbox {
     }
 
     private updateActiveThumbnail() {
+        if (this.items.length > ImageLightbox.FILMSTRIP_VIRTUAL_THRESHOLD) {
+            const pad = 12;
+            const outOfWindow =
+                this.currentIndex < this.filmstripWindowStart + (this.filmstripWindowStart > 0 ? pad : 0) ||
+                this.currentIndex > this.filmstripWindowEnd - (this.filmstripWindowEnd < this.items.length - 1 ? pad : 0);
+            if (outOfWindow) {
+                this.rebuildFilmstripTiles();
+            }
+        }
         if (this.thumbEls.length === 0) return;
-        this.thumbEls.forEach((el, i) => {
-            el.toggleClass('is-active', i === this.currentIndex);
-        });
+        for (let i = this.filmstripWindowStart; i <= this.filmstripWindowEnd; i++) {
+            const el = this.thumbEls[i];
+            if (el) el.toggleClass('is-active', i === this.currentIndex);
+        }
         const activeTile = this.thumbEls[this.currentIndex];
         if (activeTile && this.filmstripVisible) {
             const isVerticalStrip = this.filmstripPosition === 'left' || this.filmstripPosition === 'right';

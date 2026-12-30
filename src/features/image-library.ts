@@ -158,7 +158,11 @@ export class ImageLibraryView extends ItemView {
     private filter: LibraryFilter = 'all';
     private sort: LibrarySort = 'newest';
     private refreshTimer: number | null = null;
+    private searchTimer: number | null = null;
     private observer: IntersectionObserver | null = null;
+    private sentinelObserver: IntersectionObserver | null = null;
+    private renderedCount = 0;
+    private static readonly PAGE_SIZE = 120;
     private loadQueue: ThumbJob[] = [];
     private activeLoads = 0;
     private renderToken = 0;
@@ -166,6 +170,7 @@ export class ImageLibraryView extends ItemView {
     private indexState = new LinkIndexState();
     /** Cached result of indexState.isReady() for render/delete checks. */
     private indexReady = false;
+    private linksVersion = 0;
 
     private countEl: HTMLElement | null = null;
     private selectedEl: HTMLElement | null = null;
@@ -201,6 +206,7 @@ export class ImageLibraryView extends ItemView {
         const invalidateIndex = (): void => {
             this.indexState.invalidate();
             this.indexReady = false;
+            this.linksVersion++;
             this.scheduleRefresh();
         };
         this.registerEvent(vault.on('create', file => {
@@ -236,6 +242,7 @@ export class ImageLibraryView extends ItemView {
         this.registerEvent(this.host.app.metadataCache.on('resolved', () => {
             this.indexState.markResolved();
             this.indexReady = true;
+            this.linksVersion++;
             this.scheduleRefresh();
         }));
         this.refresh();
@@ -245,6 +252,10 @@ export class ImageLibraryView extends ItemView {
         if (this.refreshTimer !== null) {
             window.clearTimeout(this.refreshTimer);
             this.refreshTimer = null;
+        }
+        if (this.searchTimer !== null) {
+            window.clearTimeout(this.searchTimer);
+            this.searchTimer = null;
         }
         this.renderToken++;
         this.teardownLoads();
@@ -356,10 +367,15 @@ export class ImageLibraryView extends ItemView {
         });
         searchInput.value = this.query;
         searchInput.addEventListener('input', () => {
-            this.query = searchInput.value;
-            this.shownFiles = this.computeShown();
-            this.pruneSelectionToShown();
-            this.render();
+            if (this.searchTimer !== null) window.clearTimeout(this.searchTimer);
+            const value = searchInput.value;
+            this.searchTimer = window.setTimeout(() => {
+                this.searchTimer = null;
+                this.query = value;
+                this.shownFiles = this.computeShown();
+                this.pruneSelectionToShown();
+                this.render();
+            }, 140);
         });
         this.searchInput = searchInput;
 
@@ -520,71 +536,96 @@ export class ImageLibraryView extends ItemView {
 
         const grid = body.createDiv({ cls: 'flashview-library-grid' });
         this.gridEl = grid;
+        this.renderedCount = 0;
         const token = this.renderToken;
         const pending = new Map<Element, { file: TFile; imgBox: HTMLElement }>();
-
-        for (const file of this.shownFiles) {
-            const isSelected = this.selected.has(file.path);
-            const tile = grid.createDiv({
-                cls: `flashview-library-tile${isSelected ? ' is-selected' : ''}`,
-                attr: { 'data-path': file.path }
-            });
-
-            const check = tile.createEl('input', {
-                cls: 'flashview-library-check',
-                attr: { type: 'checkbox', 'aria-label': file.name }
-            });
-            check.checked = isSelected;
-            check.addEventListener('click', event => event.stopPropagation());
-            check.addEventListener('change', () => {
-                if (check.checked) this.selected.add(file.path);
-                else this.selected.delete(file.path);
-                tile.toggleClass('is-selected', check.checked);
-                this.updateSelectionState();
-            });
-
-            const thumbBox = tile.createEl('button', {
-                cls: 'flashview-library-thumb',
-                attr: { type: 'button', title: file.name, 'aria-label': file.name }
-            });
-            thumbBox.addEventListener('click', () => this.host.openInLightbox(file));
-
-            const cached = this.getCachedThumb(file);
-            if (cached) {
-                this.mountThumb(thumbBox, cached, file.name);
-            } else {
-                thumbBox.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
-                pending.set(thumbBox, { file, imgBox: thumbBox });
-            }
-
-            if (this.unusedMap.get(file.path)) {
-                tile.createSpan({ cls: 'flashview-library-badge', text: msg.libraryUnusedBadge });
-            }
-
-            const caption = tile.createDiv({ cls: 'flashview-library-caption' });
-            caption.createSpan({ cls: 'flashview-library-name', text: file.name, attr: { title: file.path } });
-            caption.createSpan({ cls: 'flashview-library-meta', text: `${file.extension.toUpperCase()} · ${formatBytesCompact(file.stat.size)}` });
-        }
-
-        if (pending.size === 0) return;
-        if (typeof IntersectionObserver === 'undefined') {
-            for (const data of pending.values()) this.enqueueThumb(data.file, data.imgBox, token);
-            return;
-        }
-
         const root = this.bodyEl;
-        this.observer = new IntersectionObserver(entries => {
-            for (const entry of entries) {
-                if (!entry.isIntersecting) continue;
-                const data = pending.get(entry.target);
-                if (!data) continue;
-                pending.delete(entry.target);
-                this.observer?.unobserve(entry.target);
-                this.enqueueThumb(data.file, data.imgBox, token);
-            }
-        }, { root, rootMargin: '320px 0px' });
 
-        for (const el of pending.keys()) this.observer.observe(el);
+        if (typeof IntersectionObserver !== 'undefined') {
+            this.observer = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    const data = pending.get(entry.target);
+                    if (!data) continue;
+                    pending.delete(entry.target);
+                    this.observer?.unobserve(entry.target);
+                    this.enqueueThumb(data.file, data.imgBox, token);
+                }
+            }, { root, rootMargin: '320px 0px' });
+        }
+
+        const sentinel = body.createDiv({ cls: 'flashview-library-sentinel' });
+
+        const appendBatch = () => {
+            if (token !== this.renderToken || !grid.isConnected) return;
+            const start = this.renderedCount;
+            const end = Math.min(this.shownFiles.length, start + ImageLibraryView.PAGE_SIZE);
+            for (let i = start; i < end; i++) {
+                const file = this.shownFiles[i];
+                const isSelected = this.selected.has(file.path);
+                const tile = grid.createDiv({
+                    cls: `flashview-library-tile${isSelected ? ' is-selected' : ''}`,
+                    attr: { 'data-path': file.path }
+                });
+
+                const check = tile.createEl('input', {
+                    cls: 'flashview-library-check',
+                    attr: { type: 'checkbox', 'aria-label': file.name }
+                });
+                check.checked = isSelected;
+                check.addEventListener('click', event => event.stopPropagation());
+                check.addEventListener('change', () => {
+                    if (check.checked) this.selected.add(file.path);
+                    else this.selected.delete(file.path);
+                    tile.toggleClass('is-selected', check.checked);
+                    this.updateSelectionState();
+                });
+
+                const thumbBox = tile.createEl('button', {
+                    cls: 'flashview-library-thumb',
+                    attr: { type: 'button', title: file.name, 'aria-label': file.name }
+                });
+                thumbBox.addEventListener('click', () => this.host.openInLightbox(file));
+
+                const cached = this.getCachedThumb(file);
+                if (cached) {
+                    this.mountThumb(thumbBox, cached, file.name);
+                } else {
+                    thumbBox.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
+                    if (this.observer) {
+                        pending.set(thumbBox, { file, imgBox: thumbBox });
+                        this.observer.observe(thumbBox);
+                    } else {
+                        this.enqueueThumb(file, thumbBox, token);
+                    }
+                }
+
+                if (this.unusedMap.get(file.path)) {
+                    tile.createSpan({ cls: 'flashview-library-badge', text: msg.libraryUnusedBadge });
+                }
+
+                const caption = tile.createDiv({ cls: 'flashview-library-caption' });
+                caption.createSpan({ cls: 'flashview-library-name', text: file.name, attr: { title: file.path } });
+                caption.createSpan({ cls: 'flashview-library-meta', text: `${file.extension.toUpperCase()} · ${formatBytesCompact(file.stat.size)}` });
+            }
+            this.renderedCount = end;
+            if (this.renderedCount >= this.shownFiles.length) {
+                this.sentinelObserver?.disconnect();
+                this.sentinelObserver = null;
+                sentinel.remove();
+            }
+        };
+
+        appendBatch();
+
+        if (this.renderedCount < this.shownFiles.length && typeof IntersectionObserver !== 'undefined') {
+            this.sentinelObserver = new IntersectionObserver(entries => {
+                if (entries.some(e => e.isIntersecting)) {
+                    appendBatch();
+                }
+            }, { root, rootMargin: '600px 0px' });
+            this.sentinelObserver.observe(sentinel);
+        }
     }
 
     private enqueueThumb(file: TFile, imgBox: HTMLElement, token: number): void {
@@ -639,6 +680,8 @@ export class ImageLibraryView extends ItemView {
     private teardownLoads(): void {
         this.observer?.disconnect();
         this.observer = null;
+        this.sentinelObserver?.disconnect();
+        this.sentinelObserver = null;
         this.loadQueue = [];
     }
 
@@ -701,14 +744,21 @@ export class ImageLibraryView extends ItemView {
         });
         if (!confirmed) return;
 
-        // References are re-checked right before each trash: the link index must
-        // be ready and a reference may be added while an earlier delete awaits.
+        // References are re-checked right before each trash, but only rebuild the
+        // full resolvedLinks count map when the link index actually changed (avoids O(N*M)).
         const byPath = new Map(files.map(f => [f.path, f]));
         let counts = new Map<string, number>();
+        let builtVersion = -1;
+        let builtResolvedRef: unknown = null;
         const outcome = await trashUnreferencedImages(files, {
             refreshIndex: () => {
                 this.detectIndexReady();
-                counts = this.buildBacklinkCounts();
+                const currentRef = this.host.app.metadataCache?.resolvedLinks ?? null;
+                if (this.indexReady && (builtVersion !== this.linksVersion || builtResolvedRef !== currentRef)) {
+                    counts = this.buildBacklinkCounts();
+                    builtVersion = this.linksVersion;
+                    builtResolvedRef = currentRef;
+                }
                 return this.indexReady;
             },
             countReferences: path => counts.get(path) ?? 0,
