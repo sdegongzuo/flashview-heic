@@ -209,33 +209,33 @@ function getHeicPrimaryEndOffset(bytes: Uint8Array): number {
 export function extractEmbeddedMotionPhotoMp4(bytes: Uint8Array): Uint8Array | null {
     if (bytes.length < MIN_MP4_BYTES + 16) return null;
 
-    // 1. Check XMP metadata (Google Pixel MicroVideo / MotionPhoto v2)
+    // 1. For HEIC containers, check right after top-level boxes first so we skip
+    //    expensive full-file marker scans on ordinary HEIC photos.
+    const heicEnd = getHeicPrimaryEndOffset(bytes);
+    if (heicEnd >= 0) {
+        if (isValidMp4FtypAt(bytes, heicEnd)) {
+            return bytes.subarray(heicEnd);
+        }
+        return null;
+    }
+
+    // 2. Check XMP metadata (Google Pixel MicroVideo / MotionPhoto v2)
     const xmp = extractXmpText(bytes);
     if (xmp) {
         const xmpPos = resolveOffsetFromXmp(bytes, xmp);
         if (xmpPos >= 0) {
-            return bytes.slice(xmpPos);
+            return bytes.subarray(xmpPos);
         }
     }
 
-    // 2. Check Samsung MotionPhoto_Data marker
+    // 3. Check Samsung MotionPhoto_Data marker
     const samsungMarker = 'MotionPhoto_Data';
     const markerPos = findAsciiMarker(bytes, samsungMarker, 16, bytes.length - MIN_MP4_BYTES);
     if (markerPos >= 0) {
         const mp4Start = markerPos + samsungMarker.length;
         if (isValidMp4FtypAt(bytes, mp4Start)) {
-            return bytes.slice(mp4Start);
+            return bytes.subarray(mp4Start);
         }
-    }
-
-    // 3. For HEIC containers, check right after top-level boxes so we never confuse
-    //    the container's own header/payload with an appended trailer.
-    const heicEnd = getHeicPrimaryEndOffset(bytes);
-    if (heicEnd >= 0) {
-        if (isValidMp4FtypAt(bytes, heicEnd)) {
-            return bytes.slice(heicEnd);
-        }
-        return null;
     }
 
     // 4. Fallback scan for an ISO BMFF ftyp box with a valid MP4 brand after primary image start.
@@ -248,7 +248,7 @@ export function extractEmbeddedMotionPhotoMp4(bytes: Uint8Array): Uint8Array | n
             bytes[pos + 7] === 0x70 && // 'p'
             isValidMp4FtypAt(bytes, pos)
         ) {
-            return bytes.slice(pos);
+            return bytes.subarray(pos);
         }
     }
 
@@ -294,8 +294,7 @@ export async function detectLivePhotoSource(app: App, file: TFile): Promise<Live
         const buf = await app.vault.readBinary(file);
         const mp4 = extractEmbeddedMotionPhotoMp4(new Uint8Array(buf));
         if (!mp4) return null;
-        const ownedBuffer = mp4.slice().buffer;
-        const blob = new Blob([ownedBuffer], { type: 'video/mp4' });
+        const blob = new Blob([mp4], { type: 'video/mp4' });
         return {
             videoUrl: URL.createObjectURL(blob),
             ownedBlobUrl: true,

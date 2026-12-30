@@ -386,6 +386,7 @@ function getOrOpenFile(m: LibheifModule, fileKey: string, buffer?: ArrayBuffer):
 let reusableTileRgba: Uint8ClampedArray | null = null;
 let reusableTileCanvas: OffscreenCanvasLike | null = null;
 let reusableTileCtx: OffscreenCanvas2DContext | null = null;
+let reusableTileColorSpace: 'srgb' | 'display-p3' | undefined;
 
 function initLibheif(wasmModule?: WebAssembly.Module, wasmBytes?: ArrayBuffer): LibheifModule {
     if (libheif) return libheif;
@@ -432,10 +433,12 @@ function readPlaneRgba(
     const totalBytes = rowBytes * height;
     let rgba: Uint8ClampedArray;
     if (reuseBuffer) {
-        if (!reusableTileRgba || reusableTileRgba.length !== totalBytes) {
+        if (!reusableTileRgba || reusableTileRgba.length < totalBytes) {
             reusableTileRgba = new Uint8ClampedArray(totalBytes);
         }
-        rgba = reusableTileRgba;
+        rgba = reusableTileRgba.length === totalBytes
+            ? reusableTileRgba
+            : reusableTileRgba.subarray(0, totalBytes);
     } else {
         rgba = new Uint8ClampedArray(totalBytes);
     }
@@ -608,12 +611,21 @@ class WebGL2YuvTileRenderer {
         return tex;
     }
 
-    beginSlice(targetW: number, sliceH: number) {
+    beginSlice(targetW: number, sliceH: number, colorSpace?: 'srgb' | 'display-p3') {
         if (this.canvas.width !== targetW || this.canvas.height !== sliceH) {
             this.canvas.width = targetW;
             this.canvas.height = sliceH;
         }
         const gl = this.gl;
+        const desiredCs = colorSpace === 'display-p3' ? 'display-p3' : 'srgb';
+        const glCs = gl as WebGL2RenderingContext & { drawingBufferColorSpace?: string };
+        if (typeof glCs.drawingBufferColorSpace === 'string' && glCs.drawingBufferColorSpace !== desiredCs) {
+            try {
+                glCs.drawingBufferColorSpace = desiredCs;
+            } catch {
+                // Ignore browsers that do not support drawingBufferColorSpace.
+            }
+        }
         gl.useProgram(this.program);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     }
@@ -952,7 +964,8 @@ function decodeTileSliceWebGL2(
     const scaleX = targetW / imgW;
     const scaleY = targetH / imgH;
 
-    renderer.beginSlice(targetW, sliceH);
+    renderer.beginSlice(targetW, sliceH, req.colorSpace);
+    let cachedNclx: { matrix: number; fullRange: number } | null = null;
 
     for (let ty = rowStart; ty < rowEnd; ty++) {
         if (cancelledIds.has(req.id)) return null;
@@ -1006,7 +1019,10 @@ function decodeTileSliceWebGL2(
                 const crStride = m.HEAP32[s.stridePtr >> 2];
                 if (!yPtr || !cbPtr || !crPtr) return null;
 
-                const { matrix, fullRange } = readNclxInfo(m, imgPtr);
+                if (!cachedNclx) {
+                    cachedNclx = readNclxInfo(m, imgPtr);
+                }
+                const { matrix, fullRange } = cachedNclx;
 
                 const drawW = Math.min(validW, yW);
                 const drawH = Math.min(validH, yH);
@@ -1089,9 +1105,17 @@ async function handleDecodeTileSlice(
     sliceCtx.imageSmoothingEnabled = true;
     sliceCtx.imageSmoothingQuality = 'medium';
 
-    if (!reusableTileCanvas || reusableTileCanvas.width !== tileW || reusableTileCanvas.height !== tileH) {
-        reusableTileCanvas = new OffscreenCtor(tileW, tileH);
+    if (
+        !reusableTileCanvas ||
+        reusableTileCanvas.width < tileW ||
+        reusableTileCanvas.height < tileH ||
+        reusableTileColorSpace !== req.colorSpace
+    ) {
+        const nextW = Math.max(reusableTileCanvas?.width ?? 0, tileW);
+        const nextH = Math.max(reusableTileCanvas?.height ?? 0, tileH);
+        reusableTileCanvas = new OffscreenCtor(nextW, nextH);
         reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
+        reusableTileColorSpace = req.colorSpace;
     }
     if (!reusableTileCtx) throw new Error('no 2d context for tile canvas');
 
@@ -1138,9 +1162,16 @@ async function handleDecodeTileSlice(
             try {
                 const { rgba, width: tw, height: th } = readPlaneRgba(m, imgPtr, true);
                 applyHdrToneMapInPlace(rgba, req.hdrTransfer);
-                if (reusableTileCanvas.width !== tw || reusableTileCanvas.height !== th) {
-                    reusableTileCanvas = new OffscreenCtor(tw, th);
+                if (
+                    reusableTileCanvas.width < tw ||
+                    reusableTileCanvas.height < th ||
+                    reusableTileColorSpace !== req.colorSpace
+                ) {
+                    const nextW = Math.max(reusableTileCanvas.width, tw);
+                    const nextH = Math.max(reusableTileCanvas.height, th);
+                    reusableTileCanvas = new OffscreenCtor(nextW, nextH);
                     reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
+                    reusableTileColorSpace = req.colorSpace;
                     if (!reusableTileCtx) throw new Error('no 2d context for resized tile canvas');
                 }
                 reusableTileCtx.putImageData(new ImageData(rgba, tw, th), 0, 0);
