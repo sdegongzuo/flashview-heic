@@ -8,6 +8,7 @@ import {
     extractHeicExifInfo,
     parseHeicForWebCodecs
 } from './decode/webcodecs-heic';
+import { DecodedEntryCache, estimateCachedEntryBytes } from './decode/decoded-cache';
 import { loadLibheifWasmBytes } from './decode/wasm-loader';
 import { getMessages } from './i18n';
 import {
@@ -138,11 +139,6 @@ function get2DContext(
         }
     }
     return canvas.getContext('2d');
-}
-
-function estimateCachedEntryBytes(blobSize: number, width: number, height: number): number {
-    // Compressed Blob bytes pinned in memory + modest decoded backing-store weight.
-    return Math.max(1, blobSize + Math.round(width * height * 0.5));
 }
 
 function computeTargetSize(srcW: number, srcH: number, maxDimension: number): { targetW: number; targetH: number; downscaled: boolean } {
@@ -1082,9 +1078,16 @@ export default class FlashViewHeicPlugin extends Plugin {
     private pool!: HeicWorkerPool;
     private webCodecs!: WebCodecsHeicDecoder;
     private webCodecsWorker!: WebCodecsWorkerClient;
-    private cache = new Map<string, DecodedEntry>();
-    private cacheOrder: string[] = [];
-    private totalCacheBytes = 0;
+    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 80 * 1024 * 1024 : 240 * 1024 * 1024;
+    private readonly MAX_FULL_ENTRIES = Platform.isMobileApp ? 2 : 4;
+    private readonly MIN_CACHE_ENTRIES = 4;
+    private cache = new DecodedEntryCache<DecodedEntry>({
+        maxBytes: this.MAX_CACHE_BYTES,
+        minEntries: this.MIN_CACHE_ENTRIES,
+        maxFullEntries: this.MAX_FULL_ENTRIES,
+        getProtectedUrls: () => this.collectProtectedUrls(),
+        revokeUrl: url => URL.revokeObjectURL(url)
+    });
     private activeJobs = new Map<string, ActiveDecodeJob>();
     private pendingLightboxDecode = new Map<string, Promise<DecodedEntry>>();
     private pendingFull = new Map<string, Promise<string>>();
@@ -1092,8 +1095,6 @@ export default class FlashViewHeicPlugin extends Plugin {
     private activeLightbox: ImageLightbox | null = null;
     private stdPointerDown: { img: HTMLImageElement; x: number; y: number; time: number } | null = null;
     private suppressStdClickUntil = 0;
-    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
-    private readonly MIN_CACHE_ENTRIES = 4;
 
     private pasteHandler: ImagePasteHandler | null = null;
     private libraryHost: ImageLibraryHost | null = null;
@@ -1275,13 +1276,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         activeDocument.body.removeClass('heic-all-images-enabled');
         activeDocument.querySelectorAll('.heic-lightbox').forEach(el => el.remove());
         activeDocument.getElementById('heic-lightbox-runtime-style')?.remove();
-        this.cache.forEach(entry => {
-            URL.revokeObjectURL(entry.url);
-            if (entry.fullUrl) URL.revokeObjectURL(entry.fullUrl);
-        });
         this.cache.clear();
-        this.cacheOrder = [];
-        this.totalCacheBytes = 0;
         this.activeJobs.clear();
         this.pendingLightboxDecode.clear();
         this.pendingFull.clear();
@@ -2589,59 +2584,31 @@ export default class FlashViewHeicPlugin extends Plugin {
         return task;
     }
 
-    private attachFullUrl(entry: DecodedEntry, fullUrl: string, fullBytes: number) {
-        if (entry.fullUrl) {
-            URL.revokeObjectURL(entry.fullUrl);
-            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
+    private collectProtectedUrls(): Set<string> {
+        const urls = new Set<string>();
+        try {
+            activeDocument
+                .querySelectorAll('img.heic-image, .heic-lightbox img')
+                .forEach(node => {
+                    if (node instanceof HTMLImageElement) {
+                        const cur = node.currentSrc || node.getAttribute('src') || '';
+                        if (cur.startsWith('blob:')) urls.add(cur);
+                        const attr = node.src || '';
+                        if (attr.startsWith('blob:')) urls.add(attr);
+                    }
+                });
+        } catch {
+            // Ignore DOM query errors in detached windows.
         }
-        entry.fullUrl = fullUrl;
-        entry.fullBytes = fullBytes;
-        this.totalCacheBytes += fullBytes;
-        this.evictCacheIfNeeded();
+        return urls;
+    }
+
+    private attachFullUrl(entry: DecodedEntry, fullUrl: string, fullBytes: number) {
+        this.cache.attachFullUrl(entry, fullUrl, fullBytes);
     }
 
     private remember(key: string, entry: DecodedEntry) {
-        const existing = this.cache.get(key);
-        if (existing && existing !== entry) {
-            URL.revokeObjectURL(existing.url);
-            if (existing.fullUrl) URL.revokeObjectURL(existing.fullUrl);
-            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - existing.inlineBytes - (existing.fullBytes ?? 0));
-        }
-        if (existing !== entry) {
-            this.totalCacheBytes += entry.inlineBytes + (entry.fullBytes ?? 0);
-        }
-        this.cache.set(key, entry);
-        this.cacheOrder = this.cacheOrder.filter(k => k !== key);
-        this.cacheOrder.push(key);
-        this.evictCacheIfNeeded();
-    }
-
-    private evictCacheIfNeeded() {
-        // Pass 1: drop heavy 4K fullUrl blobs from oldest entries first while keeping inline previews cached.
-        if (this.totalCacheBytes > this.MAX_CACHE_BYTES) {
-            for (const k of this.cacheOrder) {
-                if (this.totalCacheBytes <= this.MAX_CACHE_BYTES) break;
-                const entry = this.cache.get(k);
-                if (entry?.fullUrl) {
-                    URL.revokeObjectURL(entry.fullUrl);
-                    entry.fullUrl = undefined;
-                    this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
-                    entry.fullBytes = 0;
-                }
-            }
-        }
-        // Pass 2: evict oldest entries completely until under memory budget (keep at least MIN_CACHE_ENTRIES).
-        while (this.totalCacheBytes > this.MAX_CACHE_BYTES && this.cacheOrder.length > this.MIN_CACHE_ENTRIES) {
-            const oldest = this.cacheOrder.shift();
-            if (!oldest) break;
-            const oldEntry = this.cache.get(oldest);
-            if (oldEntry) {
-                URL.revokeObjectURL(oldEntry.url);
-                if (oldEntry.fullUrl) URL.revokeObjectURL(oldEntry.fullUrl);
-                this.totalCacheBytes = Math.max(0, this.totalCacheBytes - oldEntry.inlineBytes - (oldEntry.fullBytes ?? 0));
-            }
-            this.cache.delete(oldest);
-        }
+        this.cache.remember(key, entry);
     }
 
     /* ---- Rendering cached images & Universal Lightbox gallery -------------- */

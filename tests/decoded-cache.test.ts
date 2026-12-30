@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest';
+import {
+    type CachedUrlEntry,
+    DecodedEntryCache,
+    estimateCachedEntryBytes
+} from '../src/decode/decoded-cache';
+
+describe('estimateCachedEntryBytes', () => {
+    it('accounts for RGBA8 bitmap footprint at 4 bytes/px plus blob size', () => {
+        expect(estimateCachedEntryBytes(1000, 100, 200)).toBe(1000 + 100 * 200 * 4);
+        expect(estimateCachedEntryBytes(0, 0, 0)).toBe(1);
+    });
+});
+
+describe('DecodedEntryCache', () => {
+    it('maintains LRU order with O(1) Map promotion', () => {
+        const revoked: string[] = [];
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 250,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => new Set(),
+            revokeUrl: url => revoked.push(url)
+        });
+
+        cache.remember('a', { url: 'blob:a', inlineBytes: 100 });
+        cache.remember('b', { url: 'blob:b', inlineBytes: 100 });
+        // Promote 'a' so 'b' becomes oldest
+        cache.remember('a', cache.get('a')!);
+        cache.remember('c', { url: 'blob:c', inlineBytes: 100 });
+
+        expect(cache.get('b')).toBeUndefined();
+        expect(cache.get('a')).toBeDefined();
+        expect(cache.get('c')).toBeDefined();
+        expect(revoked).toEqual(['blob:b']);
+    });
+
+    it('caps full-resolution URLs separately from inline entries', () => {
+        const revoked: string[] = [];
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 10000,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => new Set(),
+            revokeUrl: url => revoked.push(url)
+        });
+
+        const a: CachedUrlEntry = { url: 'blob:a', inlineBytes: 10 };
+        const b: CachedUrlEntry = { url: 'blob:b', inlineBytes: 10 };
+        const c: CachedUrlEntry = { url: 'blob:c', inlineBytes: 10 };
+        cache.remember('a', a);
+        cache.attachFullUrl(a, 'blob:a-full', 100);
+        cache.remember('b', b);
+        cache.attachFullUrl(b, 'blob:b-full', 100);
+        cache.remember('c', c);
+        cache.attachFullUrl(c, 'blob:c-full', 100);
+
+        expect(a.fullUrl).toBeUndefined();
+        expect(b.fullUrl).toBe('blob:b-full');
+        expect(c.fullUrl).toBe('blob:c-full');
+        expect(revoked).toEqual(['blob:a-full']);
+    });
+
+    it('defers revoking URLs that are currently protected and revokes them once released', () => {
+        const revoked: string[] = [];
+        const protectedUrls = new Set<string>(['blob:a']);
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 150,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => protectedUrls,
+            revokeUrl: url => revoked.push(url)
+        });
+
+        cache.remember('a', { url: 'blob:a', inlineBytes: 100 });
+        cache.remember('b', { url: 'blob:b', inlineBytes: 100 });
+
+        // 'a' is protected, so 'b' stays or 'a' is deferred instead of broken
+        expect(revoked).not.toContain('blob:a');
+
+        // Force 'a' to be evicted even while protected by adding another entry
+        cache.remember('c', { url: 'blob:c', inlineBytes: 100 });
+        expect(revoked).not.toContain('blob:a');
+
+        // Now unmount 'a' and flush deferred revokes
+        protectedUrls.delete('blob:a');
+        cache.flushPendingRevokes();
+        expect(revoked).toContain('blob:a');
+    });
+
+    it('revokes protected URLs cleanly on clear()', () => {
+        const revoked: string[] = [];
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 100,
+            minEntries: 1,
+            maxFullEntries: 1,
+            getProtectedUrls: () => new Set(['blob:a']),
+            revokeUrl: url => revoked.push(url)
+        });
+        cache.remember('a', { url: 'blob:a', inlineBytes: 50, fullUrl: 'blob:a-full', fullBytes: 50 });
+        cache.clear();
+        expect(revoked).toContain('blob:a');
+        expect(revoked).toContain('blob:a-full');
+        expect(cache.size).toBe(0);
+        expect(cache.bytes).toBe(0);
+    });
+});
