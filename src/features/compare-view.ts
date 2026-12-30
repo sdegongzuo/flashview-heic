@@ -68,6 +68,9 @@ export class CompareOverlay {
     private rightUrl: string | null = null;
 
     private panState: { pointerId: number; startX: number; startY: number; startTx: number; startTy: number } | null = null;
+    private pointers = new Map<number, { x: number; y: number }>();
+    private pinchStartDistance = 0;
+    private pinchStartScale = 1;
     private dividerDragging = false;
     private dividerPointerId: number | null = null;
 
@@ -331,10 +334,26 @@ export class CompareOverlay {
         }, { passive: false });
 
         target.addEventListener('pointerdown', (event: PointerEvent) => {
-            if (event.button !== 0) return;
+            if (event.button !== 0 && event.pointerType === 'mouse') return;
             if (this.dividerDragging) return;
-            if (this.scale <= 1.001) return;
             event.stopPropagation();
+            this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+            try {
+                target.setPointerCapture(event.pointerId);
+            } catch {
+                // Ignore unsupported capture targets.
+            }
+
+            if (this.pointers.size === 2) {
+                this.panState = null;
+                const [a, b] = [...this.pointers.values()];
+                this.pinchStartDistance = Math.hypot(a.x - b.x, a.y - b.y);
+                this.pinchStartScale = this.scale;
+                target.removeClass('is-grabbing');
+                return;
+            }
+
+            if (this.scale <= 1.001) return;
             this.panState = {
                 pointerId: event.pointerId,
                 startX: event.clientX,
@@ -343,14 +362,23 @@ export class CompareOverlay {
                 startTy: this.ty,
             };
             target.addClass('is-grabbing');
-            try {
-                target.setPointerCapture(event.pointerId);
-            } catch {
-                // Ignore unsupported capture targets.
-            }
         });
 
         target.addEventListener('pointermove', (event: PointerEvent) => {
+            const tracked = this.pointers.get(event.pointerId);
+            if (tracked) {
+                tracked.x = event.clientX;
+                tracked.y = event.clientY;
+            }
+            if (this.pointers.size === 2 && this.pinchStartDistance > 0) {
+                event.stopPropagation();
+                const [a, b] = [...this.pointers.values()];
+                const dist = Math.hypot(a.x - b.x, a.y - b.y);
+                const midX = (a.x + b.x) / 2;
+                const midY = (a.y + b.y) / 2;
+                this.zoomAround(target, this.pinchStartScale * (dist / this.pinchStartDistance), midX, midY);
+                return;
+            }
             if (!this.panState || event.pointerId !== this.panState.pointerId) return;
             event.stopPropagation();
             this.tx = this.panState.startTx + (event.clientX - this.panState.startX);
@@ -360,10 +388,29 @@ export class CompareOverlay {
         });
 
         const endPan = (event: PointerEvent) => {
-            if (!this.panState || event.pointerId !== this.panState.pointerId) return;
+            this.pointers.delete(event.pointerId);
+            if (this.pointers.size < 2) {
+                this.pinchStartDistance = 0;
+            }
+            if (this.pointers.size === 1 && this.scale > 1.001) {
+                const [[remId, rem]] = [...this.pointers.entries()];
+                this.panState = {
+                    pointerId: remId,
+                    startX: rem.x,
+                    startY: rem.y,
+                    startTx: this.tx,
+                    startTy: this.ty,
+                };
+                target.addClass('is-grabbing');
+            } else if (this.panState && event.pointerId === this.panState.pointerId) {
+                this.panState = null;
+                target.removeClass('is-grabbing');
+            }
+            if (this.pointers.size === 0) {
+                this.panState = null;
+                target.removeClass('is-grabbing');
+            }
             event.stopPropagation();
-            this.panState = null;
-            target.removeClass('is-grabbing');
             try {
                 if (target.hasPointerCapture(event.pointerId)) {
                     target.releasePointerCapture(event.pointerId);

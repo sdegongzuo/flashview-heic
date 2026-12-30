@@ -245,6 +245,14 @@ export class ImageLightbox {
     private panStart: { x: number; y: number; tx: number; ty: number } | null = null;
     private swipeStart: { x: number; y: number; time: number; axis: null | 'x' | 'y' } | null = null;
     private tapStart: { x: number; y: number; time: number; onImage: boolean } | null = null;
+    private cachedStageRect: DOMRect | null = null;
+    private cachedImgW = 0;
+    private cachedImgH = 0;
+    private cachedStageW = 0;
+    private cachedStageH = 0;
+    private gestureRafId: number | null = null;
+    private gestureEndTimer: number | null = null;
+    private gesturePendingAnimate = false;
 
     private onKeyDown = (event: KeyboardEvent) => {
         if (this.closed) return;
@@ -471,6 +479,7 @@ export class ImageLightbox {
 
     private onResize = () => {
         if (!this.closed) {
+            this.invalidateLayoutCache();
             if (this.scale > 1.001) {
                 this.clampPan();
             }
@@ -532,6 +541,7 @@ export class ImageLightbox {
         setInvert(this.imgEl, this.invert);
         this.imgEl.addEventListener('load', () => {
             if (!this.closed) {
+                this.invalidateLayoutCache();
                 this.applyAutoInvert();
                 if (this.scale > 1.001) {
                     this.clampPan();
@@ -707,6 +717,14 @@ export class ImageLightbox {
         this.closeFilmstripMenu();
         this.closeScopeMenu();
         this.closeTrashConfirm();
+        if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
         this.cancelInlineRename();
         this.livePhoto?.dispose();
         this.livePhoto = null;
@@ -805,6 +823,14 @@ export class ImageLightbox {
         if (!item) return;
         const token = ++this.loadToken;
 
+        if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
         this.cancelInlineRename();
         this.closeTrashConfirm();
         this.updateChrome();
@@ -1681,13 +1707,68 @@ export class ImageLightbox {
 
     /* ---- Zoom / Pan / Rotation Math --------------------------------------- */
 
+    private invalidateLayoutCache() {
+        this.cachedStageRect = null;
+        this.cachedImgW = 0;
+        this.cachedImgH = 0;
+        this.cachedStageW = 0;
+        this.cachedStageH = 0;
+    }
+
+    private ensureLayoutCache() {
+        if (this.cachedStageRect === null && this.stageEl) {
+            this.cachedStageRect = this.stageEl.getBoundingClientRect();
+            this.cachedStageW = this.stageEl.clientWidth;
+            this.cachedStageH = this.stageEl.clientHeight;
+        }
+        if ((this.cachedImgW <= 0 || this.cachedImgH <= 0) && this.imgEl) {
+            this.cachedImgW = this.imgEl.clientWidth;
+            this.cachedImgH = this.imgEl.clientHeight;
+        }
+    }
+
+    private scheduleGestureTransform() {
+        this.gesturePendingAnimate = false;
+        if (this.gestureRafId !== null) return;
+        this.gestureRafId = activeWindow.requestAnimationFrame(() => {
+            this.gestureRafId = null;
+            if (this.closed) return;
+            this.applyTransform(this.gesturePendingAnimate, true);
+        });
+    }
+
+    private flushGestureEnd() {
+        if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
+        this.applyTransform(false, false);
+        this.updateStatusBadge();
+    }
+
+    private scheduleGestureSettle() {
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+        }
+        this.gestureEndTimer = window.setTimeout(() => {
+            this.gestureEndTimer = null;
+            if (!this.closed && this.pointers.size === 0) {
+                this.flushGestureEnd();
+            }
+        }, 140);
+    }
+
     private computeRotationFitScale(): number {
         const normRot = ((this.rotation % 360) + 360) % 360;
         if (normRot !== 90 && normRot !== 270) return 1;
         const nw = this.imgEl.naturalWidth;
         const nh = this.imgEl.naturalHeight;
-        const boxW = this.imgEl.clientWidth || this.stageEl.clientWidth || activeWindow.innerWidth || 1;
-        const boxH = this.imgEl.clientHeight || this.stageEl.clientHeight || activeWindow.innerHeight || 1;
+        const boxW = this.cachedImgW || this.imgEl.clientWidth || this.cachedStageW || this.stageEl.clientWidth || activeWindow.innerWidth || 1;
+        const boxH = this.cachedImgH || this.imgEl.clientHeight || this.cachedStageH || this.stageEl.clientHeight || activeWindow.innerHeight || 1;
         if (nw <= 0 || nh <= 0) return 1;
 
         const containScale = Math.min(boxW / nw, boxH / nh);
@@ -1701,7 +1782,13 @@ export class ImageLightbox {
         this.setScale(this.scale * factor, true, clientX, clientY);
     }
 
-    private setScale(value: number, showToast = false, clientX?: number, clientY?: number) {
+    private setScale(
+        value: number,
+        showToast = false,
+        clientX?: number,
+        clientY?: number,
+        interactive = false
+    ) {
         const prevScale = this.scale;
         const nextScale = Math.min(this.MAX_SCALE, Math.max(this.MIN_SCALE, value));
         this.scale = nextScale;
@@ -1711,36 +1798,44 @@ export class ImageLightbox {
             this.ty = 0;
         } else {
             if (clientX !== undefined && clientY !== undefined && prevScale > 0) {
-                const stageRect = this.stageEl.getBoundingClientRect();
+                if (interactive) this.ensureLayoutCache();
+                const stageRect = (interactive && this.cachedStageRect)
+                    ? this.cachedStageRect
+                    : this.stageEl.getBoundingClientRect();
                 const mx = clientX - (stageRect.left + stageRect.width / 2);
                 const my = clientY - (stageRect.top + stageRect.height / 2);
                 const ratio = nextScale / prevScale;
                 this.tx = mx - (mx - this.tx) * ratio;
                 this.ty = my - (my - this.ty) * ratio;
             }
-            this.clampPan();
+            this.clampPan(interactive);
         }
 
         if (this.scale >= LIGHTBOX_ZOOM_TRIGGER) {
             this.maybeRequestFullRes();
         }
-        this.applyTransform(false);
-        this.updateStatusBadge();
+        if (interactive) {
+            this.scheduleGestureTransform();
+        } else {
+            this.applyTransform(false, false);
+            this.updateStatusBadge();
+        }
         if (showToast) {
             this.showToast(`${Math.round(this.scale * 100)}%`);
         }
     }
 
-    private clampPan() {
+    private clampPan(useCache = false) {
         if (this.scale <= 1.001) {
             this.tx = 0;
             this.ty = 0;
             return;
         }
+        if (useCache) this.ensureLayoutCache();
         const nw = this.imgEl.naturalWidth;
         const nh = this.imgEl.naturalHeight;
-        const boxW = this.imgEl.clientWidth;
-        const boxH = this.imgEl.clientHeight;
+        const boxW = useCache ? (this.cachedImgW || this.imgEl.clientWidth) : this.imgEl.clientWidth;
+        const boxH = useCache ? (this.cachedImgH || this.imgEl.clientHeight) : this.imgEl.clientHeight;
         if (nw <= 0 || nh <= 0 || boxW <= 0 || boxH <= 0) return;
 
         const containScale = Math.min(boxW / nw, boxH / nh);
@@ -1772,16 +1867,18 @@ export class ImageLightbox {
         }
     }
 
-    private applyTransform(animate: boolean) {
+    private applyTransform(animate: boolean, interactive = false) {
         const fit = this.computeRotationFitScale();
         const effScale = this.scale * fit;
         this.imgEl.setCssStyles({
             transition: animate ? 'transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none',
             transform: `translate(${this.tx}px, ${this.ty}px) scale(${effScale}) rotate(${this.rotation}deg)`
         });
-        this.updateTopBarOcclusion();
-        this.updateMinimap();
-        this.updateOneToOneButtonState();
+        if (!interactive) {
+            this.updateTopBarOcclusion();
+            this.updateMinimap();
+            this.updateOneToOneButtonState();
+        }
     }
 
     private updateMinimap() {
@@ -2728,7 +2825,15 @@ export class ImageLightbox {
         setIcon(cancelBtn, 'x');
         cancelBtn.addEventListener('click', event => {
             event.stopPropagation();
-            this.cancelInlineRename();
+            if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
+        this.cancelInlineRename();
         });
 
         input.addEventListener('keydown', event => {
@@ -2738,7 +2843,15 @@ export class ImageLightbox {
                 void this.commitInlineRename();
             } else if (event.key === 'Escape') {
                 event.preventDefault();
-                this.cancelInlineRename();
+                if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
+        this.cancelInlineRename();
             }
         });
 
@@ -2768,14 +2881,30 @@ export class ImageLightbox {
         const app = this.host.app;
         const raw = this.renameInputEl?.value ?? '';
         if (!item?.file || !app) {
-            this.cancelInlineRename();
+            if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
+        this.cancelInlineRename();
             return;
         }
         const msg = getMessages();
         const result = await renameVaultImage(app, item.file, raw);
         if (!result.ok) {
             if (result.reason === 'unchanged') {
-                this.cancelInlineRename();
+                if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
+        this.cancelInlineRename();
                 return;
             }
             const errText = result.reason === 'empty'
@@ -2791,6 +2920,14 @@ export class ImageLightbox {
         const updated = result.file;
         item.file = updated;
         item.name = updated.name;
+        if (this.gestureRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.gestureRafId);
+            this.gestureRafId = null;
+        }
+        if (this.gestureEndTimer !== null) {
+            window.clearTimeout(this.gestureEndTimer);
+            this.gestureEndTimer = null;
+        }
         this.cancelInlineRename();
         this.updateChrome();
         const tile = this.thumbEls[this.currentIndex];
@@ -3464,6 +3601,11 @@ export class ImageLightbox {
         return Math.hypot(a.x - b.x, a.y - b.y);
     }
 
+    private pointerMidpoint(): { x: number; y: number } {
+        const [a, b] = [...this.pointers.values()];
+        return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    }
+
     private bindGestures() {
         const surface = this.stageEl;
 
@@ -3474,6 +3616,8 @@ export class ImageLightbox {
             } catch {
                 // Ignore synthetic capture failures.
             }
+            this.invalidateLayoutCache();
+            this.ensureLayoutCache();
             this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
             if (this.pointers.size === 1) {
@@ -3507,13 +3651,20 @@ export class ImageLightbox {
             }
 
             if (this.pointers.size === 2 && this.pinchStartDistance > 0) {
-                this.setScale(this.pinchStartScale * (this.pointerDistance() / this.pinchStartDistance), false);
+                const mid = this.pointerMidpoint();
+                this.setScale(
+                    this.pinchStartScale * (this.pointerDistance() / this.pinchStartDistance),
+                    false,
+                    mid.x,
+                    mid.y,
+                    true
+                );
             } else if (this.pointers.size === 1 && this.panStart) {
                 const rawTx = this.panStart.tx + (event.clientX - this.panStart.x);
                 const rawTy = this.panStart.ty + (event.clientY - this.panStart.y);
                 this.tx = rawTx;
                 this.ty = rawTy;
-                this.clampPan();
+                this.clampPan(true);
                 if (this.tx !== rawTx) {
                     this.panStart.x = event.clientX;
                     this.panStart.tx = this.tx;
@@ -3522,7 +3673,7 @@ export class ImageLightbox {
                     this.panStart.y = event.clientY;
                     this.panStart.ty = this.ty;
                 }
-                this.applyTransform(false);
+                this.scheduleGestureTransform();
             } else if (this.pointers.size === 1 && this.swipeStart) {
                 const dx = event.clientX - this.swipeStart.x;
                 const dy = event.clientY - this.swipeStart.y;
@@ -3535,10 +3686,10 @@ export class ImageLightbox {
                 }
                 if (this.swipeStart.axis === 'x') {
                     this.tx = dx * 0.55;
-                    this.applyTransform(false);
+                    this.scheduleGestureTransform();
                 } else if (this.swipeStart.axis === 'y') {
                     this.ty = Math.max(0, dy * 0.85);
-                    this.applyTransform(false);
+                    this.scheduleGestureTransform();
                 }
             }
         });
@@ -3547,7 +3698,21 @@ export class ImageLightbox {
             if (!this.pointers.delete(event.pointerId)) return;
             if (this.pointers.size < 2) this.pinchStartDistance = 0;
 
+            if (this.pointers.size === 1) {
+                // Seamless handoff from two-finger pinch to single-finger pan.
+                const [remaining] = [...this.pointers.values()];
+                if (remaining && this.scale > 1.01) {
+                    this.panStart = { x: remaining.x, y: remaining.y, tx: this.tx, ty: this.ty };
+                    this.swipeStart = null;
+                    surface.addClass('is-grabbing');
+                } else {
+                    this.panStart = null;
+                }
+                return;
+            }
+
             if (this.pointers.size === 0) {
+                this.flushGestureEnd();
                 const tap = this.tapStart;
                 const swipe = this.swipeStart;
                 this.tapStart = null;
@@ -3635,7 +3800,8 @@ export class ImageLightbox {
         surface.addEventListener('wheel', event => {
             event.preventDefault();
             const factor = Math.exp(-event.deltaY * 0.0018);
-            this.setScale(this.scale * factor, true, event.clientX, event.clientY);
+            this.setScale(this.scale * factor, true, event.clientX, event.clientY, true);
+            this.scheduleGestureSettle();
         }, { passive: false });
     }
 }
