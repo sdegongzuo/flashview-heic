@@ -1904,6 +1904,9 @@ void main() {
         } catch {
             // Ignore readback error.
         }
+        // Release the large persistent WebGL backing store until the next present.
+        this.canvas.width = 1;
+        this.canvas.height = 1;
         return true;
     }
 
@@ -1914,13 +1917,28 @@ void main() {
     }
 
     dispose() {
-        if (this.gl) {
+        const gl = this.gl;
+        const canvas = this.canvas;
+        if (gl) {
             try {
-                if (this.tileTex) this.gl.deleteTexture(this.tileTex);
-                if (this.vbo) this.gl.deleteBuffer(this.vbo);
-                if (this.program) this.gl.deleteProgram(this.program);
+                if (this.tileTex) gl.deleteTexture(this.tileTex);
+                if (this.vbo) gl.deleteBuffer(this.vbo);
+                if (this.program) gl.deleteProgram(this.program);
             } catch {
                 // Ignore cleanup errors.
+            }
+            try {
+                gl.getExtension('WEBGL_lose_context')?.loseContext();
+            } catch {
+                // Ignore context loss errors.
+            }
+        }
+        if (canvas) {
+            try {
+                canvas.width = 1;
+                canvas.height = 1;
+            } catch {
+                // Ignore canvas reset errors.
             }
         }
         this.gl = null;
@@ -2002,7 +2020,7 @@ export class WebCodecsHeicDecoder {
     }
 
     private releaseRgbaBuffer(buf: Uint8Array) {
-        if (this.rgbaBufferPool.length < 12 && buf.length <= 8 * 1024 * 1024) {
+        if (this.rgbaBufferPool.length < 4 && buf.length <= 2 * 1024 * 1024) {
             this.rgbaBufferPool.push(buf);
         }
     }
@@ -2064,8 +2082,8 @@ export class WebCodecsHeicDecoder {
         const next = this.waiters.shift();
         if (next) {
             next();
-        } else if (this.activeCount === 0 && this.rgbaBufferPool.length > 4) {
-            this.rgbaBufferPool.length = 4;
+        } else if (this.activeCount === 0) {
+            this.rgbaBufferPool = [];
         }
     }
 

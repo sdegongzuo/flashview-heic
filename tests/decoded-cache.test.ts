@@ -129,6 +129,32 @@ describe('DecodedEntryCache', () => {
         expect(revoked).toContain('blob:1-full');
     });
 
+    it('keeps deferred revoke bytes counted toward the budget until flush', () => {
+        const revoked: string[] = [];
+        const protectedUrls = new Set<string>(['blob:a']);
+        const cache = new DecodedEntryCache<CachedUrlEntry>({
+            maxBytes: 150,
+            minEntries: 1,
+            maxFullEntries: 2,
+            getProtectedUrls: () => protectedUrls,
+            revokeUrl: url => revoked.push(url)
+        });
+
+        cache.remember('a', { url: 'blob:a', inlineBytes: 100 });
+        cache.remember('b', { url: 'blob:b', inlineBytes: 100 });
+
+        expect(cache.get('a')).toBeUndefined();
+        expect(cache.get('b')).toBeDefined();
+        expect(cache.pendingRevokeCount).toBe(1);
+        // The still-alive deferred URL keeps occupying memory until it is actually revoked.
+        expect(cache.bytes).toBe(200);
+
+        protectedUrls.delete('blob:a');
+        cache.flushPendingRevokes();
+        expect(cache.bytes).toBe(100);
+        expect(revoked).toEqual(['blob:a']);
+    });
+
     it('revokes protected URLs cleanly on clear()', () => {
         const revoked: string[] = [];
         const cache = new DecodedEntryCache<CachedUrlEntry>({

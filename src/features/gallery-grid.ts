@@ -30,7 +30,7 @@ export class GalleryGridOverlay {
     private loadQueue: Array<{ item: GalleryGridItem; imgBox: HTMLElement; token: number }> = [];
     private activeLoads = 0;
     private static readonly THUMB_CONCURRENCY = 2;
-    private static readonly PAGE_SIZE = 120;
+    private static readonly PAGE_SIZE = 60;
     private resolvedUrls = new Map<string, string>();
     private visibleIndices: number[] = [];
     private renderedMatches = 0;

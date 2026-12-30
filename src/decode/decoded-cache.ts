@@ -33,6 +33,8 @@ export interface DecodedCacheOptions {
 export class DecodedEntryCache<T extends CachedUrlEntry> {
     private map = new Map<string, T>();
     private pendingRevoke = new Set<string>();
+    /** Bytes of evicted-but-still-protected URLs; counted until they are actually revoked. */
+    private pendingRevokeBytes = new Map<string, number>();
     private totalBytes = 0;
 
     constructor(private readonly opts: DecodedCacheOptions) {}
@@ -58,9 +60,8 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         const existing = this.map.get(key);
         if (existing && existing !== entry) {
             const protectedUrls = this.opts.getProtectedUrls();
-            this.deferOrRevoke(existing.url, protectedUrls);
-            this.deferOrRevoke(existing.fullUrl, protectedUrls);
-            this.totalBytes = Math.max(0, this.totalBytes - existing.inlineBytes - (existing.fullBytes ?? 0));
+            this.releaseUrl(existing.url, existing.inlineBytes, protectedUrls);
+            this.releaseUrl(existing.fullUrl, existing.fullBytes ?? 0, protectedUrls);
         }
         if (existing !== entry) {
             this.totalBytes += entry.inlineBytes + (entry.fullBytes ?? 0);
@@ -82,23 +83,28 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         if (pinnedKey === undefined) {
             const protectedUrls = this.opts.getProtectedUrls();
             if (entry.fullUrl && entry.fullUrl !== fullUrl) {
-                this.deferOrRevoke(entry.fullUrl, protectedUrls);
+                this.releaseOrphanUrl(entry.fullUrl, protectedUrls);
             }
             entry.fullUrl = fullUrl;
             entry.fullBytes = 0;
-            this.deferOrRevoke(fullUrl, protectedUrls);
+            this.releaseOrphanUrl(fullUrl, protectedUrls);
             return;
         }
         const protectedUrls = this.opts.getProtectedUrls();
+        const nextBytes = Math.max(0, fullBytes);
         if (entry.fullUrl && entry.fullUrl !== fullUrl) {
-            this.deferOrRevoke(entry.fullUrl, protectedUrls);
-            this.totalBytes = Math.max(0, this.totalBytes - (entry.fullBytes ?? 0));
+            this.releaseUrl(entry.fullUrl, entry.fullBytes ?? 0, protectedUrls);
+            entry.fullUrl = undefined;
+            entry.fullBytes = 0;
         }
         if (entry.fullUrl !== fullUrl) {
-            this.totalBytes += Math.max(0, fullBytes);
+            this.totalBytes += nextBytes;
+            entry.fullUrl = fullUrl;
+            entry.fullBytes = nextBytes;
+        } else if ((entry.fullBytes ?? 0) !== nextBytes) {
+            this.totalBytes = Math.max(0, this.totalBytes - (entry.fullBytes ?? 0) + nextBytes);
+            entry.fullBytes = nextBytes;
         }
-        entry.fullUrl = fullUrl;
-        entry.fullBytes = Math.max(0, fullBytes);
         this.evictIfNeeded(protectedUrls, pinnedKey);
     }
 
@@ -109,6 +115,9 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         for (const url of [...this.pendingRevoke]) {
             if (!guard.has(url)) {
                 this.pendingRevoke.delete(url);
+                const bytes = this.pendingRevokeBytes.get(url) ?? 0;
+                this.pendingRevokeBytes.delete(url);
+                this.totalBytes = Math.max(0, this.totalBytes - bytes);
                 this.opts.revokeUrl(url);
             }
         }
@@ -124,16 +133,35 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
         }
         this.map.clear();
         this.pendingRevoke.clear();
+        this.pendingRevokeBytes.clear();
         this.totalBytes = 0;
     }
 
-    private deferOrRevoke(url: string | undefined, protectedUrls: Set<string>): void {
+    /** Releases bytes and URL; a still-mounted URL is deferred but keeps counting toward the budget. */
+    private releaseUrl(url: string | undefined, bytes: number, protectedUrls: Set<string>): void {
+        if (!url) return;
+        const tracked = Math.max(0, bytes);
+        if (url.startsWith('blob:') && protectedUrls.has(url)) {
+            this.pendingRevoke.add(url);
+            const existing = this.pendingRevokeBytes.get(url) ?? 0;
+            if (tracked > existing) this.pendingRevokeBytes.set(url, tracked);
+            return;
+        }
+        this.pendingRevoke.delete(url);
+        this.pendingRevokeBytes.delete(url);
+        this.opts.revokeUrl(url);
+        this.totalBytes = Math.max(0, this.totalBytes - tracked);
+    }
+
+    /** Revokes an orphaned URL that was never accounted in totalBytes. */
+    private releaseOrphanUrl(url: string | undefined, protectedUrls: Set<string>): void {
         if (!url || !url.startsWith('blob:')) return;
         if (protectedUrls.has(url)) {
             this.pendingRevoke.add(url);
             return;
         }
         this.pendingRevoke.delete(url);
+        this.pendingRevokeBytes.delete(url);
         this.opts.revokeUrl(url);
     }
 
@@ -154,10 +182,11 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
                     if (!entry.fullUrl || key === pinnedKey) continue;
                     const isProtected = protectedUrls.has(entry.fullUrl);
                     if (preferUnprotected && isProtected) continue;
-                    this.deferOrRevoke(entry.fullUrl, protectedUrls);
+                    const oldFullUrl = entry.fullUrl;
+                    const oldFullBytes = entry.fullBytes ?? 0;
                     entry.fullUrl = undefined;
-                    this.totalBytes = Math.max(0, this.totalBytes - (entry.fullBytes ?? 0));
                     entry.fullBytes = 0;
+                    this.releaseUrl(oldFullUrl, oldFullBytes, protectedUrls);
                     fullCount--;
                 }
             }
@@ -171,10 +200,11 @@ export class DecodedEntryCache<T extends CachedUrlEntry> {
                     if (key === pinnedKey) continue;
                     const isProtected = protectedUrls.has(entry.url) || Boolean(entry.fullUrl && protectedUrls.has(entry.fullUrl));
                     if (preferUnprotected && isProtected) continue;
-                    this.deferOrRevoke(entry.url, protectedUrls);
-                    this.deferOrRevoke(entry.fullUrl, protectedUrls);
-                    this.totalBytes = Math.max(0, this.totalBytes - entry.inlineBytes - (entry.fullBytes ?? 0));
+                    const fullUrl = entry.fullUrl;
+                    const fullBytes = entry.fullBytes ?? 0;
                     this.map.delete(key);
+                    this.releaseUrl(entry.url, entry.inlineBytes, protectedUrls);
+                    if (fullUrl) this.releaseUrl(fullUrl, fullBytes, protectedUrls);
                 }
             }
         }

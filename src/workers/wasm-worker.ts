@@ -319,7 +319,7 @@ interface CachedFileContext {
 }
 let cachedFile: CachedFileContext | null = null;
 let cacheEvictTimer: number | null = null;
-const CACHE_IDLE_EVICT_MS = 8000;
+const CACHE_IDLE_EVICT_MS = 3000;
 
 function releaseCachedFile(m: LibheifModule) {
     if (cacheEvictTimer !== null) {
@@ -1310,6 +1310,17 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
         if (libheif && (!req.fileKey || cachedFile?.key === req.fileKey)) {
             releaseCachedFile(libheif);
         }
+        reusableTileRgba = null;
+        if (reusableTileCanvas) {
+            try {
+                reusableTileCanvas.width = 0;
+                reusableTileCanvas.height = 0;
+            } catch {
+                // Ignore canvas reset errors.
+            }
+        }
+        reusableTileCanvas = null;
+        reusableTileCtx = null;
         return;
     }
 

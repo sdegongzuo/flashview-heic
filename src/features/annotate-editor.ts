@@ -200,12 +200,7 @@ export class AnnotateOverlay {
             this.baseCanvas.height = 0;
             this.baseCanvas = null;
         }
-        if (this.workingBaseCanvas) {
-            this.workingBaseCanvas.width = 0;
-            this.workingBaseCanvas.height = 0;
-            this.workingBaseCanvas = null;
-        }
-        this.workingBaseCtx = null;
+        this.releaseWorkingBaseCanvas();
         if (this.displayCanvas) {
             this.displayCanvas.width = 0;
             this.displayCanvas.height = 0;
@@ -257,16 +252,7 @@ export class AnnotateOverlay {
             bctx.restore();
         }
         this.baseCanvas = base;
-
-        const working = activeDocument.createElement('canvas');
-        working.width = this.baseW;
-        working.height = this.baseH;
-        const wctx = working.getContext('2d');
-        if (wctx) {
-            wctx.drawImage(base, 0, 0);
-        }
-        this.workingBaseCanvas = working;
-        this.workingBaseCtx = wctx;
+        this.releaseWorkingBaseCanvas();
     }
 
     private buildDom(): void {
@@ -592,7 +578,35 @@ export class AnnotateOverlay {
         };
     }
 
+    private ensureWorkingBaseCanvas(): boolean {
+        if (this.workingBaseCanvas && this.workingBaseCtx) return true;
+        if (!this.baseCanvas) return false;
+        const working = activeDocument.createElement('canvas');
+        working.width = this.baseW;
+        working.height = this.baseH;
+        const wctx = working.getContext('2d');
+        if (!wctx) {
+            working.width = 0;
+            working.height = 0;
+            return false;
+        }
+        wctx.drawImage(this.baseCanvas, 0, 0);
+        this.workingBaseCanvas = working;
+        this.workingBaseCtx = wctx;
+        return true;
+    }
+
+    private releaseWorkingBaseCanvas(): void {
+        if (this.workingBaseCanvas) {
+            this.workingBaseCanvas.width = 0;
+            this.workingBaseCanvas.height = 0;
+        }
+        this.workingBaseCanvas = null;
+        this.workingBaseCtx = null;
+    }
+
     private applyMosaicAtPoint(pt: Point, radius: number, blockSize: number, painted: Set<string>): void {
+        if (!this.ensureWorkingBaseCanvas()) return;
         const wctx = this.workingBaseCtx;
         const bctx = this.baseCanvas?.getContext('2d');
         if (!wctx || !bctx) return;
@@ -652,7 +666,11 @@ export class AnnotateOverlay {
     }
 
     private rebuildWorkingBaseCanvas(): void {
-        if (!this.baseCanvas || !this.workingBaseCtx) return;
+        if (!this.ops.some(op => op.type === 'mosaic')) {
+            this.releaseWorkingBaseCanvas();
+            return;
+        }
+        if (!this.baseCanvas || !this.ensureWorkingBaseCanvas() || !this.workingBaseCtx) return;
         this.workingBaseCtx.clearRect(0, 0, this.baseW, this.baseH);
         this.workingBaseCtx.drawImage(this.baseCanvas, 0, 0);
 
@@ -676,7 +694,7 @@ export class AnnotateOverlay {
     private renderDisplay(): void {
         const canvas = this.displayCanvas;
         const ctx = this.displayCtx;
-        const working = this.workingBaseCanvas;
+        const working = this.workingBaseCanvas ?? this.baseCanvas;
         if (!canvas || !ctx || !working) return;
 
         const bounds = this.getCurrentCropBounds();
@@ -945,7 +963,8 @@ export class AnnotateOverlay {
     }
 
     private async renderFlattenedBlob(mime: 'image/png' | 'image/jpeg'): Promise<Blob | null> {
-        if (!this.workingBaseCanvas) return null;
+        const base = this.workingBaseCanvas ?? this.baseCanvas;
+        if (!base) return null;
         const bounds = this.getCurrentCropBounds();
         const outW = Math.max(1, Math.round(bounds.w));
         const outH = Math.max(1, Math.round(bounds.h));
@@ -961,7 +980,7 @@ export class AnnotateOverlay {
                 ctx.fillStyle = '#ffffff';
                 ctx.fillRect(0, 0, outW, outH);
             }
-            ctx.drawImage(this.workingBaseCanvas, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, outW, outH);
+            ctx.drawImage(base, bounds.x, bounds.y, bounds.w, bounds.h, 0, 0, outW, outH);
             ctx.save();
             ctx.translate(-bounds.x, -bounds.y);
             for (const op of this.ops) {

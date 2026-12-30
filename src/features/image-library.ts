@@ -162,7 +162,7 @@ export class ImageLibraryView extends ItemView {
     private observer: IntersectionObserver | null = null;
     private sentinelObserver: IntersectionObserver | null = null;
     private renderedCount = 0;
-    private static readonly PAGE_SIZE = 120;
+    private static readonly PAGE_SIZE = 60;
     private loadQueue: ThumbJob[] = [];
     private activeLoads = 0;
     private renderToken = 0;

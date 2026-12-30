@@ -74,11 +74,13 @@ export interface LightboxHost {
     resolveHeicInline(file: TFile, highPriority: boolean): Promise<{ url: string; fullUrl?: string; downscaled: boolean }>;
     resolveHeicFull(file: TFile): Promise<string | null>;
     resolveHeicQuickThumb(file: TFile): Promise<string | null>;
+    resolveStandardThumb?(file: TFile): Promise<string | null>;
     resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null>;
     collectGalleryForScope?: (file: TFile, scope: GalleryScope) => { items: LightboxItem[]; initialIndex: number };
     openExternalFile(file: TFile): void;
     revealInFolder(file: TFile): void;
     saveSettings?: () => Promise<void> | void;
+    onClosed?: () => void;
 }
 
 function formatFileSize(bytes: number): string {
@@ -780,6 +782,7 @@ export class ImageLightbox {
                 // Ignore if the host modal is already closed.
             }
         }
+        this.host.onClosed?.();
     }
 
     /* ---- Navigation & Item Loading ---------------------------------------- */
@@ -956,6 +959,7 @@ export class ImageLightbox {
                 const neighbor = this.items[ni];
                 if (!neighbor) continue;
                 if (neighbor.kind === 'standard') {
+                    if (this.isMobile) continue;
                     if (neighbor.url && !this.preloadedUrls.has(neighbor.url)) {
                         this.preloadedUrls.add(neighbor.url);
                         const preload = new Image();
@@ -992,10 +996,14 @@ export class ImageLightbox {
         const end = Math.min(this.items.length - 1, this.currentIndex + 5);
         for (let i = start; i <= end; i++) {
             const item = this.items[i];
-            if (!item || item.kind !== 'heic' || item.thumbUrl || !item.file) continue;
+            if (!item || item.thumbUrl || !item.file) continue;
+            if (item.kind === 'standard' && !this.host.resolveStandardThumb) continue;
             if (this.thumbRequestedIds.has(item.id)) continue;
             this.thumbRequestedIds.add(item.id);
-            void this.host.resolveHeicQuickThumb(item.file)
+            const request = item.kind === 'heic'
+                ? this.host.resolveHeicQuickThumb(item.file)
+                : (this.host.resolveStandardThumb ? this.host.resolveStandardThumb(item.file) : Promise.resolve(null));
+            void request
                 .then(thumbUrl => {
                     if (thumbUrl && !item.thumbUrl) {
                         item.thumbUrl = thumbUrl;
@@ -1587,8 +1595,8 @@ export class ImageLightbox {
 
     private filmstripWindowStart = 0;
     private filmstripWindowEnd = -1;
-    private static readonly FILMSTRIP_VIRTUAL_THRESHOLD = 200;
-    private static readonly FILMSTRIP_WINDOW_RADIUS = 60;
+    private static readonly FILMSTRIP_VIRTUAL_THRESHOLD = 40;
+    private static readonly FILMSTRIP_WINDOW_RADIUS = 20;
 
     private rebuildFilmstripTiles() {
         if (!this.filmstripEl) return;
@@ -1616,11 +1624,11 @@ export class ImageLightbox {
                 cls: 'heic-lightbox-thumb',
                 attr: { type: 'button', title: `${idx + 1}. ${item.name}`, 'aria-label': item.name }
             });
-            const initialThumb = item.thumbUrl || item.url || item.previewUrl;
+            const initialThumb = item.thumbUrl || (item.kind === 'standard' && item.file ? undefined : (item.url || item.previewUrl));
             if (initialThumb) {
                 this.mountThumbImage(tile, initialThumb, item.name);
             } else {
-                tile.setText('HEIC');
+                tile.setText(item.kind === 'heic' ? 'HEIC' : (item.file?.extension || 'IMG').toUpperCase());
             }
             tile.addEventListener('click', event => {
                 event.stopPropagation();
@@ -3363,9 +3371,22 @@ export class ImageLightbox {
         const gridItems: GalleryGridItem[] = this.items.map((item, idx) => ({
             id: item.id,
             name: item.name,
-            initialThumbUrl: item.thumbUrl || item.url || item.previewUrl,
+            initialThumbUrl: item.thumbUrl || (item.kind === 'standard' && item.file ? undefined : (item.url || item.previewUrl)),
             resolveThumb: async () => {
-                if (item.kind === 'standard') return item.url ?? null;
+                if (item.kind === 'standard') {
+                    if (item.file && this.host.resolveStandardThumb) {
+                        try {
+                            const thumb = await this.host.resolveStandardThumb(item.file);
+                            if (thumb) {
+                                item.thumbUrl = thumb;
+                                return thumb;
+                            }
+                        } catch {
+                            // Fall back to the full image URL.
+                        }
+                    }
+                    return item.url ?? null;
+                }
                 if (item.thumbUrl || item.url) return item.thumbUrl || item.url || null;
                 if (!item.file) return item.previewUrl ?? null;
                 try {

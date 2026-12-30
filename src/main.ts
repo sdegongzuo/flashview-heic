@@ -151,6 +151,16 @@ function computeTargetSize(srcW: number, srcH: number, maxDimension: number): { 
     return { targetW: srcW, targetH: srcH, downscaled: false };
 }
 
+function resetCanvasSize(canvas: HTMLCanvasElement | null): void {
+    if (!canvas) return;
+    try {
+        canvas.width = 0;
+        canvas.height = 0;
+    } catch {
+        // Ignore reset errors on detached canvases.
+    }
+}
+
 function scheduleIdle(fn: () => void, timeout = 300) {
     const ric = (window as unknown as {
         requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
@@ -280,6 +290,7 @@ interface WorkerSlot {
     cachedAt: number;
     currentJob: QueuedWorkerJob | null;
     currentJobId: number | null;
+    idleTimer: number | null;
 }
 
 interface DecodedEntry {
@@ -314,7 +325,7 @@ class HeicWorkerPool {
         if (Platform.isMobileApp) {
             this.maxWorkers = Math.max(1, Math.min(cores, 2));
         } else {
-            this.maxWorkers = Math.max(2, Math.min(cores - 1, 12));
+            this.maxWorkers = Math.max(2, Math.min(cores - 1, 4));
         }
     }
 
@@ -340,27 +351,6 @@ class HeicWorkerPool {
         }).catch(() => {
             // Ignore warmup failure.
         });
-    }
-
-    warmupMoreIdle() {
-        if (Platform.isMobileApp || this.disposed) return;
-        const targetWorkers = Math.min(6, this.maxWorkers);
-        const step = () => {
-            if (this.disposed || this.slots.length >= targetWorkers) return;
-            if (!this.wasmReady) {
-                void this.ensureWasmModule().then(() => scheduleIdle(step, 500)).catch(() => {});
-                return;
-            }
-            try {
-                this.createSlot();
-            } catch {
-                return;
-            }
-            if (this.slots.length < targetWorkers) {
-                scheduleIdle(step, 500);
-            }
-        };
-        scheduleIdle(step, 500);
     }
 
     inspect(fileKey: string, buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
@@ -499,12 +489,30 @@ class HeicWorkerPool {
             promises.push(p);
         }
 
-        await Promise.all(promises);
+        const results = await Promise.allSettled(promises);
+        this.releaseFile(fileKey);
+        for (const result of results) {
+            if (result.status === 'rejected') throw result.reason;
+        }
+    }
+
+    releaseFile(fileKey: string) {
+        for (const slot of this.slots) {
+            if (slot.cachedFileKey !== fileKey) continue;
+            slot.cachedFileKey = null;
+            slot.cachedAt = 0;
+            try {
+                slot.worker.postMessage({ type: 'releaseFile', fileKey });
+            } catch {
+                // Ignore post errors on terminated workers.
+            }
+        }
     }
 
     dispose() {
         this.disposed = true;
         for (const slot of this.slots) {
+            this.clearIdleTimer(slot);
             slot.worker.terminate();
             if (slot.currentJob) {
                 slot.currentJob.reject(new Error('plugin unloaded'));
@@ -636,7 +644,7 @@ class HeicWorkerPool {
 
     private createSlot(): WorkerSlot {
         const worker = new Worker(this.ensureWorkerUrl());
-        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null, currentJobId: null };
+        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null, currentJobId: null, idleTimer: null };
 
         worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
             const res = event.data;
@@ -654,6 +662,7 @@ class HeicWorkerPool {
                     slot.ready = true;
                     this.pump();
                 } else {
+                    this.clearIdleTimer(slot);
                     this.slots = this.slots.filter(s => s !== slot);
                     worker.terminate();
                     const err = new Error(res.error || 'HEIC worker init failed');
@@ -685,6 +694,7 @@ class HeicWorkerPool {
         });
 
         worker.addEventListener('error', event => {
+            this.clearIdleTimer(slot);
             const job = slot.currentJob;
             slot.currentJob = null;
             slot.currentJobId = null;
@@ -762,6 +772,38 @@ class HeicWorkerPool {
         }
     }
 
+    private clearIdleTimer(slot: WorkerSlot): void {
+        if (slot.idleTimer !== null) {
+            window.clearTimeout(slot.idleTimer);
+            slot.idleTimer = null;
+        }
+    }
+
+    private scheduleIdleTerminate(slot: WorkerSlot): void {
+        this.clearIdleTimer(slot);
+        if (this.disposed || slot.busy || slot.currentJob || this.queue.length > 0) return;
+        slot.idleTimer = window.setTimeout(() => {
+            slot.idleTimer = null;
+            if (this.disposed || slot.busy || slot.currentJob || this.queue.length > 0) return;
+            this.slots = this.slots.filter(s => s !== slot);
+            slot.cachedFileKey = null;
+            slot.cachedAt = 0;
+            try {
+                slot.worker.terminate();
+            } catch {
+                // Ignore terminate errors.
+            }
+        }, 30000);
+    }
+
+    private scheduleIdleTerminations(): void {
+        for (const slot of this.slots) {
+            if (slot.ready && !slot.busy && !slot.currentJob) {
+                this.scheduleIdleTerminate(slot);
+            }
+        }
+    }
+
     private pump() {
         if (!this.wasmReady) return;
         const prioCache = new Map<QueuedWorkerJob, number>();
@@ -781,7 +823,7 @@ class HeicWorkerPool {
             }
 
             const job = this.popBestJob(prioCache);
-            if (!job) return;
+            if (!job) break;
 
             // Prefer an idle worker that already holds this file's parsed heif_context (0-copy cache affinity).
             const now = Date.now();
@@ -791,6 +833,7 @@ class HeicWorkerPool {
 
             slot.busy = true;
             slot.currentJob = job;
+            this.clearIdleTimer(slot);
             const id = this.nextId++;
             slot.currentJobId = id;
 
@@ -809,6 +852,7 @@ class HeicWorkerPool {
 
             slot.worker.postMessage(msg, transfer);
         }
+        this.scheduleIdleTerminations();
     }
 }
 
@@ -833,6 +877,7 @@ class WebCodecsWorkerClient {
     private workerUrl: string | null = null;
     private workerSupported = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
     private nextId = 1;
+    private idleTimer: number | null = null;
     private inflight = new Map<number, {
         resolve: (val: WebCodecsWorkerSuccess | null) => void;
         reject: (err: Error) => void;
@@ -840,6 +885,28 @@ class WebCodecsWorkerClient {
 
     isSupported(): boolean {
         return this.workerSupported;
+    }
+
+    private clearIdleTimer(): void {
+        if (this.idleTimer !== null) {
+            window.clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+    }
+
+    private scheduleIdleTerminate(): void {
+        this.clearIdleTimer();
+        if (!this.worker || this.inflight.size > 0) return;
+        this.idleTimer = window.setTimeout(() => {
+            this.idleTimer = null;
+            if (this.inflight.size > 0) return;
+            try {
+                this.worker?.postMessage({ type: 'dispose' });
+            } catch {
+                // Ignore dispose errors.
+            }
+            this.terminateWorker();
+        }, 30000);
     }
 
     private ensureWorker(): Worker | null {
@@ -868,6 +935,7 @@ class WebCodecsWorkerClient {
                         downscaled: msg.downscaled,
                         colorSpace: msg.colorSpace ?? 'srgb'
                     });
+                    this.scheduleIdleTerminate();
                     return;
                 }
                 if (msg.workerUnsupported) {
@@ -879,6 +947,7 @@ class WebCodecsWorkerClient {
                 } else {
                     entry.resolve(null);
                 }
+                this.scheduleIdleTerminate();
             });
             w.addEventListener('error', () => {
                 this.workerSupported = false;
@@ -893,6 +962,7 @@ class WebCodecsWorkerClient {
     }
 
     private terminateWorker() {
+        this.clearIdleTimer();
         if (this.worker) {
             try {
                 this.worker.terminate();
@@ -917,6 +987,7 @@ class WebCodecsWorkerClient {
         if (!worker) return Promise.resolve(null);
 
         const id = this.nextId++;
+        this.clearIdleTimer();
         return new Promise((resolve, reject) => {
             this.inflight.set(id, { resolve, reject });
             try {
@@ -925,12 +996,14 @@ class WebCodecsWorkerClient {
                 worker.postMessage({ type: 'decode', id, buffer: copy, maxDimension }, [copy]);
             } catch {
                 this.inflight.delete(id);
+                this.scheduleIdleTerminate();
                 resolve(null);
             }
         });
     }
 
     dispose() {
+        this.clearIdleTimer();
         if (this.worker) {
             try {
                 this.worker.postMessage({ type: 'dispose' });
@@ -984,6 +1057,7 @@ class HeicFileView extends FileView {
     async onUnloadFile(_file: TFile): Promise<void> {
         this.renderToken++;
         this.contentEl.empty();
+        this.plugin.flushPendingCacheRevokes();
     }
 
     private async renderFile(file: TFile): Promise<void> {
@@ -1111,9 +1185,9 @@ export default class FlashViewHeicPlugin extends Plugin {
     private pool!: HeicWorkerPool;
     private webCodecs!: WebCodecsHeicDecoder;
     private webCodecsWorker!: WebCodecsWorkerClient;
-    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 80 * 1024 * 1024 : 240 * 1024 * 1024;
-    private readonly MAX_FULL_ENTRIES = Platform.isMobileApp ? 2 : 4;
-    private readonly MIN_CACHE_ENTRIES = 4;
+    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 40 * 1024 * 1024 : 96 * 1024 * 1024;
+    private readonly MAX_FULL_ENTRIES = Platform.isMobileApp ? 1 : 2;
+    private readonly MIN_CACHE_ENTRIES = Platform.isMobileApp ? 1 : 2;
     private cache = new DecodedEntryCache<DecodedEntry>({
         maxBytes: this.MAX_CACHE_BYTES,
         minEntries: this.MIN_CACHE_ENTRIES,
@@ -1249,6 +1323,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
             this.pool?.sweepCancelled();
+            this.flushPendingCacheRevokes();
             this.scheduleScan(activeDocument);
         }));
         this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
@@ -1303,9 +1378,6 @@ export default class FlashViewHeicPlugin extends Plugin {
                 attributeFilter: ['src']
             });
             this.scheduleScan(activeDocument);
-            if (!Platform.isMobileApp) {
-                this.pool.warmupMoreIdle();
-            }
         });
     }
 
@@ -1597,7 +1669,9 @@ export default class FlashViewHeicPlugin extends Plugin {
                     false,
                     key,
                     true,
-                    true
+                    true,
+                    activeJob.previewCanvas.width,
+                    activeJob.previewCanvas.height
                 );
                 const previewCtx = previewClone.getContext('2d');
                 if (previewCtx) {
@@ -1894,7 +1968,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 this.configureDisplayCanvas(sourceCanvas, target.embed, job.file, target.src, width, height, true, false, job.key, true);
                 mountEl = sourceCanvas;
             } else {
-                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, true, false, job.key, false, true);
+                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, true, false, job.key, false, true, sourceCanvas.width, sourceCanvas.height);
                 const cloneCtx = clone.getContext('2d');
                 if (!cloneCtx) continue;
                 cloneCtx.drawImage(sourceCanvas, 0, 0);
@@ -1937,18 +2011,22 @@ export default class FlashViewHeicPlugin extends Plugin {
                 mountEl = clone;
             }
             mountEl.setAttribute('data-heic-painted', 'full');
-            const toReplace = target.mountedCanvas && target.mountedCanvas.isConnected
-                ? target.mountedCanvas
-                : target.placeholder;
+            const oldMounted = target.mountedCanvas && target.mountedCanvas.isConnected ? target.mountedCanvas : null;
+            const toReplace = oldMounted ?? target.placeholder;
             this.mountDisplayCanvas(target.embed, toReplace, mountEl);
-            if (target.mountedCanvas && target.mountedCanvas.isConnected && target.mountedCanvas !== mountEl) {
-                target.mountedCanvas.remove();
+            if (oldMounted && oldMounted !== mountEl) {
+                oldMounted.remove();
+                resetCanvasSize(oldMounted);
             }
             if (target.placeholder.isConnected && target.placeholder !== mountEl) {
                 target.placeholder.remove();
             }
             target.mountedCanvas = mountEl;
             target.paintedFull = true;
+        }
+        if (job.previewCanvas && job.previewCanvas !== sourceCanvas) {
+            resetCanvasSize(job.previewCanvas);
+            job.previewCanvas = null;
         }
     }
 
@@ -1957,6 +2035,9 @@ export default class FlashViewHeicPlugin extends Plugin {
         const srcW = exif.displayWidth > 0 ? exif.displayWidth : exif.thumbWidth;
         const srcH = exif.displayHeight > 0 ? exif.displayHeight : exif.thumbHeight;
         const { targetW, targetH } = computeTargetSize(srcW, srcH, INLINE_MAX_DIMENSION);
+        const previewSize = computeTargetSize(targetW, targetH, 480);
+        const previewW = previewSize.targetW;
+        const previewH = previewSize.targetH;
 
         const blob = new Blob([exif.jpeg], { type: 'image/jpeg' });
         let bmp: ImageBitmap | null = null;
@@ -1974,11 +2055,12 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
 
         const preview = activeDocument.createElement('canvas');
-        preview.width = targetW;
-        preview.height = targetH;
+        preview.width = previewW;
+        preview.height = previewH;
         const ctx = preview.getContext('2d');
         if (!ctx) {
             bmp.close();
+            resetCanvasSize(preview);
             return;
         }
         ctx.imageSmoothingEnabled = true;
@@ -1990,17 +2072,17 @@ export default class FlashViewHeicPlugin extends Plugin {
         const needsPrimaryRot = exif.rotationCCW !== 0 && primaryPortrait !== thumbPortrait;
         if (needsPrimaryRot || exif.mirrorAxis !== null) {
             ctx.save();
-            ctx.translate(targetW / 2, targetH / 2);
+            ctx.translate(previewW / 2, previewH / 2);
             if (exif.mirrorAxis === 0) ctx.scale(1, -1);
             else if (exif.mirrorAxis === 1) ctx.scale(-1, 1);
             if (needsPrimaryRot) ctx.rotate((-exif.rotationCCW * Math.PI) / 180);
             const swap = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270);
-            const dw = swap ? targetH : targetW;
-            const dh = swap ? targetW : targetH;
+            const dw = swap ? previewH : previewW;
+            const dh = swap ? previewW : previewH;
             ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
             ctx.restore();
         } else {
-            ctx.drawImage(bmp, 0, 0, targetW, targetH);
+            ctx.drawImage(bmp, 0, 0, previewW, previewH);
         }
         bmp.close();
 
@@ -2149,23 +2231,28 @@ export default class FlashViewHeicPlugin extends Plugin {
                 if (hwCtx) {
                     // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't run).
                     if (parsed.isGrid && parsed.thumbnail && !job.previewCanvas && !exifStarted) {
+                        const previewSize = computeTargetSize(targetW, targetH, 480);
                         const preview = activeDocument.createElement('canvas');
-                        preview.width = targetW;
-                        preview.height = targetH;
+                        preview.width = previewSize.targetW;
+                        preview.height = previewSize.targetH;
                         const previewCtx = get2DContext(preview, colorSpace);
                         if (previewCtx) {
                             void this.webCodecs.decodeThumbnailToCanvas(
                                 buffer,
                                 parsed,
                                 previewCtx,
-                                targetW,
-                                targetH,
+                                previewSize.targetW,
+                                previewSize.targetH,
                                 () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
                             ).then(ok => {
                                 if (ok && !job.fullCanvas && !job.previewCanvas && !isCancelled()) {
                                     this.broadcastPreview(job, preview, targetW, targetH);
+                                } else {
+                                    resetCanvasSize(preview);
                                 }
-                            }).catch(() => {});
+                            }).catch(() => resetCanvasSize(preview));
+                        } else {
+                            resetCanvasSize(preview);
                         }
                     }
 
@@ -2235,9 +2322,10 @@ export default class FlashViewHeicPlugin extends Plugin {
             let tiledSuccess = false;
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
                 if (info.hasThumbnail && !job.previewCanvas && !exifStarted) {
+                    const previewSize = computeTargetSize(targetW, targetH, 480);
                     const preview = activeDocument.createElement('canvas');
-                    preview.width = targetW;
-                    preview.height = targetH;
+                    preview.width = previewSize.targetW;
+                    preview.height = previewSize.targetH;
                     const previewCtx = get2DContext(preview, colorSpace);
                     if (previewCtx) {
                         void this.pool.decodeThumbnail(
@@ -2249,11 +2337,14 @@ export default class FlashViewHeicPlugin extends Plugin {
                         ).then(thumbOut => {
                             if (job.fullCanvas || job.previewCanvas || isCancelled()) {
                                 thumbOut.bitmap?.close();
+                                resetCanvasSize(preview);
                                 return;
                             }
-                            this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
+                            this.drawOutputToCanvas(previewCtx, thumbOut, previewSize.targetW, previewSize.targetH);
                             this.broadcastPreview(job, preview, targetW, targetH);
-                        }).catch(() => {});
+                        }).catch(() => resetCanvasSize(preview));
+                    } else {
+                        resetCanvasSize(preview);
                     }
                 }
 
@@ -2307,12 +2398,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                         engine: 'wasm'
                     };
                     this.remember(key, entry);
-                    for (const t of job.targets.values()) {
-                        if (!t.embed.isConnected) continue;
-                        if (t.mountedCanvas?.isConnected) t.mountedCanvas.remove();
-                        if (t.placeholder.isConnected) t.placeholder.remove();
-                        this.showCachedImage(t.embed, file, entry, t.src);
-                    }
+                    this.replaceMountedCanvasesWithCached(key, entry);
                     return entry;
                 }
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
@@ -2361,14 +2447,18 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
         if (out.kind === 'rgba' && out.rgba) {
             const tmp = activeDocument.createElement('canvas');
-            tmp.width = out.width;
-            tmp.height = out.height;
-            const tmpCtx = tmp.getContext('2d');
-            if (tmpCtx) {
-                tmpCtx.putImageData(new ImageData(new Uint8ClampedArray(out.rgba), out.width, out.height), 0, 0);
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = 'medium';
-                ctx.drawImage(tmp, 0, 0, targetW, targetH);
+            try {
+                tmp.width = out.width;
+                tmp.height = out.height;
+                const tmpCtx = tmp.getContext('2d');
+                if (tmpCtx) {
+                    tmpCtx.putImageData(new ImageData(new Uint8ClampedArray(out.rgba), out.width, out.height), 0, 0);
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'medium';
+                    ctx.drawImage(tmp, 0, 0, targetW, targetH);
+                }
+            } finally {
+                resetCanvasSize(tmp);
             }
         }
     }
@@ -2416,6 +2506,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                             engine
                         };
                         this.remember(cacheKey, entry);
+                        this.replaceMountedCanvasesWithCached(cacheKey, entry);
                         resolve(entry);
                     })
                     .catch(err => {
@@ -2423,6 +2514,35 @@ export default class FlashViewHeicPlugin extends Plugin {
                     });
             }, 250);
         });
+    }
+
+    private replaceMountedCanvasesWithCached(cacheKey: string, entry: DecodedEntry) {
+        const job = this.activeJobs.get(cacheKey);
+        if (!job) return;
+        for (const target of job.targets.values()) {
+            if (!target.embed.isConnected) continue;
+            const oldCanvas = target.mountedCanvas && target.mountedCanvas.isConnected ? target.mountedCanvas : null;
+            const replaceEl = oldCanvas ?? target.placeholder;
+            this.showCachedImage(target.embed, job.file, entry, target.src, replaceEl);
+            if (oldCanvas) resetCanvasSize(oldCanvas);
+            if (target.mountedCanvas && target.mountedCanvas !== oldCanvas) {
+                target.mountedCanvas.remove();
+                resetCanvasSize(target.mountedCanvas);
+            }
+            if (target.placeholder.isConnected && target.placeholder !== replaceEl) {
+                target.placeholder.remove();
+            }
+            target.mountedCanvas = null;
+            target.paintedFull = true;
+        }
+        if (job.previewCanvas) {
+            resetCanvasSize(job.previewCanvas);
+            job.previewCanvas = null;
+        }
+        if (job.fullCanvas) {
+            resetCanvasSize(job.fullCanvas);
+            job.fullCanvas = null;
+        }
     }
 
     private async openLightboxForHeicCanvas(
@@ -2538,7 +2658,9 @@ export default class FlashViewHeicPlugin extends Plugin {
         hasAlpha: boolean,
         cacheKey: string,
         attachImmediately = true,
-        isPreview = false
+        isPreview = false,
+        backingWidth = width,
+        backingHeight = height
     ): HTMLCanvasElement {
         const canvas = attachImmediately
             ? embed.createEl('canvas', { cls: 'heic-own heic-image', attr: { 'aria-label': src } })
@@ -2550,8 +2672,8 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
         canvas.setAttribute('data-heic-painted', isPreview ? 'preview' : 'full');
         canvas.addClass('heic-canvas');
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = backingWidth;
+        canvas.height = backingHeight;
         canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
 
         this.applySize(embed, canvas);
@@ -2612,49 +2734,57 @@ export default class FlashViewHeicPlugin extends Plugin {
                 }
                 if (hwRes) {
                     const canvas = activeDocument.createElement('canvas');
-                    canvas.width = hwRes.width;
-                    canvas.height = hwRes.height;
-                    const ctx = get2DContext(canvas, hwRes.colorSpace);
-                    if (ctx) {
-                        ctx.drawImage(hwRes.bitmap, 0, 0);
+                    try {
+                        canvas.width = hwRes.width;
+                        canvas.height = hwRes.height;
+                        const ctx = get2DContext(canvas, hwRes.colorSpace);
+                        if (ctx) {
+                            ctx.drawImage(hwRes.bitmap, 0, 0);
+                            hwRes.bitmap.close();
+                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            if (cancelled()) throw new JobCancelledError();
+                            const fullUrl = URL.createObjectURL(blob);
+                            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height));
+                            return fullUrl;
+                        }
                         hwRes.bitmap.close();
-                        const blob = await this.encodeCanvasOffMainThread(canvas, false);
-                        if (cancelled()) throw new JobCancelledError();
-                        const fullUrl = URL.createObjectURL(blob);
-                        this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height));
-                        return fullUrl;
+                    } finally {
+                        resetCanvasSize(canvas);
                     }
-                    hwRes.bitmap.close();
                 }
             }
             if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
                 const canvas = activeDocument.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = get2DContext(canvas, colorSpace);
-                if (ctx) {
-                    try {
-                        const hwOk = await this.webCodecs.decodeToCanvas(
-                            buffer,
-                            parsed,
-                            ctx,
-                            targetW,
-                            targetH,
-                            cancelled
-                        );
-                        if (cancelled()) throw new JobCancelledError();
-                        if (hwOk) {
-                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                try {
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (ctx) {
+                        try {
+                            const hwOk = await this.webCodecs.decodeToCanvas(
+                                buffer,
+                                parsed,
+                                ctx,
+                                targetW,
+                                targetH,
+                                cancelled
+                            );
                             if (cancelled()) throw new JobCancelledError();
-                            const fullUrl = URL.createObjectURL(blob);
-                            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
-                            return fullUrl;
+                            if (hwOk) {
+                                const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                                if (cancelled()) throw new JobCancelledError();
+                                const fullUrl = URL.createObjectURL(blob);
+                                this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
+                                return fullUrl;
+                            }
+                        } catch (err) {
+                            if (err instanceof JobCancelledError) throw err;
+                            // Fall through to WASM.
                         }
-                    } catch (err) {
-                        if (err instanceof JobCancelledError) throw err;
-                        // Fall through to WASM.
                     }
+                } finally {
+                    resetCanvasSize(canvas);
                 }
             }
 
@@ -2686,30 +2816,34 @@ export default class FlashViewHeicPlugin extends Plugin {
             let blob: Blob;
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
                 const canvas = activeDocument.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = get2DContext(canvas, colorSpace);
-                if (!ctx) throw new Error('no 2d canvas context');
+                try {
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (!ctx) throw new Error('no 2d canvas context');
 
-                await this.pool.decodeTiledParallel(
-                    fileKey,
-                    buffer,
-                    info.tiling,
-                    info.hasAlpha,
-                    info.lumaBits,
-                    targetW,
-                    targetH,
-                    () => -1000,
-                    cancelled,
-                    slice => {
-                        ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
-                        slice.bitmap.close();
-                    },
-                    hdrTransfer,
-                    colorSpace
-                );
-                if (cancelled()) throw new JobCancelledError();
-                blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    await this.pool.decodeTiledParallel(
+                        fileKey,
+                        buffer,
+                        info.tiling,
+                        info.hasAlpha,
+                        info.lumaBits,
+                        targetW,
+                        targetH,
+                        () => -1000,
+                        cancelled,
+                        slice => {
+                            ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                            slice.bitmap.close();
+                        },
+                        hdrTransfer,
+                        colorSpace
+                    );
+                    if (cancelled()) throw new JobCancelledError();
+                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                } finally {
+                    resetCanvasSize(canvas);
+                }
             } else {
                 const out = await this.pool.decodeFull(
                     fileKey,
@@ -2726,12 +2860,16 @@ export default class FlashViewHeicPlugin extends Plugin {
                     blob = out.blob;
                 } else {
                     const canvas = activeDocument.createElement('canvas');
-                    canvas.width = out.width;
-                    canvas.height = out.height;
-                    const ctx = get2DContext(canvas, colorSpace);
-                    if (!ctx) throw new Error('no 2d canvas context');
-                    this.drawOutputToCanvas(ctx, out, out.width, out.height);
-                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    try {
+                        canvas.width = out.width;
+                        canvas.height = out.height;
+                        const ctx = get2DContext(canvas, colorSpace);
+                        if (!ctx) throw new Error('no 2d canvas context');
+                        this.drawOutputToCanvas(ctx, out, out.width, out.height);
+                        blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    } finally {
+                        resetCanvasSize(canvas);
+                    }
                 }
             }
 
@@ -2769,7 +2907,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         const urls = new Set<string>();
         try {
             activeDocument
-                .querySelectorAll('img.heic-image, .heic-lightbox img')
+                .querySelectorAll('img.heic-image, img.heic-file-view-image, .heic-lightbox img')
                 .forEach(node => {
                     if (node instanceof HTMLImageElement) {
                         const cur = node.currentSrc || node.getAttribute('src') || '';
@@ -2790,6 +2928,11 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private remember(key: string, entry: DecodedEntry) {
         this.cache.remember(key, entry);
+    }
+
+    flushPendingCacheRevokes() {
+        this.cache.flushPendingRevokes();
+        this.thumbCache.flushPendingRevokes();
     }
 
     /* ---- Rendering cached images & Universal Lightbox gallery -------------- */
@@ -2995,7 +3138,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             name,
             file,
             url,
-            thumbUrl: url,
+            thumbUrl: file ? undefined : url,
             externalUrl: !file && /^https?:\/\//i.test(url) ? url : undefined
         };
     }
@@ -3232,56 +3375,64 @@ export default class FlashViewHeicPlugin extends Plugin {
                 }
                 if (hwRes) {
                     const canvas = activeDocument.createElement('canvas');
-                    canvas.width = hwRes.width;
-                    canvas.height = hwRes.height;
-                    const ctx = get2DContext(canvas, hwRes.colorSpace);
-                    if (ctx) {
-                        ctx.drawImage(hwRes.bitmap, 0, 0);
+                    try {
+                        canvas.width = hwRes.width;
+                        canvas.height = hwRes.height;
+                        const ctx = get2DContext(canvas, hwRes.colorSpace);
+                        if (ctx) {
+                            ctx.drawImage(hwRes.bitmap, 0, 0);
+                            hwRes.bitmap.close();
+                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            const entry: DecodedEntry = {
+                                url: URL.createObjectURL(blob),
+                                width: hwRes.width,
+                                height: hwRes.height,
+                                downscaled: hwRes.downscaled,
+                                hasAlpha: false,
+                                inlineBytes: estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height),
+                                engine: 'webcodecs'
+                            };
+                            this.remember(key, entry);
+                            return entry;
+                        }
                         hwRes.bitmap.close();
-                        const blob = await this.encodeCanvasOffMainThread(canvas, false);
-                        const entry: DecodedEntry = {
-                            url: URL.createObjectURL(blob),
-                            width: hwRes.width,
-                            height: hwRes.height,
-                            downscaled: hwRes.downscaled,
-                            hasAlpha: false,
-                            inlineBytes: estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height),
-                            engine: 'webcodecs'
-                        };
-                        this.remember(key, entry);
-                        return entry;
+                    } finally {
+                        resetCanvasSize(canvas);
                     }
-                    hwRes.bitmap.close();
                 }
             }
 
             if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, INLINE_MAX_DIMENSION);
                 const canvas = activeDocument.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = get2DContext(canvas, colorSpace);
-                if (ctx) {
-                    try {
-                        const hwOk = await this.webCodecs.decodeToCanvas(buffer, parsed, ctx, targetW, targetH, isCancelled);
-                        if (isCancelled()) throw new JobCancelledError();
-                        if (hwOk) {
-                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
-                            const entry: DecodedEntry = {
-                                url: URL.createObjectURL(blob),
-                                width: targetW,
-                                height: targetH,
-                                downscaled,
-                                hasAlpha: false,
-                                inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH),
-                                engine: 'webcodecs'
-                            };
-                            this.remember(key, entry);
-                            return entry;
+                try {
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (ctx) {
+                        try {
+                            const hwOk = await this.webCodecs.decodeToCanvas(buffer, parsed, ctx, targetW, targetH, isCancelled);
+                            if (isCancelled()) throw new JobCancelledError();
+                            if (hwOk) {
+                                const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                                const entry: DecodedEntry = {
+                                    url: URL.createObjectURL(blob),
+                                    width: targetW,
+                                    height: targetH,
+                                    downscaled,
+                                    hasAlpha: false,
+                                    inlineBytes: estimateCachedEntryBytes(blob.size, targetW, targetH),
+                                    engine: 'webcodecs'
+                                };
+                                this.remember(key, entry);
+                                return entry;
+                            }
+                        } catch (err) {
+                            if (err instanceof JobCancelledError) throw err;
                         }
-                    } catch (err) {
-                        if (err instanceof JobCancelledError) throw err;
                     }
+                } finally {
+                    resetCanvasSize(canvas);
                 }
             }
 
@@ -3314,29 +3465,33 @@ export default class FlashViewHeicPlugin extends Plugin {
 
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
                 const canvas = activeDocument.createElement('canvas');
-                canvas.width = targetW;
-                canvas.height = targetH;
-                const ctx = get2DContext(canvas, colorSpace);
-                if (!ctx) throw new Error('no 2d canvas context');
+                try {
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = get2DContext(canvas, colorSpace);
+                    if (!ctx) throw new Error('no 2d canvas context');
 
-                await this.pool.decodeTiledParallel(
-                    key,
-                    buffer,
-                    info.tiling,
-                    info.hasAlpha,
-                    info.lumaBits,
-                    targetW,
-                    targetH,
-                    () => priority,
-                    isCancelled,
-                    slice => {
-                        ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
-                        slice.bitmap.close();
-                    },
-                    hdrTransfer,
-                    colorSpace
-                );
-                blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    await this.pool.decodeTiledParallel(
+                        key,
+                        buffer,
+                        info.tiling,
+                        info.hasAlpha,
+                        info.lumaBits,
+                        targetW,
+                        targetH,
+                        () => priority,
+                        isCancelled,
+                        slice => {
+                            ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
+                            slice.bitmap.close();
+                        },
+                        hdrTransfer,
+                        colorSpace
+                    );
+                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                } finally {
+                    resetCanvasSize(canvas);
+                }
             } else {
                 const out = await this.pool.decodeFull(
                     key,
@@ -3352,12 +3507,16 @@ export default class FlashViewHeicPlugin extends Plugin {
                     blob = out.blob;
                 } else {
                     const canvas = activeDocument.createElement('canvas');
-                    canvas.width = targetW;
-                    canvas.height = targetH;
-                    const ctx = get2DContext(canvas, colorSpace);
-                    if (!ctx) throw new Error('no 2d canvas context');
-                    this.drawOutputToCanvas(ctx, out, targetW, targetH);
-                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    try {
+                        canvas.width = targetW;
+                        canvas.height = targetH;
+                        const ctx = get2DContext(canvas, colorSpace);
+                        if (!ctx) throw new Error('no 2d canvas context');
+                        this.drawOutputToCanvas(ctx, out, targetW, targetH);
+                        blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
+                    } finally {
+                        resetCanvasSize(canvas);
+                    }
                 }
             }
 
@@ -3509,11 +3668,13 @@ export default class FlashViewHeicPlugin extends Plugin {
                 return await this.decodeFullResolution(file, entry);
             },
             resolveHeicQuickThumb: file => this.extractQuickHeicThumbUrl(file),
+            resolveStandardThumb: file => this.resolveLibraryThumb(file),
             resolveImageInfo: file => this.resolveImageInfo(file),
             collectGalleryForScope: (file, scope) => this.buildGalleryForScope(file, scope),
             openExternalFile: file => this.openExternalFile(file),
             revealInFolder: file => this.revealInFolder(file),
-            saveSettings: () => this.saveSettings()
+            saveSettings: () => this.saveSettings(),
+            onClosed: () => this.flushPendingCacheRevokes()
         };
     }
 
@@ -3651,7 +3812,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         }, { capture: true });
     }
 
-    private showCachedImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string) {
+    private showCachedImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string, replaceEl?: HTMLElement) {
         const img = embed.createEl('img', { cls: 'heic-own heic-image', attr: { alt: src, decoding: 'async' } });
         img.addEventListener('load', () => this.applyHeicInvert(img));
         img.src = entry.url;
@@ -3671,6 +3832,10 @@ export default class FlashViewHeicPlugin extends Plugin {
             stylePlaceholder(msg, true);
             img.replaceWith(msg);
         });
+
+        if (replaceEl && replaceEl !== img && replaceEl.isConnected) {
+            replaceEl.replaceWith(img);
+        }
     }
 
     private applyHeicInvert(el: HTMLElement): void {
@@ -4349,6 +4514,10 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private async copyImageAsBase64(file: TFile): Promise<void> {
         const msg = getMessages();
+        if (file.stat.size > 20 * 1024 * 1024) {
+            new Notice(msg.noticeBase64TooLarge);
+            return;
+        }
         try {
             const buffer = await this.app.vault.readBinary(file);
             const base64 = arrayBufferToBase64(buffer);
@@ -4374,7 +4543,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             if (this.unloaded) return null;
             const nw = img.naturalWidth || 1;
             const nh = img.naturalHeight || 1;
-            const targetEdge = Math.min(320, Math.max(128, Math.round((this.settings.filmstripSize || 48) * 3)));
+            const targetEdge = Math.min(320, Math.max(256, Math.round((this.settings.filmstripSize || 48) * 3)));
             const ratio = Math.min(1, targetEdge / Math.max(nw, nh));
             const tw = Math.max(1, Math.round(nw * ratio));
             const th = Math.max(1, Math.round(nh * ratio));
@@ -4423,11 +4592,20 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private async resolveLibraryThumb(file: TFile): Promise<string | null> {
         if (!this.isHeicPath(file.path)) {
+            const key = this.cacheKey(file);
+            const hit = this.thumbCache.get(key);
+            if (hit) {
+                this.thumbCache.remember(key, hit);
+                return hit.url;
+            }
+            let resourceUrl: string;
             try {
-                return this.app.vault.getResourcePath(file);
+                resourceUrl = this.app.vault.getResourcePath(file);
             } catch {
                 return null;
             }
+            const thumb = await this.createBoundedThumbFromUrl(key, resourceUrl);
+            return thumb ?? resourceUrl;
         }
         const key = this.cacheKey(file);
         const hit = this.thumbCache.get(key);
