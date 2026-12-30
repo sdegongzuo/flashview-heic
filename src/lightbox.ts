@@ -237,6 +237,7 @@ export class ImageLightbox {
     private titleHideTimer: number | null = null;
     private controlsHideTimer: number | null = null;
     private singleTapTimer: number | null = null;
+    private prefetchTimer: number | null = null;
     private lastTap: { x: number; y: number; time: number } | null = null;
 
     private pointers = new Map<number, { x: number; y: number }>();
@@ -717,6 +718,10 @@ export class ImageLightbox {
         this.closeFilmstripMenu();
         this.closeScopeMenu();
         this.closeTrashConfirm();
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
         if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
@@ -821,8 +826,16 @@ export class ImageLightbox {
     private showCurrentItem() {
         const item = this.currentItem;
         if (!item) return;
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
         const token = ++this.loadToken;
 
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
         if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
@@ -939,9 +952,16 @@ export class ImageLightbox {
         pushNeighbor(idx + 1);
         pushNeighbor(idx - 1);
 
-        window.setTimeout(() => {
-            if (this.closed) return;
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
+        const token = this.loadToken;
+        this.prefetchTimer = window.setTimeout(() => {
+            this.prefetchTimer = null;
+            if (this.closed || this.loadToken !== token) return;
             for (const ni of neighborIndices) {
+                if (this.closed || this.loadToken !== token) return;
                 const neighbor = this.items[ni];
                 if (!neighbor) continue;
                 if (neighbor.kind === 'standard') {
@@ -970,7 +990,7 @@ export class ImageLightbox {
                 }
             }
 
-            if (this.filmstripVisible) {
+            if (this.filmstripVisible && !this.closed && this.loadToken === token) {
                 this.populateNearbyHeicThumbnails();
             }
         }, 60);
@@ -1738,6 +1758,10 @@ export class ImageLightbox {
     }
 
     private flushGestureEnd() {
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
         if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
@@ -2825,7 +2849,11 @@ export class ImageLightbox {
         setIcon(cancelBtn, 'x');
         cancelBtn.addEventListener('click', event => {
             event.stopPropagation();
-            if (this.gestureRafId !== null) {
+            if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
+        if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
         }
@@ -2843,7 +2871,11 @@ export class ImageLightbox {
                 void this.commitInlineRename();
             } else if (event.key === 'Escape') {
                 event.preventDefault();
-                if (this.gestureRafId !== null) {
+                if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
+        if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
         }
@@ -2881,7 +2913,11 @@ export class ImageLightbox {
         const app = this.host.app;
         const raw = this.renameInputEl?.value ?? '';
         if (!item?.file || !app) {
-            if (this.gestureRafId !== null) {
+            if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
+        if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
         }
@@ -2896,7 +2932,11 @@ export class ImageLightbox {
         const result = await renameVaultImage(app, item.file, raw);
         if (!result.ok) {
             if (result.reason === 'unchanged') {
-                if (this.gestureRafId !== null) {
+                if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
+        if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;
         }
@@ -2920,6 +2960,10 @@ export class ImageLightbox {
         const updated = result.file;
         item.file = updated;
         item.name = updated.name;
+        if (this.prefetchTimer !== null) {
+            window.clearTimeout(this.prefetchTimer);
+            this.prefetchTimer = null;
+        }
         if (this.gestureRafId !== null) {
             activeWindow.cancelAnimationFrame(this.gestureRafId);
             this.gestureRafId = null;

@@ -235,6 +235,7 @@ interface TilingInfo {
 type WorkerRequest =
     | { type: 'init'; wasmModule?: WebAssembly.Module; wasmBytes?: ArrayBuffer }
     | { type: 'releaseFile'; fileKey?: string }
+    | { type: 'cancel'; id: number }
     | { type: 'inspect'; id: number; fileKey: string; buffer?: ArrayBuffer }
     | { type: 'decodeThumbnail'; id: number; fileKey: string; buffer?: ArrayBuffer; maxDimension: number }
     | {
@@ -280,6 +281,7 @@ const HEIF_CHANNEL_CR = 2;
 const HEIF_CHANNEL_INTERLEAVED = 10;
 
 let libheif: LibheifModule | null = null;
+const cancelledIds = new Set<number>();
 
 // Persistent WASM scratch pointers (allocated once per worker, zero per-tile malloc/free).
 interface ScratchPtrs {
@@ -953,6 +955,7 @@ function decodeTileSliceWebGL2(
     renderer.beginSlice(targetW, sliceH);
 
     for (let ty = rowStart; ty < rowEnd; ty++) {
+        if (cancelledIds.has(req.id)) return null;
         const srcY0 = ty * tileH;
         const validH = Math.min(tileH, imgH - srcY0);
         if (validH <= 0) continue;
@@ -962,6 +965,7 @@ function decodeTileSliceWebGL2(
         const dh = Math.max(1, dy1 - dy0);
 
         for (let tx = 0; tx < numCols; tx++) {
+            if (cancelledIds.has(req.id)) return null;
             const srcX0 = tx * tileW;
             const validW = Math.min(tileW, imgW - srcX0);
             if (validW <= 0) continue;
@@ -1035,6 +1039,11 @@ async function handleDecodeTileSlice(
     m: LibheifModule,
     req: Extract<WorkerRequest, { type: 'decodeTileSlice' }>
 ) {
+    if (cancelledIds.has(req.id)) {
+        cancelledIds.delete(req.id);
+        (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+        return;
+    }
     const OffscreenCtor = getOffscreenCanvasCtor();
     if (typeof OffscreenCtor === 'undefined' || typeof ImageData === 'undefined') {
         throw new Error('OffscreenCanvas unavailable for tile decoding');
@@ -1049,6 +1058,12 @@ async function handleDecodeTileSlice(
         if (renderer) {
             try {
                 const bitmap = decodeTileSliceWebGL2(m, hPtr, req, renderer);
+                if (cancelledIds.has(req.id)) {
+                    bitmap?.close();
+                    cancelledIds.delete(req.id);
+                    (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+                    return;
+                }
                 if (bitmap) {
                     (self as unknown as Worker).postMessage(
                         { id: req.id, ok: true, kind: 'tileSlice', bitmap, dstY: req.dstY, sliceH: req.sliceH },
@@ -1081,6 +1096,11 @@ async function handleDecodeTileSlice(
     if (!reusableTileCtx) throw new Error('no 2d context for tile canvas');
 
     for (let ty = rowStart; ty < rowEnd; ty++) {
+        if (cancelledIds.has(req.id)) {
+            cancelledIds.delete(req.id);
+            (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+            return;
+        }
         const srcY0 = ty * tileH;
         const validH = Math.min(tileH, imgH - srcY0);
         if (validH <= 0) continue;
@@ -1090,6 +1110,11 @@ async function handleDecodeTileSlice(
         const dh = Math.max(1, dy1 - dy0);
 
         for (let tx = 0; tx < numCols; tx++) {
+            if (cancelledIds.has(req.id)) {
+                cancelledIds.delete(req.id);
+                (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+                return;
+            }
             const srcX0 = tx * tileW;
             const validW = Math.min(tileW, imgW - srcX0);
             if (validW <= 0) continue;
@@ -1241,6 +1266,11 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
         return;
     }
 
+    if (req.type === 'cancel') {
+        cancelledIds.add(req.id);
+        return;
+    }
+
     if (req.type === 'releaseFile') {
         if (libheif && (!req.fileKey || cachedFile?.key === req.fileKey)) {
             releaseCachedFile(libheif);
@@ -1249,6 +1279,11 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
     }
 
     (async () => {
+        if (cancelledIds.has(req.id)) {
+            cancelledIds.delete(req.id);
+            (self as unknown as Worker).postMessage({ id: req.id, ok: false, cancelled: true });
+            return;
+        }
         if (req.type === 'encodeBitmap') {
             await handleEncodeBitmap(req);
             return;
@@ -1265,6 +1300,7 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
             await handleDecodeFull(m, req);
         }
     })().catch((err: unknown) => {
+        cancelledIds.delete(req.id);
         (self as unknown as Worker).postMessage({
             id: req.id,
             ok: false,

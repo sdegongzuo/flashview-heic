@@ -180,7 +180,7 @@ async function canvasToBlob(canvas: HTMLCanvasElement, hasAlpha: boolean): Promi
 function viewportPriorityFor(el: HTMLElement | null): number {
     if (!el || !el.isConnected) return Number.POSITIVE_INFINITY;
     const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return 0;
+    if (rect.width === 0 && rect.height === 0) return 20000;
     const vh = activeWindow?.innerHeight || window.innerHeight || 900;
     // Currently visible inside viewport: highest priority (0..vh), ordered top-to-bottom.
     if (rect.bottom >= 0 && rect.top <= vh) {
@@ -252,7 +252,7 @@ type WorkerResponse =
     | { id: number; ok: true; kind: 'rgba'; rgba: ArrayBuffer; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
     | { id: number; ok: true; kind: 'tileSlice'; bitmap: ImageBitmap; dstY: number; sliceH: number }
     | { id: number; ok: true; kind: 'encodedBlob'; blob: Blob }
-    | { id: number; ok: false; error: string };
+    | { id: number; ok: false; cancelled?: boolean; error?: string };
 
 class JobCancelledError extends Error {
     constructor() {
@@ -279,6 +279,7 @@ interface WorkerSlot {
     cachedFileKey: string | null;
     cachedAt: number;
     currentJob: QueuedWorkerJob | null;
+    currentJobId: number | null;
 }
 
 interface DecodedEntry {
@@ -635,7 +636,7 @@ class HeicWorkerPool {
 
     private createSlot(): WorkerSlot {
         const worker = new Worker(this.ensureWorkerUrl());
-        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null };
+        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null, currentJobId: null };
 
         worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
             const res = event.data;
@@ -667,12 +668,17 @@ class HeicWorkerPool {
 
             const job = slot.currentJob;
             slot.currentJob = null;
+            slot.currentJobId = null;
             slot.busy = false;
             this.pump();
 
             if (!job) return;
             if (!res.ok) {
-                job.reject(new Error(res.error));
+                if (res.cancelled) {
+                    job.reject(new JobCancelledError());
+                } else {
+                    job.reject(new Error(res.error || 'HEIC worker error'));
+                }
                 return;
             }
             job.resolve(res);
@@ -681,6 +687,7 @@ class HeicWorkerPool {
         worker.addEventListener('error', event => {
             const job = slot.currentJob;
             slot.currentJob = null;
+            slot.currentJobId = null;
             slot.busy = false;
             this.slots = this.slots.filter(s => s !== slot);
             worker.terminate();
@@ -708,7 +715,7 @@ class HeicWorkerPool {
         return slot;
     }
 
-    private popBestJob(): QueuedWorkerJob | null {
+    private popBestJob(prioCache?: Map<QueuedWorkerJob, number>): QueuedWorkerJob | null {
         // Drop any cancelled queued jobs first.
         for (let i = this.queue.length - 1; i >= 0; i--) {
             const job = this.queue[i];
@@ -719,10 +726,20 @@ class HeicWorkerPool {
         }
         if (this.queue.length === 0) return null;
 
+        const priorityOf = (job: QueuedWorkerJob): number => {
+            if (!prioCache) return job.getPriority();
+            let cached = prioCache.get(job);
+            if (cached === undefined) {
+                cached = job.getPriority();
+                prioCache.set(job, cached);
+            }
+            return cached;
+        };
+
         let bestIdx = 0;
-        let bestPrio = this.queue[0].getPriority();
+        let bestPrio = priorityOf(this.queue[0]);
         for (let i = 1; i < this.queue.length; i++) {
-            const prio = this.queue[i].getPriority();
+            const prio = priorityOf(this.queue[i]);
             if (prio < bestPrio) {
                 bestPrio = prio;
                 bestIdx = i;
@@ -731,8 +748,23 @@ class HeicWorkerPool {
         return this.queue.splice(bestIdx, 1)[0];
     }
 
+    sweepCancelled(): void {
+        for (const slot of this.slots) {
+            if (slot.busy && slot.currentJob && slot.currentJobId !== null) {
+                if (slot.currentJob.isCancelled?.()) {
+                    try {
+                        slot.worker.postMessage({ type: 'cancel', id: slot.currentJobId });
+                    } catch {
+                        // Ignore post errors on terminated workers.
+                    }
+                }
+            }
+        }
+    }
+
     private pump() {
         if (!this.wasmReady) return;
+        const prioCache = new Map<QueuedWorkerJob, number>();
 
         while (this.queue.length > 0) {
             const idleSlots = this.slots.filter(s => s.ready && !s.busy);
@@ -748,7 +780,7 @@ class HeicWorkerPool {
                 return;
             }
 
-            const job = this.popBestJob();
+            const job = this.popBestJob(prioCache);
             if (!job) return;
 
             // Prefer an idle worker that already holds this file's parsed heif_context (0-copy cache affinity).
@@ -760,6 +792,7 @@ class HeicWorkerPool {
             slot.busy = true;
             slot.currentJob = job;
             const id = this.nextId++;
+            slot.currentJobId = id;
 
             const msg: Record<string, unknown> = { ...job.payload, id };
             const transfer: Transferable[] = job.transfer ? [...job.transfer] : [];
@@ -1200,7 +1233,10 @@ export default class FlashViewHeicPlugin extends Plugin {
 
         // 4. Event-driven vault/workspace/visibility triggers (no idle polling interval).
         this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
-        this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
+            this.pool?.sweepCancelled();
+            this.scheduleScan(activeDocument);
+        }));
         this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.vault.on('create', f => {
             if (f instanceof TFile && this.isHeicPath(f.path)) {
@@ -1586,12 +1622,13 @@ export default class FlashViewHeicPlugin extends Plugin {
             }, 250);
         };
 
-        // Synchronous first-screen fast path: if already inside/near viewport OR layout hasn't
-        // settled yet (0x0 right after mount), start decode immediately without waiting for IO.
+        // Synchronous first-screen fast path only when layout has actually resolved inside/near
+        // the viewport. 0x0 elements (collapsed callouts, hidden tabs, offscreen deferred layouts)
+        // go through IntersectionObserver so they cannot starve visible images.
         const rect = placeholder.getBoundingClientRect();
         const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-        const layoutPending = rect.width === 0 && rect.height === 0;
-        if (layoutPending || (rect.bottom >= -1000 && rect.top <= vh + 1000)) {
+        const hasBox = rect.width > 0 || rect.height > 0;
+        if (hasBox && rect.bottom >= -1000 && rect.top <= vh + 1000 && this.isElementVisible(placeholder)) {
             obsEntry.started = true;
             this.debugLog('ensure:start-sync', file.name);
             armDelayedLabel();
@@ -2431,7 +2468,11 @@ export default class FlashViewHeicPlugin extends Plugin {
         stylePlaceholder(placeholder, true);
     }
 
-    private decodeFullResolution(file: TFile, entry: DecodedEntry): Promise<string> {
+    private decodeFullResolution(
+        file: TFile,
+        entry: DecodedEntry,
+        isCancelled: () => boolean = () => false
+    ): Promise<string> {
         if (!entry.downscaled) return Promise.resolve(entry.url);
         if (entry.fullUrl) return Promise.resolve(entry.fullUrl);
 
@@ -2439,9 +2480,11 @@ export default class FlashViewHeicPlugin extends Plugin {
         const existing = this.pendingFull.get(fullKey);
         if (existing) return existing;
 
+        const cancelled = () => this.unloaded || isCancelled();
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const task = (async () => {
             const buffer = await this.readBinaryPrefetched(file);
+            if (cancelled()) throw new JobCancelledError();
 
             // Parse container once in pure JS (<1ms) to gate WebCodecs and skip serial WASM inspect.
             const parsed = parseHeicForWebCodecs(buffer);
@@ -2450,12 +2493,17 @@ export default class FlashViewHeicPlugin extends Plugin {
             const webCodecsSupported = parsed !== null
                 && this.webCodecs.isAvailable()
                 && await this.webCodecs.isConfigSupported(parsed);
+            if (cancelled()) throw new JobCancelledError();
 
             const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
 
             // Try WebCodecs hardware decoder (GPU-direct on mobile, worker on desktop) for 4K lightbox zoom-in.
             if (webCodecsSupported && useWebCodecsWorker) {
-                const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, () => false);
+                const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, cancelled);
+                if (cancelled()) {
+                    hwRes?.bitmap.close();
+                    throw new JobCancelledError();
+                }
                 if (hwRes) {
                     const canvas = activeDocument.createElement('canvas');
                     canvas.width = hwRes.width;
@@ -2486,15 +2534,17 @@ export default class FlashViewHeicPlugin extends Plugin {
                             ctx,
                             targetW,
                             targetH,
-                            () => false
+                            cancelled
                         );
+                        if (cancelled()) throw new JobCancelledError();
                         if (hwOk) {
                             const blob = await this.encodeCanvasOffMainThread(canvas, false);
                             const fullUrl = URL.createObjectURL(blob);
                             this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
                             return fullUrl;
                         }
-                    } catch {
+                    } catch (err) {
+                        if (err instanceof JobCancelledError) throw err;
                         // Fall through to WASM.
                     }
                 }
@@ -2522,6 +2572,7 @@ export default class FlashViewHeicPlugin extends Plugin {
             } else {
                 info = await this.pool.inspect(fileKey, buffer, () => -1000);
             }
+            if (cancelled()) throw new JobCancelledError();
             const { targetW, targetH } = computeTargetSize(info.width, info.height, LIGHTBOX_ZOOM_MAX_DIMENSION);
 
             let blob: Blob;
@@ -2541,7 +2592,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                     targetW,
                     targetH,
                     () => -1000,
-                    () => false,
+                    cancelled,
                     slice => {
                         ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
                         slice.bitmap.close();
@@ -2549,6 +2600,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                     hdrTransfer,
                     colorSpace
                 );
+                if (cancelled()) throw new JobCancelledError();
                 blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
             } else {
                 const out = await this.pool.decodeFull(
@@ -2557,10 +2609,11 @@ export default class FlashViewHeicPlugin extends Plugin {
                     LIGHTBOX_ZOOM_MAX_DIMENSION,
                     info.hasAlpha,
                     () => -1000,
-                    undefined,
+                    cancelled,
                     hdrTransfer,
                     colorSpace
                 );
+                if (cancelled()) throw new JobCancelledError();
                 if (out.kind === 'blob' && out.blob) {
                     blob = out.blob;
                 } else {
