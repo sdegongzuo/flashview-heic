@@ -3985,6 +3985,7 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private handleEmbedResizePointerDown(event: PointerEvent): void {
         if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (event.pointerType === 'touch' || Platform.isMobileApp) return;
         const target = event.target;
         if (!(target instanceof Element) || target.closest('.heic-lightbox, .modal-container, .flashview-library')) return;
         const embed = target.closest('.internal-embed');
@@ -4466,4 +4467,3 @@ export default class FlashViewHeicPlugin extends Plugin {
         await importNoteImages(this.app, note, message => new Notice(message, 4000));
     }
 }
-

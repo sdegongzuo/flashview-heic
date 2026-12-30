@@ -392,7 +392,9 @@ export function updateEmbedWidthInEditor(
     }
     let lineOffset = 0;
     for (let i = 0; i < idx; i++) {
-        lineOffset += lines[i].length + 1;
+        const nl = content.indexOf('\n', lineOffset);
+        if (nl < 0) return 'not-found';
+        lineOffset = nl + 1;
     }
     const excluded = computeMarkdownExcludedRanges(content);
     const res = applyWidthToLineOccurrence(lines[idx], file, occurrence, width, lineOffset, excluded);

@@ -1,5 +1,5 @@
 import type { App } from 'obsidian';
-import { TFile, requireApiVersion } from 'obsidian';
+import { TFile } from 'obsidian';
 import {
     computeMarkdownExcludedRanges,
     isOffsetInRanges,
@@ -197,11 +197,7 @@ export async function trashVaultImage(
     removeActiveNoteEmbeds: boolean
 ): Promise<{ trashed: boolean; removedEmbeds: number }> {
     try {
-        if (requireApiVersion('1.6.6')) {
-            await app.fileManager.trashFile(file);
-        } else {
-            await app.vault.trash(file, true);
-        }
+        await app.fileManager.trashFile(file);
     } catch {
         return { trashed: false, removedEmbeds: 0 };
     }

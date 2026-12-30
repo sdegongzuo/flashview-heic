@@ -647,7 +647,12 @@ export function planRemoteImageName(
     const dot = decoded.lastIndexOf('.');
     const rawBase = dot > 0 ? decoded.slice(0, dot) : decoded;
     const rawExt = dot > 0 ? normalizeImageExt(decoded.slice(dot + 1)) : '';
-    const base = rawBase.replace(/[\\/:*?"<>|]/g, '').replace(/[.\s]+$/, '').trim();
+    let cleanedBase = '';
+    for (const ch of rawBase.replace(/[\\/:*?"<>|]/g, '')) {
+        const code = ch.charCodeAt(0);
+        if (code >= 0x20 && code !== 0x7f) cleanedBase += ch;
+    }
+    const base = cleanedBase.replace(/[.\s]+$/, '').trim();
     const detected = actualExt ? normalizeImageExt(actualExt) : '';
     let ext = REMOTE_EXTS.has(detected) ? detected : '';
     if (!ext) ext = REMOTE_EXTS.has(rawExt) ? rawExt : '';
@@ -655,10 +660,11 @@ export function planRemoteImageName(
         const fromMime = extensionFromMime(contentType);
         ext = REMOTE_EXTS.has(fromMime) ? fromMime : 'png';
     }
-    if (!base) {
+    const safeBase = base.slice(0, 80).replace(/[.\s]+$/, '').trim();
+    if (!safeBase) {
         return { base: `web-image-${formatTemplateDate(date)}-${padSequence(index)}`, ext };
     }
-    return { base: base.slice(0, 80), ext };
+    return { base: safeBase, ext };
 }
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {

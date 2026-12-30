@@ -1,10 +1,10 @@
 import type { App, Editor, MarkdownFileInfo } from 'obsidian';
 import { Notice, TFile } from 'obsidian';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { commitProcessedImage } from '../src/features/batch-process';
+import { commitProcessedImage, normalizeBatchQuality } from '../src/features/batch-process';
 import { LinkIndexState, canTrashImage, trashUnreferencedImages } from '../src/features/image-library';
 import { ImagePasteHandler } from '../src/features/image-paste';
-import type { FlashViewSettings } from '../src/settings';
+import { DEFAULT_SETTINGS, type FlashViewSettings } from '../src/settings';
 
 function bytes(...arr: number[]): ArrayBuffer {
     return new Uint8Array(arr).buffer;
@@ -36,7 +36,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
         failRestore?: boolean;
         /** Simulate an external write to the new path while renameFile is awaited. */
         externalDuringRename?: ArrayBuffer;
-        /** Every createBinary (recovery backup) call fails. */
+        /** Every recovery backup write fails. */
         failBackup?: boolean;
         /** The first recovery backup succeeds, later ones fail. */
         failBackupAfterFirst?: boolean;
@@ -57,6 +57,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
         const removals: string[] = [];
         const dirs = new Set<string>();
         const mkdirs: string[] = [];
+        const rmdirs: string[] = [];
         let sameFailed = false;
         const app = {
             vault: {
@@ -71,27 +72,32 @@ describe('batch commit safety (external modify / format rollback)', () => {
                         removals.push(path);
                         files.delete(path);
                         content.delete(path);
+                    },
+                    rmdir: async (path: string) => {
+                        for (const filePath of files.keys()) {
+                            if (filePath.startsWith(path + '/')) throw new Error('directory not empty');
+                        }
+                        if (!dirs.delete(path)) throw new Error('directory missing');
+                        rmdirs.push(path);
+                    },
+                    writeBinary: async (path: string, data: ArrayBuffer) => {
+                        const parent = path.slice(0, path.lastIndexOf('/'));
+                        if (parent && !dirs.has(parent)) throw new Error('parent folder missing');
+                        if (options.failBackup || (options.failBackupAfterFirst && backups.length >= 1)) {
+                            throw new Error('backup failed');
+                        }
+                        files.set(path, makeFile(path));
+                        content.set(path, data.slice(0));
+                        backups.push(path);
+                        // An external editor / sync plugin writes to the file while
+                        // the awaited backup write is in flight.
+                        if (options.externalDuringBackup && path.endsWith('.original.bak')) {
+                            content.set('pic.png', options.externalDuringBackup.slice(0));
+                        }
+                        if (options.externalDuringCurrentBackup && path.endsWith('.current.bak')) {
+                            content.set('pic.png', options.externalDuringCurrentBackup.slice(0));
+                        }
                     }
-                },
-                createBinary: async (path: string, data: ArrayBuffer) => {
-                    const parent = path.slice(0, path.lastIndexOf('/'));
-                    if (parent && !dirs.has(parent)) throw new Error('parent folder missing');
-                    if (options.failBackup || (options.failBackupAfterFirst && backups.length >= 1)) {
-                        throw new Error('backup failed');
-                    }
-                    const created = makeFile(path);
-                    files.set(path, created);
-                    content.set(path, data.slice(0));
-                    backups.push(path);
-                    // An external editor / sync plugin writes to the file while
-                    // the awaited backup write is in flight.
-                    if (options.externalDuringBackup && path.endsWith('.original.bak')) {
-                        content.set('pic.png', options.externalDuringBackup.slice(0));
-                    }
-                    if (options.externalDuringCurrentBackup && path.endsWith('.current.bak')) {
-                        content.set('pic.png', options.externalDuringCurrentBackup.slice(0));
-                    }
-                    return created;
                 },
                 readBinary: async (file: TFile) => {
                     const data = content.get(file.path);
@@ -135,8 +141,18 @@ describe('batch commit safety (external modify / format rollback)', () => {
                 }
             }
         };
-        return { app: app as unknown as App, files, content, writes, renames, backups, removals, mkdirs };
+        return { app: app as unknown as App, files, content, writes, renames, backups, removals, mkdirs, rmdirs, dirs };
     }
+
+    it('normalizes percentage and ratio encoding quality values', () => {
+        expect(normalizeBatchQuality(85)).toBeCloseTo(0.85);
+        expect(normalizeBatchQuality(40)).toBeCloseTo(0.4);
+        expect(normalizeBatchQuality(0.9)).toBeCloseTo(0.9);
+        expect(normalizeBatchQuality(1)).toBe(1);
+        expect(normalizeBatchQuality(150)).toBe(1);
+        expect(normalizeBatchQuality(0)).toBe(0.05);
+        expect(normalizeBatchQuality(Number.NaN)).toBe(1);
+    });
 
     it('overwrites in place only when the file is unchanged since it was read', async () => {
         const { app, files, content, writes } = makeCommitApp();
@@ -248,7 +264,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
     });
 
     it('skips a file untouched when the recovery backup cannot be created', async () => {
-        const { app, files, content, writes, backups } = makeCommitApp({ failBackup: true });
+        const { app, files, content, writes, backups, rmdirs, dirs } = makeCommitApp({ failBackup: true });
         const file = makeFile('pic.png');
         files.set(file.path, file);
         content.set(file.path, bytes(1, 2, 3, 4));
@@ -260,6 +276,8 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(backups).toEqual([]);
         expect(reported).toEqual([]);
         expect(Array.from(new Uint8Array(content.get('pic.png')!))).toEqual([1, 2, 3, 4]);
+        expect(rmdirs).toEqual(['.flashview-backups']);
+        expect(dirs.has('.flashview-backups')).toBe(false);
     });
 
     it('keeps the recovery backup on success cleanup and reports copies kept after failure', async () => {
@@ -272,6 +290,8 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(okApp.mkdirs).toEqual(['.flashview-backups']);
         expect(okApp.removals).toEqual(okApp.backups);
         expect(okApp.files.has(okApp.backups[0])).toBe(false);
+        expect(okApp.rmdirs).toEqual(['.flashview-backups']);
+        expect(okApp.dirs.has('.flashview-backups')).toBe(false);
 
         // Failed write that corrupted the file: original restored, the corrupted
         // on-disk bytes are preserved as a second backup and reported.
@@ -288,6 +308,7 @@ describe('batch commit safety (external modify / format rollback)', () => {
         expect(reported).toEqual([failApp.backups[1]]);
         expect(Array.from(new Uint8Array(failApp.content.get(failApp.backups[1])!))).toEqual([9, 9, 9, 9]);
         expect(failApp.files.has(failApp.backups[0])).toBe(false);
+        expect(failApp.dirs.has('.flashview-backups')).toBe(true);
 
         // When preserving the current bytes fails, do not overwrite them; keep the original backup.
         const stuckApp = makeCommitApp({ failSameFirst: true, corruptOnFail: true, failBackupAfterFirst: true });
@@ -591,5 +612,9 @@ describe('image paste interception', () => {
         expect(lines).toHaveLength(2);
         expect(lines[0]).toBe('![[attachments/trip-01.png]]');
         expect(lines[1]).toBe('![[attachments/trip-02.png]]');
+    });
+
+    it('keeps paste renaming opt-in by default', () => {
+        expect(DEFAULT_SETTINGS.pasteImageRename).toBe(false);
     });
 });

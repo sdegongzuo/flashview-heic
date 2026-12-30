@@ -19,6 +19,7 @@ export type BatchScope = 'note' | 'folder' | 'vault';
 
 export interface BatchOptions {
     op: BatchOperation;
+    /** Encoding quality: 0..1 ratio, or a 40..100 slider value (normalized before use). */
     quality: number;
     maxEdge: number;
 }
@@ -136,6 +137,12 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality: number |
     });
 }
 
+/** Accepts either a 0..1 ratio or a 40..100 slider percentage and clamps it to a safe encoder range. */
+export function normalizeBatchQuality(value: number): number {
+    const normalized = value > 1 ? value / 100 : value;
+    return Math.max(0.05, Math.min(1, Number.isFinite(normalized) ? normalized : 1));
+}
+
 function mimeForPlan(mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'same', ext: string): string {
     if (mime !== 'same') return mime;
     const lower = ext.toLowerCase();
@@ -224,7 +231,7 @@ async function processImageBytes(
                 }
             }
 
-            const quality = Math.max(0.05, Math.min(1, options.quality));
+            const quality = normalizeBatchQuality(options.quality);
             const outBlob = await canvasToBlob(canvas, mime, mime === 'image/png' ? undefined : quality);
             if (!outBlob || outBlob.size === 0) return null;
             // Canvas silently falls back to PNG when the requested encoder is unavailable.
@@ -294,9 +301,15 @@ async function createBackupBytes(app: App, file: TFile, data: ArrayBuffer, label
     if (!prefix) return null;
     const path = `${prefix}${file.basename}.${backupStamp()}.${label}.bak`;
     try {
-        const created = await app.vault.createBinary(path, data.slice(0));
-        return created?.path ?? path;
+        // Hidden folders are not indexed by the Vault, so write through the adapter.
+        await app.vault.adapter.writeBinary(path, data.slice(0));
+        return path;
     } catch {
+        try {
+            await app.vault.adapter.rmdir(prefix.slice(0, -1), false);
+        } catch {
+            // Best-effort cleanup of a folder created for a failed backup.
+        }
         return null;
     }
 }
@@ -305,12 +318,21 @@ async function createBackupBytes(app: App, file: TFile, data: ArrayBuffer, label
 async function cleanupBackup(app: App, path: string): Promise<boolean> {
     try {
         await app.vault.adapter.remove(path);
-        return true;
     } catch {
         // A leftover hidden backup is harmless compared with losing data; the
         // caller reports its path so the user can remove it later.
         return false;
     }
+    const slash = path.lastIndexOf('/');
+    if (slash > 0) {
+        try {
+            await app.vault.adapter.rmdir(path.slice(0, slash), false);
+        } catch {
+            // The folder still holds other recovery copies (or cannot be removed);
+            // the backup file itself was cleaned up.
+        }
+    }
+    return true;
 }
 
 interface RecoveryResult {
@@ -654,7 +676,7 @@ export class BatchProcessModal extends Modal {
                 return;
             }
             const files = this.options.files ?? collectBatchFiles(this.app, this.batchScope, this.options.noteFile ?? null);
-            const options: BatchOptions = { op: this.op, quality: this.quality, maxEdge: this.maxEdge };
+            const options: BatchOptions = { op: this.op, quality: this.quality / 100, maxEdge: this.maxEdge };
             this.close();
             if (files.length === 0) {
                 new Notice(msg.batchNoFiles);

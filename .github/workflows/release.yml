@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
   id-token: write
   attestations: write
 
@@ -26,6 +27,24 @@ jobs:
           node-version: "22"
           cache: "pnpm"
 
+      - name: Verify tag matches manifest version
+        run: |
+          MANIFEST_VERSION=$(node -p "require('./manifest.json').version")
+          if [ "${GITHUB_REF_NAME}" != "$MANIFEST_VERSION" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match manifest.json version $MANIFEST_VERSION"
+            exit 1
+          fi
+
+      - name: Require passing CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PASSED=$(gh run list --workflow ci.yml --commit "${GITHUB_SHA}" --limit 10 --json status,conclusion --jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length')
+          if [ "$PASSED" -lt 1 ]; then
+            echo "::error::No successful ci.yml run found for commit ${GITHUB_SHA}"
+            exit 1
+          fi
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -43,6 +62,7 @@ jobs:
       - name: Upload Release Assets (Obsidian 3-file standard)
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             main.js
             manifest.json

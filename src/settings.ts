@@ -43,7 +43,7 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     toolbarStyle: 'compact',
     doubleClickZoomMode: '2x',
     autoInvertWhiteInDark: false,
-    pasteImageRename: true,
+    pasteImageRename: false,
     pasteNameTemplate: '{note}-{date}-{n}',
     pasteConvertFormat: 'none',
     pasteConvertQuality: 90,

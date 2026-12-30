@@ -1,5 +1,5 @@
 import type { App, Editor, MarkdownFileInfo, MarkdownView } from 'obsidian';
-import { Notice } from 'obsidian';
+import { Notice, Platform } from 'obsidian';
 import { getMessages } from '../i18n';
 import type { FlashViewSettings } from '../settings';
 import { exceedsCanvasLimit, imageBytesMatchExt, mustPreserveImageBytes } from './batch-utils';
@@ -98,27 +98,32 @@ export async function reencodeImage(blob: Blob, options: ReencodeOptions): Promi
             width = Math.max(1, Math.round(width * ratio));
             height = Math.max(1, Math.round(height * ratio));
         }
-        if (exceedsCanvasLimit(width, height)) return null;
+        if (exceedsCanvasLimit(width, height, Platform.isMobileApp)) return null;
         const canvas = activeDocument.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return null;
-        if (options.mime === 'image/jpeg') {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, width, height);
+        try {
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+            if (options.mime === 'image/jpeg') {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, width, height);
+            }
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(drawable.source, 0, 0, width, height);
+            const out = await encodeCanvas(canvas, options.mime, options.quality);
+            if (!out || out.size === 0) return null;
+            // Canvas falls back to PNG when the requested encoder is unavailable; never save that under the wrong extension.
+            const declared = (out.type || '').toLowerCase();
+            if (declared && declared !== options.mime) return null;
+            const expectedExt = options.mime === 'image/webp' ? 'webp' : options.mime === 'image/jpeg' ? 'jpg' : 'png';
+            const bytes = await out.arrayBuffer();
+            if (!imageBytesMatchExt(bytes, expectedExt)) return null;
+            return out;
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
         }
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(drawable.source, 0, 0, width, height);
-        const out = await encodeCanvas(canvas, options.mime, options.quality);
-        if (!out || out.size === 0) return null;
-        // Canvas falls back to PNG when the requested encoder is unavailable; never save that under the wrong extension.
-        const declared = (out.type || '').toLowerCase();
-        if (declared && declared !== options.mime) return null;
-        const expectedExt = options.mime === 'image/webp' ? 'webp' : options.mime === 'image/jpeg' ? 'jpg' : 'png';
-        const bytes = await out.arrayBuffer();
-        if (!imageBytesMatchExt(bytes, expectedExt)) return null;
-        return out;
     } finally {
         drawable.close();
     }

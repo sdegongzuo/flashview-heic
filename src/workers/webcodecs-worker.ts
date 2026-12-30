@@ -58,6 +58,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     if (!req) return;
 
     if (req.type === 'cancel') {
+        if (cancelledIds.size >= 256) {
+            const oldest = cancelledIds.values().next();
+            if (!oldest.done) cancelledIds.delete(oldest.value);
+        }
         cancelledIds.add(req.id);
         return;
     }

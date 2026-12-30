@@ -20,7 +20,7 @@ Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licen
 1. **Keep your original phone HEIC photos untouched** — drop or sync `.heic` / `.heif` photos straight from your iPhone or camera into Obsidian with zero format conversion, saving storage space and preserving original files, wide-gamut P3, and 10-bit HDR data.
 2. **True native viewing experience** — standard `![[photo.heic]]` embeds open in milliseconds with hardware acceleration on both desktop and mobile, feeling indistinguishable from built-in JPG/PNG images in Reading View and Live Preview.
 3. **One unified fullscreen lightbox for all images** — seamlessly handles HEIC alongside JPG, PNG, WebP, GIF, SVG, AVIF, and more, so you don't need to stack separate HEIC and lightbox plugins.
-4. **100% in-memory, zero disk cache** — no converted copies, no hidden cache folders, zero cloud-sync or Git pollution, and 100% local privacy.
+4. **In-memory viewing, zero disk cache** — HEIC decoding, thumbnails and viewing write no converted copies or hidden cache folders, keeping cloud sync and Git clean. Batch processing briefly creates a hidden `.flashview-backups/` recovery copy that is removed automatically on success; pasted/dropped images and explicitly downloaded external images are saved to your vault.
 
 ---
 
@@ -34,7 +34,7 @@ Obsidian does not natively render `.heic` / `.heif` photos due to Chromium licen
 | **Fallback Pipeline** | Main-thread blocking decode | **SIMD128 multi-worker `libheif` WASM** + WebGL2 YUV420 shader |
 | **Color & HDR** | 8-bit sRGB only (HDR looks washed out) | **Display P3 wide gamut + 10-bit HDR (PQ / HLG) tone mapping** |
 | **Other Image Formats** | HEIC only | **Full-featured gallery lightbox for all standard image formats** |
-| **Disk Cache & Sync** | Temp files or duplicate JPG/PNG exports | **100% in-memory — zero disk cache, zero vault/sync bloat** |
+| **Disk Cache & Sync** | Temp files or duplicate JPG/PNG exports | **In-memory viewing — zero disk cache, zero vault/sync bloat** (batch backups are temporary and auto-cleaned) |
 | **Startup Impact** | Multi-MB bundled JS parsed at launch | **Lightweight core bundle** with deferred, non-blocking startup |
 
 ---
@@ -70,16 +70,16 @@ Click or tap any image in your notes (HEIC or standard JPG / PNG / WebP / GIF / 
 - **Photo Info, GPS Maps & Backlinks (`E`)**: Shows resolution, file size, bit depth / HDR / P3, decoder engine, EXIF camera & exposure details, parsed **GPS coordinates with one-click OpenStreetMap / Google / Apple / Amap links**, smart copy buttons (`![[path]]`, `![[path|600]]`, and formatted photo caption), and clickable **Note Backlinks** listing every note that embeds the image.
 - **Vault File Actions**: **Inline rename** (automatically updates all vault links via `FileManager`), **Move to trash (`Delete`)** with optional cleanup of active-note embeds, one-click clipboard copy, on-demand **JPG / PNG Export & System Share**, plus desktop "Reveal in folder" and "Open in default app".
 - **Uncluttered UI & Keyboard Cheatsheet (`?`)**: Collision-aware top bar (fades smoothly when overlapping large images and wakes on hover), compact `⋯` overflow menu (or expanded mode in settings), pure immersive mode (`H`), and an instant `?` keyboard shortcuts reference.
-- **Mobile-Safe Top Layer**: Uses native `<dialog>` top-layer rendering so controls never collide with Obsidian's mobile navigation bars or safe areas.
+- **Mobile-Safe Top Layer**: On mobile the lightbox is hosted in an Obsidian `Modal` so Obsidian dismisses its own chrome and routes back-button/close handling through the modal lifecycle; on desktop it uses native `<dialog>` top-layer rendering. Controls never collide with Obsidian's mobile navigation bars or safe areas.
 
 ### 🗂️ Native FileView Everywhere
 - Registers a dedicated file view via `registerExtensions(['heic', 'heif'])`: clicking a `.heic` / `.heif` in the file explorer, following `[[photo.heic]]` links, hover Page Preview, and Canvas file nodes all render natively just like JPG/PNG, and clicking the image opens the lightbox.
 
-### 🪶 100% In-Memory, Zero Disk Cache & Sync-Friendly
-- **Zero Disk Footprint**: All decoding, compositing, and thumbnail generation happen strictly in memory — never writing temporary images, thumbnail caches, or hidden cache directories to your disk or vault.
-- **Zero Sync & Git Pollution**: Keeps your vault completely clean, avoiding unnecessary sync traffic or conflicts in Obsidian Sync, iCloud, OneDrive, Syncthing, or Git.
+### 🪶 In-Memory Viewing, Zero Disk Cache & Sync-Friendly
+- **Zero Disk Footprint for Viewing**: All HEIC decoding, compositing, and thumbnail generation happen strictly in memory — never writing temporary images, thumbnail caches, or hidden cache directories to your disk or vault. Batch processing briefly writes a hidden `.flashview-backups/` recovery copy before overwriting a file and removes it (and the empty folder) after a successful write; a copy stays on disk only when a write fails, and its path is reported in a notice.
+- **Zero Sync & Git Pollution**: Viewing leaves your vault completely clean, avoiding unnecessary sync traffic or conflicts in Obsidian Sync, iCloud, OneDrive, Syncthing, or Git.
 - **Smart Byte-Budget LRU Memory Management**: Keeps recently viewed images fast in RAM under a strict byte budget with automatic eviction, preventing memory bloat on long sessions and mobile devices.
-- **100% Local & Offline**: Every photo stays on your device — zero uploads, zero external APIs.
+- **Local Processing, On-Demand Network**: Viewing, decoding and metadata parsing stay on your device — zero uploads and zero external APIs. Network requests are made only when you explicitly run the command to download external (http/https) images into the vault, or when copying/exporting an external cross-origin image that cannot be read directly; pasted or dropped images are saved to your vault like normal attachments.
 
 ---
 

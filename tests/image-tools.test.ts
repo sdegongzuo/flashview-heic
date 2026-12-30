@@ -184,6 +184,25 @@ describe('embed-width helpers', () => {
         expect(updateEmbedWidthInEditor(editor, photo, 600, 2, 5)).toBe('not-found');
         expect(updateEmbedWidthInEditor(editor, photo, 600, 9)).toBe('not-found');
     });
+
+    it('updates embeds in CRLF notes with fenced code blocks before them', () => {
+        const fence = String.fromCharCode(96).repeat(3);
+        const state = { content: [fence, '![[IMG_001.heic]]', fence, '![[IMG_001.heic]]'].join('\r\n') };
+        const editor = {
+            getValue: () => state.content,
+            getCursor: () => ({ line: 3, ch: 4 }),
+            replaceRange: (replacement: string, from: { line: number }, to: { line: number }) => {
+                expect(from.line).toBe(3);
+                expect(to.line).toBe(3);
+                const lines = state.content.split(/\r?\n/);
+                lines[3] = replacement;
+                state.content = lines.join('\r\n');
+            }
+        };
+        expect(updateEmbedWidthInEditor(editor, photo, 500)).toBe('updated');
+        expect(state.content).toBe([fence, '![[IMG_001.heic]]', fence, '![[IMG_001.heic|500]]'].join('\r\n'));
+        expect(updateEmbedWidthInEditor(editor, photo, 600, 1, 0)).toBe('not-found');
+    });
 });
 
 describe('paste naming and format helpers', () => {
@@ -331,6 +350,8 @@ describe('note image import helpers', () => {
         const date = new Date(2026, 11, 29);
         expect(planRemoteImageName('https://cdn.example.com/photo.jpg', 'image/jpeg', 1, date, 'png')).toEqual({ base: 'photo', ext: 'png' });
         expect(planRemoteImageName('https://example.com/pic', 'image/jpeg', 1, date, 'webp')).toEqual({ base: 'pic', ext: 'webp' });
+        expect(planRemoteImageName('https://cdn.example.com/bad%01name...', 'image/jpeg', 1, date)).toEqual({ base: 'badname', ext: 'jpg' });
+        expect(planRemoteImageName('https://cdn.example.com/' + 'x'.repeat(78) + '...yy.png', 'image/png', 1, date).base).toBe('x'.repeat(78));
     });
 });
 

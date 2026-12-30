@@ -38,6 +38,11 @@ export class Setting {
     constructor(_containerEl?: unknown) {}
 }
 
+export class PluginSettingTab {
+    containerEl = { empty() {} };
+    constructor(public app?: unknown, public plugin?: unknown) {}
+}
+
 export class ItemView {
     constructor(_leaf?: unknown) {}
 }

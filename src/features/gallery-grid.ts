@@ -309,8 +309,8 @@ export class GalleryGridOverlay {
                 .then(url => {
                     this.loadingIds.delete(job.item.id);
                     if (!url) return;
-                    this.resolvedUrls.set(job.item.id, url);
                     if (job.token !== this.openToken || !job.imgBox.isConnected) return;
+                    this.resolvedUrls.set(job.item.id, url);
                     this.mountImage(job.imgBox, url, job.item.name, job.item);
                 })
                 .catch(() => {
