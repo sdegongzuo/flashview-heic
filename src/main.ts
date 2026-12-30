@@ -1151,6 +1151,11 @@ export default class FlashViewHeicPlugin extends Plugin {
     private mutationObserver: MutationObserver | null = null;
     private pendingScanRoots = new Set<ParentNode>();
     private scanScheduled = false;
+    private scanRafId: number | null = null;
+    private resizeHoverRafId: number | null = null;
+    private pendingResizeHoverEvent: { target: EventTarget | null; clientX: number; clientY: number } | null = null;
+    private autoInvertMayHaveApplied = false;
+    private autoInvertCache = new Map<string, boolean>();
     private unloaded = false;
     private heicIndexBuilt = false;
     private heicByPath = new Map<string, TFile>();
@@ -1306,6 +1311,17 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     onunload() {
         this.unloaded = true;
+        if (this.scanRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.scanRafId);
+            this.scanRafId = null;
+        }
+        this.scanScheduled = false;
+        if (this.resizeHoverRafId !== null) {
+            activeWindow.cancelAnimationFrame(this.resizeHoverRafId);
+            this.resizeHoverRafId = null;
+        }
+        this.pendingResizeHoverEvent = null;
+        this.autoInvertCache.clear();
         this.mutationObserver?.disconnect();
         this.mutationObserver = null;
         this.intersectionObserver?.disconnect();
@@ -1364,11 +1380,17 @@ export default class FlashViewHeicPlugin extends Plugin {
     /* ---- Instant DOM scanning (no 300ms polling) --------------------------- */
 
     private scheduleScan(root: ParentNode) {
+        if (this.unloaded) return;
         this.pendingScanRoots.add(root);
         if (this.scanScheduled) return;
         this.scanScheduled = true;
-        requestAnimationFrame(() => {
+        this.scanRafId = activeWindow.requestAnimationFrame(() => {
+            this.scanRafId = null;
             this.scanScheduled = false;
+            if (this.unloaded) {
+                this.pendingScanRoots.clear();
+                return;
+            }
             const roots = [...this.pendingScanRoots];
             this.pendingScanRoots.clear();
             for (const r of roots) {
@@ -1414,10 +1436,15 @@ export default class FlashViewHeicPlugin extends Plugin {
             });
         }
 
-        // Always run so turning the setting off clears previously inverted images.
-        root.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
-            if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
-        });
+        // Skip scanning all standard <img> elements when auto-invert is off and nothing remains to clear.
+        if (this.settings.autoInvertWhiteInDark || this.autoInvertMayHaveApplied) {
+            root.querySelectorAll('.internal-embed img, .markdown-preview-view img').forEach(el => {
+                if (el.instanceOf(HTMLImageElement)) this.applyStandardAutoInvert(el);
+            });
+            if (!this.settings.autoInvertWhiteInDark && root === activeDocument) {
+                this.autoInvertMayHaveApplied = false;
+            }
+        }
     }
 
     private applySize(embed: HTMLElement, visual: HTMLElement) {
@@ -2369,8 +2396,16 @@ export default class FlashViewHeicPlugin extends Plugin {
     ): Promise<DecodedEntry> {
         return new Promise((resolve, reject) => {
             scheduleIdle(() => {
+                if (this.unloaded) {
+                    reject(new JobCancelledError());
+                    return;
+                }
                 this.encodeCanvasOffMainThread(canvas, hasAlpha)
                     .then(blob => {
+                        if (this.unloaded) {
+                            reject(new JobCancelledError());
+                            return;
+                        }
                         const entry: DecodedEntry = {
                             url: URL.createObjectURL(blob),
                             width,
@@ -3667,7 +3702,21 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
         let invert = false;
         if (isDarkTheme(activeDocument) && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            invert = isMostlyLightSource(img, img.naturalWidth, img.naturalHeight, activeDocument);
+            const cacheKey = img.currentSrc || img.src || '';
+            const cachedInvert = cacheKey ? this.autoInvertCache.get(cacheKey) : undefined;
+            if (cachedInvert !== undefined) {
+                invert = cachedInvert;
+            } else {
+                invert = isMostlyLightSource(img, img.naturalWidth, img.naturalHeight, activeDocument);
+                if (cacheKey) {
+                    if (this.autoInvertCache.size >= 256) {
+                        const oldest = this.autoInvertCache.keys().next();
+                        if (!oldest.done) this.autoInvertCache.delete(oldest.value);
+                    }
+                    this.autoInvertCache.set(cacheKey, invert);
+                }
+            }
+            if (invert) this.autoInvertMayHaveApplied = true;
         }
         img.toggleClass('heic-auto-invert', invert);
     }
@@ -3893,28 +3942,42 @@ export default class FlashViewHeicPlugin extends Plugin {
     }
 
     private handleEmbedResizeHover(event: PointerEvent): void {
-        if (this.resizeDrag || event.pointerType === 'touch') return;
-        let next: HTMLElement | null = null;
-        const target = event.target;
-        if (target instanceof Element && !target.closest('.heic-lightbox, .modal-container, .flashview-library')) {
-            const embed = target.closest('.internal-embed');
-            if (embed instanceof HTMLElement && embed.querySelector('img, canvas')) {
-                const rect = embed.getBoundingClientRect();
-                if (
-                    rect.width > 0 &&
-                    Math.abs(event.clientX - rect.right) <= 14 &&
-                    event.clientY >= rect.top &&
-                    event.clientY <= rect.bottom
-                ) {
-                    next = embed;
+        if (this.unloaded || this.resizeDrag || event.pointerType === 'touch') return;
+        this.pendingResizeHoverEvent = {
+            target: event.target,
+            clientX: event.clientX,
+            clientY: event.clientY
+        };
+        if (this.resizeHoverRafId !== null) return;
+        this.resizeHoverRafId = activeWindow.requestAnimationFrame(() => {
+            this.resizeHoverRafId = null;
+            if (this.unloaded || this.resizeDrag) return;
+            const pending = this.pendingResizeHoverEvent;
+            this.pendingResizeHoverEvent = null;
+            if (!pending) return;
+
+            let next: HTMLElement | null = null;
+            const target = pending.target;
+            if (target instanceof Element && !target.closest('.heic-lightbox, .modal-container, .flashview-library')) {
+                const embed = target.closest('.internal-embed');
+                if (embed instanceof HTMLElement && embed.querySelector('img, canvas')) {
+                    const rect = embed.getBoundingClientRect();
+                    if (
+                        rect.width > 0 &&
+                        Math.abs(pending.clientX - rect.right) <= 14 &&
+                        pending.clientY >= rect.top &&
+                        pending.clientY <= rect.bottom
+                    ) {
+                        next = embed;
+                    }
                 }
             }
-        }
-        if (next !== this.hoveredResizeEmbed) {
-            this.hoveredResizeEmbed?.removeClass('heic-resize-hover');
-            next?.addClass('heic-resize-hover');
-            this.hoveredResizeEmbed = next;
-        }
+            if (next !== this.hoveredResizeEmbed) {
+                this.hoveredResizeEmbed?.removeClass('heic-resize-hover');
+                next?.addClass('heic-resize-hover');
+                this.hoveredResizeEmbed = next;
+            }
+        });
     }
 
     private handleEmbedResizePointerDown(event: PointerEvent): void {

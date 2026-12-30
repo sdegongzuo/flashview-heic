@@ -175,12 +175,71 @@ interface ItemProperty {
     hdrTransfer?: HeicHdrTransfer;
 }
 
+const P3_DESC_RE = /\b(?:display[\s_-]?p3|dci[\s_-]?p3|p3[\s_-]?d65|image[\s_-]?p3)\b/i;
+
+function readAsciiRange(bytes: Uint8Array, start: number, end: number): string {
+    const stop = Math.min(bytes.length, end);
+    let out = '';
+    for (let i = start; i < stop; i++) {
+        const c = bytes[i];
+        if (c === 0) break;
+        out += String.fromCharCode(c);
+    }
+    return out;
+}
+
+function readUtf16BeRange(bytes: Uint8Array, start: number, end: number): string {
+    const stop = Math.min(bytes.length, end);
+    let out = '';
+    for (let i = start; i + 1 < stop; i += 2) {
+        const code = (bytes[i] << 8) | bytes[i + 1];
+        if (code === 0) break;
+        out += String.fromCharCode(code);
+    }
+    return out;
+}
+
 function iccBytesLookLikeP3(bytes: Uint8Array, start: number, end: number): boolean {
-    // Fast ASCII scan in ICC profile header/desc tag for "P3" (e.g. "Display P3", "DCI-P3", "D65P3").
-    const limit = Math.min(end, start + 4096);
-    for (let i = start; i + 1 < limit; i++) {
-        if (bytes[i] === 0x50 && bytes[i + 1] === 0x33) { // 'P', '3'
-            return true;
+    // Parse the ICC v2/v4 tag directory and inspect only the 'desc' (profile description) tag
+    // so random "P3" byte pairs in LUT/header data never misclassify an sRGB profile.
+    if (end - start < 132) return false;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const profileSize = end - start;
+    const tagCount = view.getUint32(start + 128, false);
+    if (tagCount === 0 || tagCount > 512) return false;
+
+    const dirEnd = Math.min(end, start + 132 + tagCount * 12);
+    for (let p = start + 132; p + 12 <= dirEnd; p += 12) {
+        const sig = readFourCC(bytes, p);
+        if (sig !== 'desc') continue;
+        const relOffset = view.getUint32(p + 4, false);
+        const tagSize = view.getUint32(p + 8, false);
+        if (relOffset < 132 || tagSize < 8 || relOffset > profileSize) continue;
+        const tagStart = start + relOffset;
+        const tagEnd = Math.min(end, tagStart + tagSize);
+        if (tagStart + 8 > tagEnd) continue;
+        const tagType = readFourCC(bytes, tagStart);
+        if (tagType === 'desc' && tagStart + 12 <= tagEnd) {
+            const asciiLen = view.getUint32(tagStart + 8, false);
+            const textEnd = Math.min(tagEnd, tagStart + 12 + asciiLen);
+            if (P3_DESC_RE.test(readAsciiRange(bytes, tagStart + 12, textEnd))) return true;
+        } else if (tagType === 'text') {
+            if (P3_DESC_RE.test(readAsciiRange(bytes, tagStart + 8, tagEnd))) return true;
+        } else if (tagType === 'mluc' && tagStart + 16 <= tagEnd) {
+            const recCount = view.getUint32(tagStart + 8, false);
+            const recSize = view.getUint32(tagStart + 12, false);
+            if (recCount === 0 || recCount > 64 || recSize < 12) continue;
+            for (let r = 0; r < recCount; r++) {
+                const rp = tagStart + 16 + r * recSize;
+                if (rp + 12 > tagEnd) break;
+                const strLen = view.getUint32(rp + 4, false);
+                const strOff = view.getUint32(rp + 8, false);
+                const sStart = tagStart + strOff;
+                const sEnd = Math.min(tagEnd, sStart + strLen);
+                if (sStart >= tagStart && sStart < sEnd && P3_DESC_RE.test(readUtf16BeRange(bytes, sStart, sEnd))) {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -270,55 +329,72 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
             }
         } else if (box.type === 'iloc') {
             if (box.dataStart + 8 > box.end) continue;
-            const version = bytes[box.dataStart];
-            let p = box.dataStart + 4;
-            const sizeByte0 = bytes[p++];
-            const sizeByte1 = bytes[p++];
-            const offsetSize = (sizeByte0 >> 4) & 0x0f;
-            const lengthSize = sizeByte0 & 0x0f;
-            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
-            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
+            try {
+                const version = bytes[box.dataStart];
+                let p = box.dataStart + 4;
+                const sizeByte0 = bytes[p++];
+                const sizeByte1 = bytes[p++];
+                const offsetSize = (sizeByte0 >> 4) & 0x0f;
+                const lengthSize = sizeByte0 & 0x0f;
+                const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
+                const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
 
-            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-            p += version < 2 ? 2 : 4;
+                const countBytes = version < 2 ? 2 : 4;
+                if (p + countBytes > box.end) continue;
+                const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+                p += countBytes;
 
-            for (let i = 0; i < itemCount && p < box.end; i++) {
-                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
-                p += version < 2 ? 2 : 4;
+                const idBytes = version < 2 ? 2 : 4;
+                for (let i = 0; i < itemCount && p + idBytes <= box.end; i++) {
+                    const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+                    p += idBytes;
 
-                let constructionMethod = 0;
-                if (version === 1 || version === 2) {
-                    const cmWord = view.getUint16(p, false);
-                    constructionMethod = cmWord & 0x0f;
-                    p += 2;
-                }
-
-                // data_reference_index (2 bytes)
-                const dataRefIdx = view.getUint16(p, false);
-                p += 2;
-
-                const baseOffset = readUIntBE(view, p, baseOffsetSize);
-                p += baseOffsetSize;
-
-                const extentCount = view.getUint16(p, false);
-                p += 2;
-
-                const extents: Array<{ offset: number; length: number }> = [];
-                for (let e = 0; e < extentCount; e++) {
-                    if ((version === 1 || version === 2) && indexSize > 0) {
-                        p += indexSize;
+                    let constructionMethod = 0;
+                    if (version === 1 || version === 2) {
+                        if (p + 2 > box.end) break;
+                        const cmWord = view.getUint16(p, false);
+                        constructionMethod = cmWord & 0x0f;
+                        p += 2;
                     }
-                    const extOffset = readUIntBE(view, p, offsetSize);
-                    p += offsetSize;
-                    const extLength = readUIntBE(view, p, lengthSize);
-                    p += lengthSize;
-                    extents.push({ offset: baseOffset + extOffset, length: extLength });
-                }
 
-                // Only support local file / idat references (dataRefIdx === 0)
-                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
-                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
+                    // data_reference_index (2 bytes)
+                    if (p + 2 + baseOffsetSize + 2 > box.end) break;
+                    const dataRefIdx = view.getUint16(p, false);
+                    p += 2;
+
+                    const baseOffset = readUIntBE(view, p, baseOffsetSize);
+                    p += baseOffsetSize;
+
+                    const extentCount = view.getUint16(p, false);
+                    p += 2;
+
+                    const extentStride = ((version === 1 || version === 2) ? indexSize : 0) + offsetSize + lengthSize;
+                    const extents: Array<{ offset: number; length: number }> = [];
+                    let truncated = false;
+                    for (let e = 0; e < extentCount; e++) {
+                        if (p + extentStride > box.end) {
+                            truncated = true;
+                            break;
+                        }
+                        if ((version === 1 || version === 2) && indexSize > 0) {
+                            p += indexSize;
+                        }
+                        const extOffset = readUIntBE(view, p, offsetSize);
+                        p += offsetSize;
+                        const extLength = readUIntBE(view, p, lengthSize);
+                        p += lengthSize;
+                        extents.push({ offset: baseOffset + extOffset, length: extLength });
+                    }
+                    if (truncated) break;
+
+                    // Only support local file / idat references (dataRefIdx === 0)
+                    if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
+                        ilocMap.set(itemId, { itemId, extents, constructionMethod });
+                    }
                 }
+            } catch {
+                // Treat malformed/truncated iloc boxes gracefully so WASM fallback can try.
+                return null;
             }
         } else if (box.type === 'iprp') {
             const iprpChildren = iterateBoxes(bytes, view, box.dataStart, box.end);
@@ -361,8 +437,9 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
                             }
                         } else if (pb.type === 'auxC' && pb.dataStart + 4 < pb.end) {
                             let sEnd = pb.dataStart + 4;
-                            while (sEnd < pb.end && bytes[sEnd] !== 0) sEnd++;
-                            prop.auxType = String.fromCharCode(...bytes.subarray(pb.dataStart + 4, sEnd));
+                            const maxEnd = Math.min(pb.end, sEnd + 256);
+                            while (sEnd < maxEnd && bytes[sEnd] !== 0) sEnd++;
+                            prop.auxType = readAsciiRange(bytes, pb.dataStart + 4, sEnd);
                         }
                         properties.push(prop);
                     }

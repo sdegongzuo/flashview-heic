@@ -1,5 +1,10 @@
 import type { App } from 'obsidian';
 import { TFile, requireApiVersion } from 'obsidian';
+import {
+    computeMarkdownExcludedRanges,
+    isOffsetInRanges,
+    scanLineEmbedsBalanced
+} from './note-image-utils';
 
 export type GalleryScope = 'note' | 'folder' | 'vault';
 
@@ -105,58 +110,75 @@ function extractMarkdownImagePath(dest: string): string {
         const closeIdx = trimmed.indexOf('>');
         if (closeIdx > 1) return trimmed.slice(1, closeIdx);
     }
-    const wsIdx = trimmed.search(/\s/);
-    return wsIdx > 0 ? trimmed.slice(0, wsIdx) : trimmed;
+    const titleMatch = /\s+(?:"[^"]*"|'[^']*')\s*$/.exec(trimmed);
+    return titleMatch ? trimmed.slice(0, titleMatch.index).trim() : trimmed;
 }
 
-function stripEmbedsFromLine(line: string, file: TFile): { text: string; count: number } {
+function stripEmbedsFromLine(
+    line: string,
+    lineOffset: number,
+    excluded: ReadonlyArray<[number, number]>,
+    file: TFile
+): { text: string; count: number } {
+    const matches = scanLineEmbedsBalanced(line);
+    if (matches.length === 0) return { text: line, count: 0 };
+
     let count = 0;
-
-    // 1. Wikilink embeds: ![[path/to/image.heic|alias]]
-    let next = line.replace(/!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g, (full, target: string) => {
-        if (targetMatchesFile(target, file)) {
-            count++;
-            return '';
+    let out = '';
+    let cursor = 0;
+    for (const m of matches) {
+        if (isOffsetInRanges(excluded, lineOffset + m.start)) continue;
+        let hit = false;
+        if (m.kind === 'wiki') {
+            const pipe = m.innerOrAlt.indexOf('|');
+            const target = pipe >= 0 ? m.innerOrAlt.slice(0, pipe) : m.innerOrAlt;
+            hit = targetMatchesFile(target, file);
+        } else {
+            const imgPath = extractMarkdownImagePath(m.destRaw);
+            hit = targetMatchesFile(imgPath, file);
         }
-        return full;
-    });
-
-    // 2. Markdown image embeds: ![alt](path/to/image.heic "title")
-    next = next.replace(/!\[[^\]]*\]\(([^)]+)\)/g, (full, dest: string) => {
-        const imgPath = extractMarkdownImagePath(dest);
-        if (targetMatchesFile(imgPath, file)) {
-            count++;
-            return '';
-        }
-        return full;
-    });
-
-    return { text: next, count };
+        if (!hit) continue;
+        out += line.slice(cursor, m.start);
+        cursor = m.end;
+        count++;
+    }
+    if (count === 0) return { text: line, count: 0 };
+    out += line.slice(cursor);
+    return { text: out, count };
 }
 
 /**
  * Removes wikilink (`![[...]]`) and Markdown (`![...](...)`) embeds referencing
- * `file.name` or `file.path` from note content.
+ * `file.name` or `file.path` from note content, skipping frontmatter, code
+ * blocks, inline code spans, and comments.
  */
 export function removeImageEmbedsFromContent(
     content: string,
     file: TFile
 ): { content: string; removedCount: number } {
     const eol = content.includes('\r\n') ? '\r\n' : '\n';
-    const lines = content.split(/\r?\n/);
+    const excluded = computeMarkdownExcludedRanges(content);
     const kept: string[] = [];
     let removedCount = 0;
+    let pos = 0;
 
-    for (const line of lines) {
-        const res = stripEmbedsFromLine(line, file);
+    while (pos <= content.length) {
+        let nl = content.indexOf('\n', pos);
+        if (nl < 0) nl = content.length;
+        let textEnd = nl;
+        if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
+        const line = content.slice(pos, textEnd);
+        const res = stripEmbedsFromLine(line, pos, excluded, file);
         if (res.count === 0) {
             kept.push(line);
-            continue;
+        } else {
+            removedCount += res.count;
+            if (res.text.trim().length > 0) {
+                kept.push(res.text);
+            }
         }
-        removedCount += res.count;
-        if (res.text.trim().length > 0) {
-            kept.push(res.text);
-        }
+        if (nl === content.length) break;
+        pos = nl + 1;
     }
 
     return {

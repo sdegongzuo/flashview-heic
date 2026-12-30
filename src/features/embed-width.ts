@@ -1,4 +1,9 @@
 import { sanitizeImageBaseName } from './vault-actions';
+import {
+    computeMarkdownExcludedRanges,
+    isOffsetInRanges,
+    scanLineEmbedsBalanced
+} from './note-image-utils';
 
 export interface EmbedFileRef {
     path: string;
@@ -17,36 +22,39 @@ interface LineEmbed {
     width: number | null;
 }
 
-function scanLineEmbeds(line: string, file: EmbedFileRef): LineEmbed[] {
+function scanLineEmbeds(
+    line: string,
+    file: EmbedFileRef,
+    lineOffset = 0,
+    excluded?: ReadonlyArray<[number, number]>
+): LineEmbed[] {
     const out: LineEmbed[] = [];
-    const re = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(line)) !== null) {
+    for (const m of scanLineEmbedsBalanced(line)) {
+        if (excluded && isOffsetInRanges(excluded, lineOffset + m.start)) continue;
         let matched = false;
         let width: number | null = null;
-        if (m[1] !== undefined) {
-            const pipe = m[1].indexOf('|');
-            const targetPart = (pipe >= 0 ? m[1].slice(0, pipe) : m[1]).trim();
+        if (m.kind === 'wiki') {
+            const pipe = m.innerOrAlt.indexOf('|');
+            const targetPart = (pipe >= 0 ? m.innerOrAlt.slice(0, pipe) : m.innerOrAlt).trim();
             if (targetMatches(targetPart, file)) {
                 matched = true;
                 if (pipe >= 0) {
-                    const alias = m[1].slice(pipe + 1).trim();
+                    const alias = m.innerOrAlt.slice(pipe + 1).trim();
                     if (SIZE_ALIAS_RE.test(alias)) {
                         const w = /^(\d+)/.exec(alias);
                         if (w) width = Number(w[1]);
                     }
                 }
             }
-        } else if (targetMatches(extractMarkdownDest(m[3] ?? ''), file)) {
+        } else if (targetMatches(extractMarkdownDest(m.destRaw), file)) {
             matched = true;
-            const alt = m[2] ?? '';
+            const alt = m.innerOrAlt;
             if (ALT_SIZE_SUFFIX_RE.test(alt)) {
                 const w = /(\d+)(?:\s*[x×]\s*\d+)?\s*$/.exec(alt);
                 if (w) width = Number(w[1]);
             }
         }
-        if (matched) out.push({ startCh: m.index, endCh: m.index + m[0].length - 1, width });
-        if (m[0].length === 0) re.lastIndex++;
+        if (matched) out.push({ startCh: m.start, endCh: m.end - 1, width });
     }
     return out;
 }
@@ -131,8 +139,8 @@ function extractMarkdownDest(inner: string): string {
         const close = trimmed.indexOf('>');
         if (close > 1) return trimmed.slice(1, close);
     }
-    const ws = trimmed.search(/\s/);
-    return ws > 0 ? trimmed.slice(0, ws) : trimmed;
+    const titleMatch = /\s+(?:"[^"]*"|'[^']*')\s*$/.exec(trimmed);
+    return titleMatch ? trimmed.slice(0, titleMatch.index).trim() : trimmed;
 }
 
 function targetMatches(rawTarget: string, file: EmbedFileRef): boolean {
@@ -188,8 +196,6 @@ function rewriteMarkdownEmbed(alt: string, destRaw: string, file: EmbedFileRef, 
  * matching embed on the line is changed (0 = first). A `null` width removes
  * the size.
  */
-const EMBED_RE = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
-
 export function applyWidthToLineOccurrence(
     line: string,
     file: EmbedFileRef,
@@ -200,29 +206,36 @@ export function applyWidthToLineOccurrence(
     let changed = false;
     let seen = 0;
 
-    const next = line.replace(EMBED_RE, (full, wikiInner: string | undefined, alt: string | undefined, dest: string | undefined) => {
-        if (wikiInner !== undefined) {
-            const res = rewriteWikilink(wikiInner, file, width);
-            if (!res.matched) return full;
+    const matches = scanLineEmbedsBalanced(line);
+    if (matches.length === 0) return { line, matched: false, changed: false };
+
+    let next = '';
+    let cursor = 0;
+    for (const m of matches) {
+        if (m.kind === 'wiki') {
+            const res = rewriteWikilink(m.innerOrAlt, file, width);
+            if (!res.matched) continue;
             matched = true;
-            if (seen++ !== occurrenceIndex) return full;
+            if (seen++ !== occurrenceIndex) continue;
             if (res.changed) {
                 changed = true;
-                return `![[${res.inner}]]`;
+                next += line.slice(cursor, m.start) + `![[${res.inner}]]`;
+                cursor = m.end;
             }
-            return full;
+            continue;
         }
-        const res = rewriteMarkdownEmbed(alt ?? '', dest ?? '', file, width);
-        if (!res.matched) return full;
+        const res = rewriteMarkdownEmbed(m.innerOrAlt, m.destRaw, file, width);
+        if (!res.matched) continue;
         matched = true;
-        if (seen++ !== occurrenceIndex) return full;
+        if (seen++ !== occurrenceIndex) continue;
         if (res.changed) {
             changed = true;
-            return `![${res.alt}](${dest})`;
+            next += line.slice(cursor, m.start) + `![${res.alt}](${m.destRaw})`;
+            cursor = m.end;
         }
-        return full;
-    });
-
+    }
+    if (!changed) return { line, matched, changed: false };
+    next += line.slice(cursor);
     return { line: next, matched, changed };
 }
 
@@ -245,15 +258,25 @@ export function countEmbedsOnLine(line: string, file: EmbedFileRef): number {
     return scanLineEmbeds(line, file).length;
 }
 
-/** Lists every embed targeting `file` in document order. */
+/** Lists every embed targeting `file` in document order, skipping excluded Markdown ranges. */
 export function findEmbedOccurrences(content: string, file: EmbedFileRef): EmbedOccurrence[] {
-    const lines = content.split(/\r?\n/);
+    const excluded = computeMarkdownExcludedRanges(content);
     const out: EmbedOccurrence[] = [];
-    for (let line = 0; line < lines.length; line++) {
-        const embeds = scanLineEmbeds(lines[line], file);
+    let pos = 0;
+    let lineIdx = 0;
+    while (pos <= content.length) {
+        let nl = content.indexOf('\n', pos);
+        if (nl < 0) nl = content.length;
+        let textEnd = nl;
+        if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
+        const line = content.slice(pos, textEnd);
+        const embeds = scanLineEmbeds(line, file, pos, excluded);
         for (let i = 0; i < embeds.length; i++) {
-            out.push({ line, indexOnLine: i, startCh: embeds[i].startCh, endCh: embeds[i].endCh });
+            out.push({ line: lineIdx, indexOnLine: i, startCh: embeds[i].startCh, endCh: embeds[i].endCh });
         }
+        if (nl === content.length) break;
+        pos = nl + 1;
+        lineIdx++;
     }
     return out;
 }
@@ -295,16 +318,11 @@ export interface ImageSyntaxAtCursor {
  */
 export function findImageSyntaxAtCursor(line: string, cursorCh: number): ImageSyntaxAtCursor | null {
     const matches: ImageSyntaxAtCursor[] = [];
-    const re = /!\[\[([^\]\n]+)\]\]|!\[([^\]\n]*)\]\(([^)\n]+)\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(line)) !== null) {
-        const startCh = m.index;
-        const endCh = m.index + m[0].length - 1;
-        const target = m[1] !== undefined
-            ? m[1].split('|')[0].trim().split('#')[0]
-            : extractMarkdownDest(m[3] ?? '');
-        matches.push({ target, startCh, endCh });
-        if (m[0].length === 0) re.lastIndex++;
+    for (const m of scanLineEmbedsBalanced(line)) {
+        const target = m.kind === 'wiki'
+            ? m.innerOrAlt.split('|')[0].trim().split('#')[0]
+            : extractMarkdownDest(m.destRaw);
+        matches.push({ target, startCh: m.start, endCh: m.end - 1 });
     }
     const hit = matches.find(x => cursorCh >= x.startCh && cursorCh <= x.endCh);
     if (hit) return hit;
@@ -355,9 +373,19 @@ export function updateEmbedWidthInEditor(
         occurrence = occurrenceIndex;
     } else {
         const cursorLine = editor.getCursor()?.line ?? 0;
-        idx = findNearestEmbedLine(lines, file, cursorLine);
-        if (idx < 0) return 'not-found';
-        occurrence = 0;
+        const occurrences = findEmbedOccurrences(content, file);
+        if (occurrences.length === 0) return 'not-found';
+        let best = occurrences[0];
+        let bestDist = Math.abs(best.line - cursorLine);
+        for (let i = 1; i < occurrences.length; i++) {
+            const d = Math.abs(occurrences[i].line - cursorLine);
+            if (d < bestDist) {
+                bestDist = d;
+                best = occurrences[i];
+            }
+        }
+        idx = best.line;
+        occurrence = best.indexOnLine;
     }
     const res = applyWidthToLineOccurrence(lines[idx], file, occurrence, width);
     if (!res.matched) return 'not-found';

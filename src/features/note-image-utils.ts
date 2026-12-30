@@ -180,22 +180,67 @@ function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
     return out;
 }
 
-/** Four-space / tab indented code blocks are not rendered as markdown. */
+function computeFrontmatterRanges(content: string): Array<[number, number]> {
+    const m = /^---[ \t]*\r?\n/.exec(content);
+    if (!m) return [];
+    let pos = m[0].length;
+    while (pos <= content.length) {
+        let nl = content.indexOf('\n', pos);
+        if (nl < 0) nl = content.length;
+        let textEnd = nl;
+        if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
+        const line = content.slice(pos, textEnd);
+        if (/^(?:---|\.\.\.)[ \t]*$/.test(line)) {
+            return [[0, nl]];
+        }
+        if (nl === content.length) break;
+        pos = nl + 1;
+    }
+    return [];
+}
+
+/** Four-space / tab indented code blocks are not rendered as markdown.
+ *  Nested list continuations after a list marker are NOT treated as code blocks. */
 function computeIndentedCodeRanges(content: string): Array<[number, number]> {
     const ranges: Array<[number, number]> = [];
     let pos = 0;
     let openStart = -1;
+    let prevWasBlank = true;
+    let inList = false;
     while (pos <= content.length) {
         let nl = content.indexOf('\n', pos);
         if (nl < 0) nl = content.length;
         let textEnd = nl;
         if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
         const text = content.slice(pos, textEnd);
-        const indented = /^(?: {4}|\t)/.test(text);
-        if (indented && openStart < 0) openStart = pos;
-        if (!indented && openStart >= 0) {
-            ranges.push([openStart, pos - 1]);
-            openStart = -1;
+        const isBlank = text.trim().length === 0;
+        const isListMarker = /^(?: {0,3})(?:[-*+]|\d+[.)])\s+/.test(text);
+        const indented = !isBlank && /^(?: {4}|\t)/.test(text);
+
+        if (isBlank) {
+            if (openStart >= 0) {
+                ranges.push([openStart, Math.max(openStart, pos - 1)]);
+                openStart = -1;
+            }
+            prevWasBlank = true;
+        } else if (indented && openStart >= 0) {
+            // Continuing an open indented code block.
+            prevWasBlank = false;
+        } else if (indented && prevWasBlank && !inList) {
+            openStart = pos;
+            prevWasBlank = false;
+        } else {
+            if (openStart >= 0) {
+                ranges.push([openStart, Math.max(openStart, pos - 1)]);
+                openStart = -1;
+            }
+            if (isListMarker) {
+                inList = true;
+            } else if (!indented) {
+                // Non-indented non-list line exits list context.
+                inList = false;
+            }
+            prevWasBlank = false;
         }
         if (nl === content.length) break;
         pos = nl + 1;
@@ -229,21 +274,179 @@ function computeCommentRanges(content: string): Array<[number, number]> {
 }
 
 /**
- * Scans real Markdown image syntax, skipping fenced code blocks, inline code
- * spans, indented code blocks, HTML / %% comments and escaped `\!` sequences.
- * HTML <img> tags are deliberately ignored: replacing their src would require
- * a device-specific URI or an unverified relative path, so they are left as-is.
- * Only destination ranges are reported so alt text, sizes and titles survive.
+ * Returns merged UTF-16 ranges in `content` that must NOT be scanned/rewritten
+ * as rendered Markdown embeds: YAML frontmatter, fenced code blocks, inline
+ * code spans, indented code blocks, and HTML / Obsidian %% comments.
  */
-function scanImageTargets(content: string): ImageTargetOccurrence[] {
+export function computeMarkdownExcludedRanges(content: string): Array<[number, number]> {
+    const frontmatter = computeFrontmatterRanges(content);
     const fenced = computeFencedRanges(content);
-    const inline = computeInlineCodeRanges(content, fenced);
-    const codeRanges = mergeRanges([
+    const inline = computeInlineCodeRanges(content, [...frontmatter, ...fenced]);
+    return mergeRanges([
+        ...frontmatter,
         ...fenced,
         ...inline,
         ...computeIndentedCodeRanges(content),
         ...computeCommentRanges(content)
     ]);
+}
+
+/** True when `offset` lies inside any sorted non-overlapping `[start, end]` range. */
+export function isOffsetInRanges(ranges: ReadonlyArray<[number, number]>, offset: number): boolean {
+    for (const [s, e] of ranges) {
+        if (offset < s) return false;
+        if (offset <= e) return true;
+    }
+    return false;
+}
+
+export interface BalancedEmbedMatch {
+    kind: 'wiki' | 'md';
+    /** Inclusive start UTF-16 offset in `line`. */
+    start: number;
+    /** Exclusive end UTF-16 offset in `line`. */
+    end: number;
+    /** Raw inner text of `![[...]]` (for `wiki`) or alt text (for `md`). */
+    innerOrAlt: string;
+    /** Raw destination text inside `(...)` (only for `md`). */
+    destRaw: string;
+}
+
+/**
+ * Scans a single line for `![[...]]` and `![alt](dest)` embeds using balanced
+ * parentheses so filenames like `photo (1).heic` are not truncated.
+ */
+export function scanLineEmbedsBalanced(line: string): BalancedEmbedMatch[] {
+    const out: BalancedEmbedMatch[] = [];
+    const len = line.length;
+    let i = 0;
+    while (i < len) {
+        if (line[i] === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+        }
+        if (line[i] === '!' && line[i + 1] === '[' && line[i + 2] === '[') {
+            const close = line.indexOf(']]', i + 3);
+            if (close > i + 3) {
+                out.push({
+                    kind: 'wiki',
+                    start: i,
+                    end: close + 2,
+                    innerOrAlt: line.slice(i + 3, close),
+                    destRaw: ''
+                });
+                i = close + 2;
+                continue;
+            }
+        }
+        if (line[i] === '!' && line[i + 1] === '[') {
+            let j = i + 2;
+            while (j < len) {
+                if (line[j] === '\\' && j + 1 < len) { j += 2; continue; }
+                if (line[j] === ']') break;
+                j++;
+            }
+            if (j < len && line[j] === ']' && line[j + 1] === '(') {
+                const alt = line.slice(i + 2, j);
+                const destStart = j + 2;
+                let k = destStart;
+                while (k < len && (line[k] === ' ' || line[k] === '\t')) k++;
+                let closeParen = -1;
+                if (line[k] === '<') {
+                    let m = k + 1;
+                    while (m < len && line[m] !== '>') {
+                        if (line[m] === '\\' && m + 1 < len) { m += 2; continue; }
+                        m++;
+                    }
+                    if (m < len && line[m] === '>') {
+                        let t = m + 1;
+                        while (t < len && (line[t] === ' ' || line[t] === '\t')) t++;
+                        if (t < len && (line[t] === '"' || line[t] === "'" || line[t] === '(')) {
+                            const openQ = line[t];
+                            const closeQ = openQ === '(' ? ')' : openQ;
+                            t++;
+                            while (t < len && line[t] !== closeQ) {
+                                if (line[t] === '\\' && t + 1 < len) { t += 2; continue; }
+                                t++;
+                            }
+                            if (t < len && line[t] === closeQ) {
+                                t++;
+                                while (t < len && (line[t] === ' ' || line[t] === '\t')) t++;
+                            }
+                        }
+                        if (line[t] === ')') closeParen = t;
+                    }
+                } else {
+                    let m = k;
+                    let depth = 0;
+                    while (m < len) {
+                        const c = line[m];
+                        if (c === '\\' && m + 1 < len) { m += 2; continue; }
+                        if (c === '(') { depth++; m++; continue; }
+                        if (c === ')') {
+                            if (depth === 0) { closeParen = m; break; }
+                            depth--;
+                            m++;
+                            continue;
+                        }
+                        if ((c === ' ' || c === '\t') && depth === 0) {
+                            let t = m;
+                            while (t < len && (line[t] === ' ' || line[t] === '\t')) t++;
+                            if (t < len && (line[t] === '"' || line[t] === "'" || line[t] === '(')) {
+                                const openQ = line[t];
+                                const closeQ = openQ === '(' ? ')' : openQ;
+                                let u = t + 1;
+                                while (u < len && line[u] !== closeQ) {
+                                    if (line[u] === '\\' && u + 1 < len) { u += 2; continue; }
+                                    u++;
+                                }
+                                if (u < len && line[u] === closeQ) {
+                                    let v = u + 1;
+                                    while (v < len && (line[v] === ' ' || line[v] === '\t')) v++;
+                                    if (line[v] === ')') {
+                                        closeParen = v;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (line[t] === ')') {
+                                closeParen = t;
+                                break;
+                            }
+                            // Otherwise keep scanning to support Obsidian local paths with unencoded spaces (e.g. `photo (1).heic`).
+                            m++;
+                            continue;
+                        }
+                        m++;
+                    }
+                }
+                if (closeParen > destStart) {
+                    out.push({
+                        kind: 'md',
+                        start: i,
+                        end: closeParen + 1,
+                        innerOrAlt: alt,
+                        destRaw: line.slice(destStart, closeParen)
+                    });
+                    i = closeParen + 1;
+                    continue;
+                }
+            }
+        }
+        i++;
+    }
+    return out;
+}
+
+/**
+ * Scans real Markdown image syntax, skipping frontmatter, fenced code blocks,
+ * inline code spans, indented code blocks, HTML / %% comments and escaped `\!` sequences.
+ * HTML <img> tags are deliberately ignored: replacing their src would require
+ * a device-specific URI or an unverified relative path, so they are left as-is.
+ * Only destination ranges are reported so alt text, sizes and titles survive.
+ */
+function scanImageTargets(content: string): ImageTargetOccurrence[] {
+    const codeRanges = computeMarkdownExcludedRanges(content);
     let rangeIdx = 0;
     const codeRangeEnd = (pos: number): number => {
         while (rangeIdx < codeRanges.length && codeRanges[rangeIdx][1] < pos) rangeIdx++;
