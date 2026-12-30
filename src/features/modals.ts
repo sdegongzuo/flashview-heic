@@ -19,13 +19,24 @@ class ConfirmModal extends Modal {
         this.titleEl.setText(this.options.title);
         this.contentEl.createEl('p', { text: this.options.body });
         const row = this.contentEl.createDiv({ cls: 'flashview-modal-buttons' });
-        const cancel = row.createEl('button', { text: getMessages().renameCancel });
+        const cancel = row.createEl('button', { text: getMessages().renameCancel, attr: { type: 'button' } });
         cancel.addEventListener('click', () => this.finish(false));
         const confirm = row.createEl('button', {
             text: this.options.confirmText,
-            cls: this.options.danger ? 'mod-warning' : 'mod-cta'
+            cls: this.options.danger ? 'mod-warning' : 'mod-cta',
+            attr: { type: 'button' }
         });
         confirm.addEventListener('click', () => this.finish(true));
+        // Default focus on the safe choice for destructive confirmations.
+        const initialFocus = this.options.danger ? cancel : confirm;
+        window.setTimeout(() => {
+            if (!initialFocus.isConnected) return;
+            try {
+                initialFocus.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus errors if the modal closed immediately.
+            }
+        }, 0);
     }
 
     onClose(): void {
@@ -58,6 +69,8 @@ interface TextPromptOptions {
     confirmText: string;
 }
 
+let promptModalSeq = 0;
+
 class TextPromptModal extends Modal {
     private settled = false;
 
@@ -67,18 +80,25 @@ class TextPromptModal extends Modal {
 
     onOpen(): void {
         this.titleEl.setText(this.options.title);
+        const descId = `flashview-text-prompt-desc-${++promptModalSeq}`;
         if (this.options.description) {
-            this.contentEl.createEl('p', { text: this.options.description });
+            this.contentEl.createEl('p', { text: this.options.description, attr: { id: descId } });
         }
+        const inputAttrs: Record<string, string> = {
+            type: 'text',
+            placeholder: this.options.placeholder ?? '',
+            'aria-label': this.options.title
+        };
+        if (this.options.description) inputAttrs['aria-describedby'] = descId;
         const input = this.contentEl.createEl('input', {
             cls: 'flashview-text-input',
-            attr: { type: 'text', placeholder: this.options.placeholder ?? '' }
+            attr: inputAttrs
         });
         input.value = this.options.initialValue;
         const row = this.contentEl.createDiv({ cls: 'flashview-modal-buttons' });
-        const cancel = row.createEl('button', { text: getMessages().renameCancel });
+        const cancel = row.createEl('button', { text: getMessages().renameCancel, attr: { type: 'button' } });
         cancel.addEventListener('click', () => this.finish(null));
-        const confirm = row.createEl('button', { text: this.options.confirmText, cls: 'mod-cta' });
+        const confirm = row.createEl('button', { text: this.options.confirmText, cls: 'mod-cta', attr: { type: 'button' } });
         confirm.addEventListener('click', () => this.finish(input.value));
         input.addEventListener('keydown', event => {
             event.stopPropagation();

@@ -157,7 +157,10 @@ export class CompareOverlay {
     }
 
     private buildDom(): void {
-        const overlay = this.root.createDiv({ cls: 'heic-compare-overlay' });
+        const overlay = this.root.createDiv({
+            cls: 'heic-compare-overlay',
+            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': this.labels.title }
+        });
         this.overlayEl = overlay;
 
         // Isolate overlay from underlying lightbox pointer/wheel/click gestures.

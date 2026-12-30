@@ -44,7 +44,10 @@ export class ShortcutsOverlay {
             }
         });
 
-        const card = backdrop.createDiv({ cls: 'heic-shortcuts-card' });
+        const card = backdrop.createDiv({
+            cls: 'heic-shortcuts-card',
+            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': data.title }
+        });
         card.addEventListener('click', event => event.stopPropagation());
 
         const header = card.createDiv({ cls: 'heic-shortcuts-header' });

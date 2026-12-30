@@ -24,6 +24,18 @@ export interface BatchOptions {
     maxEdge: number;
 }
 
+export const BATCH_MAX_EDGE_MIN = 16;
+export const BATCH_MAX_EDGE_MAX = 12000;
+
+/** Whether the encoding-quality control affects the selected operation. */
+export function isBatchQualityApplicable(op: BatchOperation): boolean {
+    return op === 'compress' || op === 'to-webp' || op === 'to-jpeg' || op === 'resize';
+}
+
+export function isValidBatchMaxEdge(value: number): boolean {
+    return Number.isInteger(value) && value >= BATCH_MAX_EDGE_MIN && value <= BATCH_MAX_EDGE_MAX;
+}
+
 export interface BatchResult {
     ok: number;
     skipped: number;
@@ -615,6 +627,17 @@ export class BatchProcessModal extends Modal {
 
         contentEl.createEl('p', { cls: 'flashview-modal-note', text: msg.batchEligibleNote });
 
+        let maxEdgeInput: HTMLInputElement | null = null;
+        const qualitySetting = new Setting(contentEl)
+            .setName(msg.batchQualityLabel)
+            .setDesc(msg.batchQualityDesc(this.quality));
+        const maxEdgeSetting = new Setting(contentEl)
+            .setName(msg.batchMaxEdgeLabel);
+        const syncParamVisibility = () => {
+            qualitySetting.settingEl.style.display = isBatchQualityApplicable(this.op) ? '' : 'none';
+            maxEdgeSetting.settingEl.style.display = this.op === 'resize' ? '' : 'none';
+        };
+
         new Setting(contentEl)
             .setName(msg.batchOpLabel)
             .addDropdown(dropdown => dropdown
@@ -628,11 +651,9 @@ export class BatchProcessModal extends Modal {
                 .setValue(this.op)
                 .onChange(value => {
                     this.op = value as BatchOperation;
+                    syncParamVisibility();
                 }));
 
-        const qualitySetting = new Setting(contentEl)
-            .setName(msg.batchQualityLabel)
-            .setDesc(msg.batchQualityDesc(this.quality));
         qualitySetting.addSlider(slider => slider
             .setLimits(40, 100, 1)
             .setValue(this.quality)
@@ -641,19 +662,19 @@ export class BatchProcessModal extends Modal {
                 qualitySetting.setDesc(msg.batchQualityDesc(value));
             }));
 
-        new Setting(contentEl)
-            .setName(msg.batchMaxEdgeLabel)
-            .addText(text => {
-                text.inputEl.type = 'number';
-                text.inputEl.min = '16';
-                text.inputEl.max = '12000';
-                text.setValue(String(this.maxEdge))
-                    .onChange(value => {
-                        const parsed = Math.round(Number(value));
-                        this.maxEdge = Number.isFinite(parsed) && parsed > 0 ? Math.min(12000, parsed) : 0;
-                    });
-                text.inputEl.addClass('flashview-text-input');
-            });
+        maxEdgeSetting.addText(text => {
+            text.inputEl.type = 'number';
+            text.inputEl.min = String(BATCH_MAX_EDGE_MIN);
+            text.inputEl.max = String(BATCH_MAX_EDGE_MAX);
+            text.setValue(String(this.maxEdge))
+                .onChange(value => {
+                    const parsed = Math.round(Number(value));
+                    this.maxEdge = Number.isFinite(parsed) ? parsed : 0;
+                });
+            text.inputEl.addClass('flashview-text-input');
+            maxEdgeInput = text.inputEl;
+        });
+        syncParamVisibility();
 
         if (this.options.files) {
             contentEl.createEl('p', { cls: 'flashview-modal-note', text: msg.librarySelected(this.options.files.length) });
@@ -671,12 +692,19 @@ export class BatchProcessModal extends Modal {
         }
 
         const row = contentEl.createDiv({ cls: 'flashview-modal-buttons' });
-        const cancel = row.createEl('button', { text: msg.renameCancel });
+        const cancel = row.createEl('button', { text: msg.renameCancel, attr: { type: 'button' } });
         cancel.addEventListener('click', () => this.close());
-        const start = row.createEl('button', { text: msg.batchStart, cls: 'mod-cta' });
+        const start = row.createEl('button', { text: msg.batchStart, cls: 'mod-cta', attr: { type: 'button' } });
+        start.disabled = isBatchRunning();
         start.addEventListener('click', () => {
             if (isBatchRunning()) {
                 new Notice(msg.batchBusy, 4000);
+                return;
+            }
+            if (this.op === 'resize' && !isValidBatchMaxEdge(this.maxEdge)) {
+                new Notice(msg.batchMaxEdgeInvalid, 4000);
+                syncParamVisibility();
+                maxEdgeInput?.focus();
                 return;
             }
             const files = this.options.files ?? collectBatchFiles(this.app, this.batchScope, this.options.noteFile ?? null);

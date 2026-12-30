@@ -16,6 +16,15 @@ export type LibraryFilter = 'all' | 'unused';
  * be resolved and the freshly re-read reference count must be zero; otherwise
  * the image is skipped ("skip-referenced") or reported missing.
  */
+/** Extracts the vault path from a thumbnail cache key (`path|mtime|size`). Paths may contain `|`. */
+export function thumbPathFromKey(key: string): string {
+    const sizeSep = key.lastIndexOf('|');
+    if (sizeSep < 0) return key;
+    const mtimeSep = key.lastIndexOf('|', sizeSep - 1);
+    if (mtimeSep < 0) return key;
+    return key.slice(0, mtimeSep);
+}
+
 export function canTrashImage(
     indexReady: boolean,
     exists: boolean,
@@ -313,9 +322,8 @@ export class ImageLibraryView extends ItemView {
     }
 
     private invalidateThumbs(path: string): void {
-        const prefix = `${path}|`;
         for (const key of [...this.thumbCache.keys()]) {
-            if (key.startsWith(prefix)) this.thumbCache.delete(key);
+            if (thumbPathFromKey(key) === path) this.thumbCache.delete(key);
         }
     }
 
@@ -355,8 +363,8 @@ export class ImageLibraryView extends ItemView {
         const header = root.createDiv({ cls: 'flashview-library-header' });
         const titleWrap = header.createDiv({ cls: 'flashview-library-title-wrap' });
         titleWrap.createSpan({ cls: 'flashview-library-title', text: msg.libraryTitle });
-        this.countEl = titleWrap.createSpan({ cls: 'flashview-library-count' });
-        this.selectedEl = header.createSpan({ cls: 'flashview-library-selected' });
+        this.countEl = titleWrap.createSpan({ cls: 'flashview-library-count', attr: { 'aria-live': 'polite' } });
+        this.selectedEl = header.createSpan({ cls: 'flashview-library-selected', attr: { 'aria-live': 'polite' } });
 
         const toolbar = root.createDiv({ cls: 'flashview-library-toolbar' });
 
@@ -386,7 +394,7 @@ export class ImageLibraryView extends ItemView {
 
         const filterSelect = toolbar.createEl('select', {
             cls: 'dropdown flashview-library-select',
-            attr: { 'aria-label': msg.libraryFilterAll }
+            attr: { 'aria-label': msg.libraryFilterLabel }
         });
         filterSelect.createEl('option', { text: msg.libraryFilterAll, value: 'all' });
         filterSelect.createEl('option', { text: msg.libraryFilterUnused, value: 'unused' });
@@ -401,7 +409,7 @@ export class ImageLibraryView extends ItemView {
 
         const sortSelect = toolbar.createEl('select', {
             cls: 'dropdown flashview-library-select',
-            attr: { 'aria-label': msg.librarySortName }
+            attr: { 'aria-label': msg.librarySortLabel }
         });
         sortSelect.createEl('option', { text: msg.librarySortNewest, value: 'newest' });
         sortSelect.createEl('option', { text: msg.librarySortOldest, value: 'oldest' });
@@ -480,8 +488,7 @@ export class ImageLibraryView extends ItemView {
             if (!validPaths.has(path)) this.selected.delete(path);
         }
         for (const key of [...this.thumbCache.keys()]) {
-            const path = key.slice(0, key.indexOf('|'));
-            if (!validPaths.has(path)) this.thumbCache.delete(key);
+            if (!validPaths.has(thumbPathFromKey(key))) this.thumbCache.delete(key);
         }
         this.render();
     }

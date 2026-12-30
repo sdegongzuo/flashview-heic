@@ -64,7 +64,10 @@ export class GalleryGridOverlay {
             }
         }
 
-        const overlay = this.container.createDiv({ cls: 'heic-grid-overlay' });
+        const overlay = this.container.createDiv({
+            cls: 'heic-grid-overlay',
+            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': this.messages.title }
+        });
         overlay.addEventListener('pointerdown', event => event.stopPropagation());
         overlay.addEventListener('click', event => event.stopPropagation());
 

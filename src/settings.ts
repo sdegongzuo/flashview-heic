@@ -67,6 +67,8 @@ export class FlashViewSettingTab extends PluginSettingTab {
         const msg = getMessages();
         containerEl.empty();
 
+        new Setting(containerEl).setName(msg.settingViewerHeading).setHeading();
+
         new Setting(containerEl)
             .setName(msg.settingEnableAllImagesName)
             .setDesc(msg.settingEnableAllImagesDesc)
@@ -87,6 +89,7 @@ export class FlashViewSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        const filmstripEnabled = this.plugin.settings.showFilmstrip;
         new Setting(containerEl)
             .setName(msg.settingShowFilmstripName)
             .setDesc(msg.settingShowFilmstripDesc)
@@ -95,9 +98,10 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .onChange(async value => {
                     this.plugin.settings.showFilmstrip = value;
                     await this.plugin.saveSettings();
+                    this.display();
                 }));
 
-        new Setting(containerEl)
+        const filmstripPosSetting = new Setting(containerEl)
             .setName(msg.settingFilmstripPosName)
             .setDesc(msg.settingFilmstripPosDesc)
             .addDropdown(dropdown => dropdown
@@ -109,10 +113,12 @@ export class FlashViewSettingTab extends PluginSettingTab {
                     this.plugin.settings.filmstripPosition = value as FilmstripPosition;
                     await this.plugin.saveSettings();
                 }));
+        filmstripPosSetting.setDisabled(!filmstripEnabled);
 
         const thumbSizeSetting = new Setting(containerEl)
             .setName(msg.settingFilmstripSizeName)
-            .setDesc(msg.settingFilmstripSizeDesc(this.plugin.settings.filmstripSize));
+            .setDesc(msg.settingFilmstripSizeDesc(this.plugin.settings.filmstripSize))
+            .setDisabled(!filmstripEnabled);
         thumbSizeSetting.addSlider(slider => slider
             .setLimits(36, 192, 4)
             .setValue(this.plugin.settings.filmstripSize)
@@ -158,6 +164,8 @@ export class FlashViewSettingTab extends PluginSettingTab {
                     this.plugin.settings.doubleClickZoomMode = value as DoubleClickZoomMode;
                     await this.plugin.saveSettings();
                 }));
+
+        new Setting(containerEl).setName(msg.settingDisplayHeading).setHeading();
 
         new Setting(containerEl)
             .setName(msg.settingInvertColorsName)
@@ -207,6 +215,7 @@ export class FlashViewSettingTab extends PluginSettingTab {
 
         new Setting(containerEl).setName(msg.settingPasteHeading).setHeading();
 
+        const pasteRenameEnabled = this.plugin.settings.pasteImageRename;
         new Setting(containerEl)
             .setName(msg.settingPasteRenameName)
             .setDesc(msg.settingPasteRenameDesc)
@@ -215,9 +224,10 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .onChange(async value => {
                     this.plugin.settings.pasteImageRename = value;
                     await this.plugin.saveSettings();
+                    this.display();
                 }));
 
-        new Setting(containerEl)
+        const templateSetting = new Setting(containerEl)
             .setName(msg.settingPasteTemplateName)
             .setDesc(msg.settingPasteTemplateDesc)
             .addText(text => {
@@ -228,8 +238,14 @@ export class FlashViewSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     });
                 text.inputEl.addClass('flashview-text-input');
+                text.inputEl.addEventListener('blur', () => {
+                    const stored = this.plugin.settings.pasteNameTemplate;
+                    if (text.inputEl.value !== stored) text.inputEl.value = stored;
+                });
             });
+        templateSetting.setDisabled(!pasteRenameEnabled);
 
+        let syncPasteQualityState = () => {};
         new Setting(containerEl)
             .setName(msg.settingPasteConvertName)
             .setDesc(msg.settingPasteConvertDesc)
@@ -241,6 +257,7 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .onChange(async value => {
                     this.plugin.settings.pasteConvertFormat = value as PasteConvertFormat;
                     await this.plugin.saveSettings();
+                    syncPasteQualityState();
                 }));
 
         const qualitySetting = new Setting(containerEl)
@@ -255,6 +272,10 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 qualitySetting.setDesc(msg.settingPasteQualityDesc(value));
                 await this.plugin.saveSettings();
             }));
+        syncPasteQualityState = () => {
+            qualitySetting.setDisabled(!(this.plugin.settings.pasteConvertFormat !== 'none' || this.plugin.settings.pasteMaxLongEdge > 0));
+        };
+        syncPasteQualityState();
 
         new Setting(containerEl)
             .setName(msg.settingPasteMaxEdgeName)
@@ -269,12 +290,18 @@ export class FlashViewSettingTab extends PluginSettingTab {
                         const parsed = Math.round(Number(value));
                         this.plugin.settings.pasteMaxLongEdge = Number.isFinite(parsed) && parsed > 0 ? Math.min(12000, parsed) : 0;
                         await this.plugin.saveSettings();
+                        syncPasteQualityState();
                     });
                 text.inputEl.addClass('flashview-text-input');
+                text.inputEl.addEventListener('blur', () => {
+                    const stored = String(this.plugin.settings.pasteMaxLongEdge || 0);
+                    if (text.inputEl.value !== stored) text.inputEl.value = stored;
+                });
             });
 
         new Setting(containerEl).setName(msg.settingExportHeading).setHeading();
 
+        const watermarkEnabled = this.plugin.settings.exportWatermarkEnabled;
         new Setting(containerEl)
             .setName(msg.settingWatermarkName)
             .setDesc(msg.settingWatermarkDesc)
@@ -283,9 +310,10 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 .onChange(async value => {
                     this.plugin.settings.exportWatermarkEnabled = value;
                     await this.plugin.saveSettings();
+                    this.display();
                 }));
 
-        new Setting(containerEl)
+        const watermarkTextSetting = new Setting(containerEl)
             .setName(msg.settingWatermarkTextName)
             .setDesc(msg.settingWatermarkTextDesc)
             .addText(text => {
@@ -296,6 +324,12 @@ export class FlashViewSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     });
                 text.inputEl.addClass('flashview-text-input');
+                text.inputEl.maxLength = 120;
+                text.inputEl.addEventListener('blur', () => {
+                    const stored = this.plugin.settings.exportWatermarkText;
+                    if (text.inputEl.value !== stored) text.inputEl.value = stored;
+                });
             });
+        watermarkTextSetting.setDisabled(!watermarkEnabled);
     }
 }

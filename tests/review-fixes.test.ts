@@ -1,8 +1,8 @@
 import type { App, Editor, MarkdownFileInfo } from 'obsidian';
 import { Notice, TFile } from 'obsidian';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { commitProcessedImage, normalizeBatchQuality } from '../src/features/batch-process';
-import { LinkIndexState, canTrashImage, trashUnreferencedImages } from '../src/features/image-library';
+import { commitProcessedImage, isBatchQualityApplicable, isValidBatchMaxEdge, normalizeBatchQuality } from '../src/features/batch-process';
+import { LinkIndexState, canTrashImage, thumbPathFromKey, trashUnreferencedImages } from '../src/features/image-library';
 import { ImagePasteHandler } from '../src/features/image-paste';
 import { DEFAULT_SETTINGS, type FlashViewSettings } from '../src/settings';
 
@@ -616,5 +616,35 @@ describe('image paste interception', () => {
 
     it('keeps paste renaming opt-in by default', () => {
         expect(DEFAULT_SETTINGS.pasteImageRename).toBe(false);
+    });
+});
+
+describe('thumbnail cache keys', () => {
+    it('extracts paths containing pipe characters', () => {
+        expect(thumbPathFromKey('folder|name/img.png|1700000000000|1234')).toBe('folder|name/img.png');
+        expect(thumbPathFromKey('a|b|c.png|0|0')).toBe('a|b|c.png');
+        expect(thumbPathFromKey('plain.png')).toBe('plain.png');
+    });
+});
+
+describe('batch modal helpers', () => {
+    it('validates resize longest edge bounds', () => {
+        expect(isValidBatchMaxEdge(16)).toBe(true);
+        expect(isValidBatchMaxEdge(12000)).toBe(true);
+        expect(isValidBatchMaxEdge(15)).toBe(false);
+        expect(isValidBatchMaxEdge(12001)).toBe(false);
+        expect(isValidBatchMaxEdge(1920.5)).toBe(false);
+        expect(isValidBatchMaxEdge(0)).toBe(false);
+        expect(isValidBatchMaxEdge(Number.NaN)).toBe(false);
+    });
+
+    it('shows quality only for operations with lossy output', () => {
+        expect(isBatchQualityApplicable('compress')).toBe(true);
+        expect(isBatchQualityApplicable('to-webp')).toBe(true);
+        expect(isBatchQualityApplicable('to-jpeg')).toBe(true);
+        expect(isBatchQualityApplicable('resize')).toBe(true);
+        expect(isBatchQualityApplicable('to-png')).toBe(false);
+        expect(isBatchQualityApplicable('grayscale')).toBe(false);
+        expect(isBatchQualityApplicable('invert')).toBe(false);
     });
 });

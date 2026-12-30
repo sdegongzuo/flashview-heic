@@ -24,7 +24,6 @@ const EN = {
     revealInFolder: 'Reveal in folder',
     openInDefaultApp: 'Open in default app',
     toggleFilmstrip: 'Thumbnail strip settings (T to toggle)',
-    filmstripMenuTitle: 'Thumbnail strip',
     filmstripVisibleLabel: 'Show strip',
     filmstripPositionLabel: 'Position',
     filmstripPosLeftShort: 'Left',
@@ -65,7 +64,6 @@ const EN = {
     infoShutter: 'Shutter',
     infoIso: 'ISO',
     infoTakenAt: 'Taken',
-    infoPath: 'Vault path',
     infoUnavailable: 'No photo information available',
     infoLoading: 'Reading photo info…',
     copyEmbedLink: 'Copy embed link',
@@ -205,6 +203,7 @@ const EN = {
     shortcutToolClose: 'Close overlay / lightbox',
 
     // Settings
+    settingViewerHeading: 'Viewer & lightbox',
     settingEnableAllImagesName: 'Enable lightbox for all images',
     settingEnableAllImagesDesc: 'Open JPG, PNG, WebP, GIF, SVG, and other standard images in the fullscreen viewer with previous/next gallery navigation.',
     settingLoopNavName: 'Loop gallery navigation',
@@ -230,6 +229,7 @@ const EN = {
     settingDoubleClickZoomDesc: 'Choose whether double-clicking an image zooms to 2× or to 1:1 actual device pixels.',
     settingDoubleClick2x: '2× zoom (default)',
     settingDoubleClick1to1: '1:1 actual pixels',
+    settingDisplayHeading: 'Display & color',
     settingInvertColorsName: 'Invert HEIC image colors',
     settingInvertColorsDesc: 'Invert all HEIC images. Useful for reading scanned documents in dark themes.',
     settingBgModeName: 'Background behind transparency',
@@ -242,6 +242,8 @@ const EN = {
 
     // Image library
     libraryTitle: 'Image library',
+    libraryFilterLabel: 'Filter images',
+    librarySortLabel: 'Sort images',
     cmdOpenLibrary: 'Open image library',
     cmdCleanUnused: 'Clean up unused images',
     cmdBatchImages: 'Batch process images…',
@@ -284,6 +286,7 @@ const EN = {
     batchQualityLabel: 'Quality (lossy formats)',
     batchQualityDesc: (q: number) => `Current quality: ${q}`,
     batchMaxEdgeLabel: 'Longest edge (px)',
+    batchMaxEdgeInvalid: 'Enter a longest edge between 16 and 12000 px',
     batchScopeLabel: 'Scope',
     batchScopeNote: 'Current note',
     batchScopeFolder: 'Current folder',
@@ -357,6 +360,8 @@ const EN = {
     importImagesNone: 'No external or Base64 images found in this note',
     importImagesDone: (saved: number, failed: number, missing: number) => `Saved ${saved} image(s) locally${failed > 0 ? `, ${failed} failed` : ''}${missing > 0 ? `; ${missing} reference(s) were already changed and left as-is` : ''}`,
     importImagesRunning: (count: number, hosts: string) => `Downloading ${count} image(s)${hosts ? ` from ${hosts}` : ''}…`,
+    importImagesProgress: (done: number, total: number) => `Downloading images… ${done}/${total}`,
+    importImagesBusy: 'Images are already being downloaded for this note',
     importImagesNoteChanged: 'Images were saved, but the note changed during import or could not be updated automatically. Replace the remaining links manually.',
 } as const;
 
@@ -390,7 +395,6 @@ const ZH: MessageTable = {
     revealInFolder: '在文件夹中定位',
     openInDefaultApp: '用默认应用打开',
     toggleFilmstrip: '缩略图条设置（按 T 快速开关）',
-    filmstripMenuTitle: '缩略图条',
     filmstripVisibleLabel: '显示缩略图条',
     filmstripPositionLabel: '位置',
     filmstripPosLeftShort: '左侧',
@@ -431,7 +435,6 @@ const ZH: MessageTable = {
     infoShutter: '快门',
     infoIso: 'ISO',
     infoTakenAt: '拍摄时间',
-    infoPath: '仓库路径',
     infoUnavailable: '暂无照片信息',
     infoLoading: '正在读取照片信息…',
     copyEmbedLink: '复制嵌入链接',
@@ -571,6 +574,7 @@ const ZH: MessageTable = {
     shortcutToolClose: '关闭当前弹层 / 退出灯箱',
 
     // Settings
+    settingViewerHeading: '查看器与灯箱',
     settingEnableAllImagesName: '为所有图片启用灯箱',
     settingEnableAllImagesDesc: '点击 JPG、PNG、WebP、GIF、SVG 等常见图片时同样打开全屏灯箱，并支持画廊上下张切换。',
     settingLoopNavName: '画廊循环翻页',
@@ -596,6 +600,7 @@ const ZH: MessageTable = {
     settingDoubleClickZoomDesc: '设置双击图片时是放大到 2 倍，还是直接跳到 1:1 真实物理像素。',
     settingDoubleClick2x: '放大到 2×（默认）',
     settingDoubleClick1to1: '1:1 真实像素',
+    settingDisplayHeading: '显示与色彩',
     settingInvertColorsName: '反色显示 HEIC 图片',
     settingInvertColorsDesc: '反转所有 HEIC 图片颜色，适合在暗黑模式下阅读扫描文档。',
     settingBgModeName: '透明区域背景',
@@ -608,6 +613,8 @@ const ZH: MessageTable = {
 
     // Image library
     libraryTitle: '图片库',
+    libraryFilterLabel: '筛选图片',
+    librarySortLabel: '排序图片',
     cmdOpenLibrary: '打开图片库',
     cmdCleanUnused: '清理未引用图片',
     cmdBatchImages: '批量处理图片…',
@@ -650,6 +657,7 @@ const ZH: MessageTable = {
     batchQualityLabel: '质量（有损格式）',
     batchQualityDesc: (q: number) => `当前质量：${q}`,
     batchMaxEdgeLabel: '最长边（像素）',
+    batchMaxEdgeInvalid: '请输入 16 到 12000 之间的最长边像素值',
     batchScopeLabel: '范围',
     batchScopeNote: '当前笔记',
     batchScopeFolder: '当前文件夹',
@@ -723,6 +731,8 @@ const ZH: MessageTable = {
     importImagesNone: '本笔记中没有外链或 Base64 图片',
     importImagesDone: (saved: number, failed: number, missing: number) => `已保存 ${saved} 张图片到本地${failed > 0 ? `，${failed} 张失败` : ''}${missing > 0 ? `；有 ${missing} 处引用已被改动，未替换` : ''}`,
     importImagesRunning: (count: number, hosts: string) => `正在下载 ${count} 张图片${hosts ? `（来自 ${hosts}）` : ''}…`,
+    importImagesProgress: (done: number, total: number) => `正在下载图片… ${done}/${total}`,
+    importImagesBusy: '正在为此笔记下载图片，请稍候',
     importImagesNoteChanged: '图片已保存，但导入期间笔记内容发生变化或自动更新失败，请手动替换剩余链接。',
 };
 

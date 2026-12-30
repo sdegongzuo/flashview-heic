@@ -3589,6 +3589,7 @@ body.heic-resize-active {
 /* ---- Focus visibility --------------------------------------------------- */
 
 .heic-lightbox button:focus-visible,
+.heic-file-view-image:focus-visible,
 .heic-lightbox input:focus-visible,
 .heic-lightbox select:focus-visible,
 .heic-lightbox [tabindex]:focus-visible,

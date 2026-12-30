@@ -1083,14 +1083,28 @@ class HeicFileView extends FileView {
             loading.remove();
             const img = content.createEl('img', {
                 cls: 'heic-file-view-image',
-                attr: { alt: file.basename, decoding: 'async' }
+                attr: {
+                    alt: file.basename,
+                    decoding: 'async',
+                    tabindex: '0',
+                    role: 'button',
+                    'aria-label': `${msg.menuOpenInLightbox}: ${file.name}`
+                }
             });
             img.draggable = false;
             img.src = entry.fullUrl || entry.url;
+            const openLightbox = () => this.plugin.openLightboxForFileView(file, entry);
             img.addEventListener('click', event => {
                 event.preventDefault();
                 event.stopPropagation();
-                this.plugin.openLightboxForFileView(file, entry);
+                openLightbox();
+            });
+            img.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openLightbox();
+                }
             });
         } catch (err) {
             if (this.renderToken !== token) return;
@@ -1699,6 +1713,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 if (cloneCtx) {
                     cloneCtx.drawImage(activeJob.fullCanvas, 0, 0);
                     clone.setAttribute('data-heic-painted', 'full');
+                    this.applyHeicInvert(clone);
                     return true;
                 }
                 clone.remove();
@@ -1723,6 +1738,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 const previewCtx = previewClone.getContext('2d');
                 if (previewCtx) {
                     previewCtx.drawImage(activeJob.previewCanvas, 0, 0);
+                    this.applyHeicInvert(previewClone);
                     activeJob.targets.set(embed, {
                         embed,
                         placeholder: previewClone,
@@ -2020,6 +2036,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 const cloneCtx = clone.getContext('2d');
                 if (!cloneCtx) continue;
                 cloneCtx.drawImage(sourceCanvas, 0, 0);
+                this.applyHeicInvert(clone);
                 mountEl = clone;
             }
             target.mountedCanvas = mountEl;
@@ -2056,6 +2073,7 @@ export default class FlashViewHeicPlugin extends Plugin {
                 const cloneCtx = clone.getContext('2d');
                 if (!cloneCtx) continue;
                 cloneCtx.drawImage(sourceCanvas, 0, 0);
+                this.applyHeicInvert(clone);
                 mountEl = clone;
             }
             mountEl.setAttribute('data-heic-painted', 'full');
@@ -2706,6 +2724,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         canvas.addClass('heic-canvas');
         canvas.setAttribute('aria-label', src);
         canvas.setAttribute('data-heic-painted', isPreview ? 'preview' : 'full');
+        canvas.setAttribute('data-heic-cache-key', cacheKey);
         canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
 
         this.applySize(embed, canvas);
@@ -2752,13 +2771,14 @@ export default class FlashViewHeicPlugin extends Plugin {
             canvas.setAttribute('aria-label', src);
         }
         canvas.setAttribute('data-heic-painted', isPreview ? 'preview' : 'full');
+        canvas.setAttribute('data-heic-cache-key', cacheKey);
         canvas.addClass('heic-canvas');
         canvas.width = backingWidth;
         canvas.height = backingHeight;
         canvas.setCssProps({ '--heic-aspect': `${width} / ${height}` });
 
         this.applySize(embed, canvas);
-        this.applyHeicInvert(canvas);
+        // The caller paints the canvas immediately after this returns; invert is applied then.
         if (attachImmediately) {
             setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
         }
@@ -3968,15 +3988,36 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private applyHeicInvert(el: HTMLElement): void {
         let invert = this.settings.invertColors;
+        let autoInverted = false;
         if (!invert && this.settings.autoInvertWhiteInDark && isDarkTheme(activeDocument)) {
             const img = el.instanceOf(HTMLImageElement) ? el : null;
             const canvas = el.instanceOf(HTMLCanvasElement) ? el : null;
             const width = img ? img.naturalWidth : (canvas?.width ?? 0);
             const height = img ? img.naturalHeight : (canvas?.height ?? 0);
-            if (width > 0 && height > 0 && isMostlyLightSource(el as CanvasImageSource, width, height, activeDocument)) {
-                invert = true;
+            if (width > 0 && height > 0) {
+                const rawKey = img
+                    ? (img.currentSrc || img.src || '')
+                    : (canvas?.getAttribute('data-heic-cache-key') || canvas?.getAttribute('aria-label') || '');
+                const cacheKey = rawKey ? `heic:${rawKey}` : '';
+                const cached = cacheKey ? this.autoInvertCache.get(cacheKey) : undefined;
+                let light = cached;
+                if (light === undefined) {
+                    light = isMostlyLightSource(el as CanvasImageSource, width, height, activeDocument);
+                    if (cacheKey) {
+                        if (this.autoInvertCache.size >= 256) {
+                            const oldest = this.autoInvertCache.keys().next();
+                            if (!oldest.done) this.autoInvertCache.delete(oldest.value);
+                        }
+                        this.autoInvertCache.set(cacheKey, light);
+                    }
+                }
+                if (light) {
+                    invert = true;
+                    autoInverted = true;
+                }
             }
         }
+        if (autoInverted) this.autoInvertMayHaveApplied = true;
         setInvert(el, invert);
     }
 
@@ -4824,6 +4865,24 @@ export default class FlashViewHeicPlugin extends Plugin {
             new Notice(msg.importImagesNone);
             return;
         }
-        await importNoteImages(this.app, note, message => new Notice(message, 4000));
+        const progress: { notice: Notice | null } = { notice: null };
+        try {
+            await importNoteImages(this.app, note, (message, options) => {
+                if (options?.progress) {
+                    if (progress.notice) {
+                        progress.notice.setMessage(message);
+                    } else {
+                        progress.notice = new Notice(message, 0);
+                    }
+                    return;
+                }
+                progress.notice?.hide();
+                progress.notice = null;
+                new Notice(message, 4000);
+            });
+        } finally {
+            progress.notice?.hide();
+            progress.notice = null;
+        }
     }
 }

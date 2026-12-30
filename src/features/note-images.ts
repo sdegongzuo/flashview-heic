@@ -16,6 +16,8 @@ const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_COUNT = 100;
 const MAX_TOTAL_IMPORT_BYTES = 200 * 1024 * 1024;
 
+const inFlightNotes = new Set<string>();
+
 export interface ImportNoteImagesResult {
     saved: number;
     failed: number;
@@ -43,15 +45,37 @@ function describeHosts(targets: string[]): string {
  * local embeds. Runs only on explicit user action. Bounded by image count and
  * total byte budget; actual image bytes are validated before saving.
  */
+export interface ImportNotifyOptions {
+    /** Long-running progress notice that should be updated in place rather than re-posted. */
+    progress?: boolean;
+}
+
 export async function importNoteImages(
     app: App,
     note: TFile,
-    notify: (message: string) => void
+    notify: (message: string, options?: ImportNotifyOptions) => void
 ): Promise<ImportNoteImagesResult> {
-    const msg = getMessages();
     if (note.extension.toLowerCase() !== 'md') {
         return { saved: 0, failed: 0, total: 0 };
     }
+    if (inFlightNotes.has(note.path)) {
+        notify(getMessages().importImagesBusy);
+        return { saved: 0, failed: 0, total: 0 };
+    }
+    inFlightNotes.add(note.path);
+    try {
+        return await importNoteImagesInner(app, note, notify);
+    } finally {
+        inFlightNotes.delete(note.path);
+    }
+}
+
+async function importNoteImagesInner(
+    app: App,
+    note: TFile,
+    notify: (message: string, options?: ImportNotifyOptions) => void
+): Promise<ImportNoteImagesResult> {
+    const msg = getMessages();
     const content = await app.vault.read(note);
     const { targets } = collectExternalImageTargets(content);
     if (targets.length === 0) {
@@ -60,7 +84,7 @@ export async function importNoteImages(
     }
 
     const work = targets.slice(0, MAX_REMOTE_IMAGE_COUNT);
-    notify(msg.importImagesRunning(work.length, describeHosts(work)));
+    notify(msg.importImagesRunning(work.length, describeHosts(work)), { progress: true });
     const replacements = new Map<string, ImageLinkReplacement>();
     const now = new Date();
     let saved = 0;
@@ -130,6 +154,8 @@ export async function importNoteImages(
             saved++;
         } catch {
             failed++;
+        } finally {
+            notify(msg.importImagesProgress(i + 1, work.length), { progress: true });
         }
     }
 

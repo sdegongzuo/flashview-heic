@@ -262,7 +262,10 @@ export class AnnotateOverlay {
     }
 
     private buildDom(): void {
-        const overlay = this.root.createDiv({ cls: 'heic-annotate-overlay' });
+        const overlay = this.root.createDiv({
+            cls: 'heic-annotate-overlay',
+            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': this.labels.title }
+        });
         this.overlayEl = overlay;
 
         const stopProp = (e: Event) => e.stopPropagation();

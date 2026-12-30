@@ -146,6 +146,7 @@ export class ImageLightbox {
     private loaderEl!: HTMLElement;
     private loaderTextEl!: HTMLElement;
     private toastEl!: HTMLElement;
+    private previousFocus: HTMLElement | null = null;
     private prevBtn: HTMLButtonElement | null = null;
     private nextBtn: HTMLButtonElement | null = null;
     private nameEl!: HTMLElement;
@@ -596,7 +597,10 @@ export class ImageLightbox {
         this.loaderEl.createDiv({ cls: 'heic-lightbox-spinner-ring' });
         this.loaderTextEl = this.loaderEl.createDiv({ cls: 'heic-lightbox-loader-text', text: msg.decodingHeic });
 
-        this.toastEl = this.root.createDiv({ cls: 'heic-lightbox-toast' });
+        this.toastEl = this.root.createDiv({
+            cls: 'heic-lightbox-toast',
+            attr: { role: 'status', 'aria-live': 'polite' }
+        });
 
         this.livePhoto = new LivePhotoController(this.stageEl, {
             liveBadge: msg.liveBadge,
@@ -617,6 +621,7 @@ export class ImageLightbox {
             () => this.advanceSlideshow(),
             playing => {
                 this.slideshowBtn?.toggleClass('is-active', playing);
+                this.slideshowBtn?.setAttribute('aria-pressed', String(playing));
             },
             {
                 playing: msg.slideshowPlaying,
@@ -654,6 +659,8 @@ export class ImageLightbox {
     }
 
     open() {
+        const active = activeDocument.activeElement as HTMLElement | null;
+        this.previousFocus = active && active !== activeDocument.body && typeof active.focus === 'function' ? active : null;
         activeDocument.body.addClass('heic-lightbox-open');
         activeWindow.addEventListener('keydown', this.onKeyDown, { capture: true });
         activeWindow.addEventListener('resize', this.onResize);
@@ -805,6 +812,15 @@ export class ImageLightbox {
             }
         }
         this.host.onClosed?.();
+        const previous = this.previousFocus;
+        this.previousFocus = null;
+        if (previous?.isConnected) {
+            try {
+                previous.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus errors if the previous element is gone.
+            }
+        }
     }
 
     /* ---- Navigation & Item Loading ---------------------------------------- */
@@ -1189,6 +1205,8 @@ export class ImageLightbox {
 
     private syncFilmstripButtonState() {
         this.filmstripBtn?.toggleClass('is-active', this.filmstripVisible || this.filmstripMenuOpen);
+        this.filmstripBtn?.setAttribute('aria-pressed', String(this.filmstripVisible));
+        this.filmstripBtn?.setAttribute('aria-expanded', String(this.filmstripMenuOpen));
     }
 
     private clearHoverHideTimers() {
@@ -2182,6 +2200,7 @@ export class ImageLightbox {
         }
         this.infoOpen = open;
         this.infoBtn?.toggleClass('is-active', open);
+        this.infoBtn?.setAttribute('aria-expanded', String(open));
         this.infoPanelEl?.toggleClass('is-hidden', !open);
         this.applyChromeState();
         if (open) {
@@ -2472,6 +2491,7 @@ export class ImageLightbox {
         this.exportOpen = open;
         this.exportMenuEl?.toggleClass('is-hidden', !open);
         this.exportBtn?.toggleClass('is-active', open);
+        this.exportBtn?.setAttribute('aria-expanded', String(open));
         this.applyChromeState();
         if (open) {
             // Anchor the popover under the export button (works for split/center/mobile layouts).
@@ -2514,6 +2534,7 @@ export class ImageLightbox {
         this.exportOpen = false;
         this.exportMenuEl?.addClass('is-hidden');
         this.exportBtn?.removeClass('is-active');
+        this.exportBtn?.setAttribute('aria-expanded', 'false');
         this.applyChromeState();
     }
 
@@ -3043,6 +3064,7 @@ export class ImageLightbox {
         this.trashConfirmOpen = true;
         this.trashMenuEl?.removeClass('is-hidden');
         this.trashBtn?.addClass('is-active');
+        this.trashBtn?.setAttribute('aria-expanded', 'true');
         this.applyChromeState();
         this.positionTrashConfirm();
     }
@@ -3071,6 +3093,7 @@ export class ImageLightbox {
         this.trashConfirmOpen = false;
         this.trashMenuEl?.addClass('is-hidden');
         this.trashBtn?.removeClass('is-active');
+        this.trashBtn?.setAttribute('aria-expanded', 'false');
         this.applyChromeState();
     }
 
@@ -3179,6 +3202,7 @@ export class ImageLightbox {
         }
         this.scopeMenuOpen = open;
         this.scopeMenuEl?.toggleClass('is-hidden', !open);
+        this.counterBtn?.setAttribute('aria-expanded', String(open));
         this.syncScopeMenuState();
         this.applyChromeState();
         if (open) {
@@ -3190,6 +3214,7 @@ export class ImageLightbox {
         if (!this.scopeMenuOpen) return;
         this.scopeMenuOpen = false;
         this.scopeMenuEl?.addClass('is-hidden');
+        this.counterBtn?.setAttribute('aria-expanded', 'false');
         this.applyChromeState();
     }
 
@@ -3490,6 +3515,7 @@ export class ImageLightbox {
             });
         }
         this.shortcutsOverlay.toggle();
+        this.shortcutsBtn?.setAttribute('aria-expanded', String(this.shortcutsOverlay.isOpen()));
     }
 
     /* ---- Compact Toolbar Overflow Menu (⋯) -------------------------------- */
@@ -3618,6 +3644,7 @@ export class ImageLightbox {
         this.moreMenuOpen = open;
         this.moreMenuEl?.toggleClass('is-hidden', !open);
         this.moreBtn?.toggleClass('is-active', open);
+        this.moreBtn?.setAttribute('aria-expanded', String(open));
         this.applyChromeState();
         if (open) {
             this.positionMoreMenu();
@@ -3629,6 +3656,7 @@ export class ImageLightbox {
         this.moreMenuOpen = false;
         this.moreMenuEl?.addClass('is-hidden');
         this.moreBtn?.removeClass('is-active');
+        this.moreBtn?.setAttribute('aria-expanded', 'false');
         this.applyChromeState();
     }
 
