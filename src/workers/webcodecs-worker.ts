@@ -107,46 +107,51 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
             maxDimension
         );
 
-        const canvas = new OffscreenCanvas(targetW, targetH);
-        let ctx: Canvas2DContextLike | null = null;
-        if (parsed.colorSpace === 'display-p3') {
-            try {
-                ctx = (canvas as unknown as {
-                    getContext(id: '2d', opts?: { colorSpace?: string }): Canvas2DContextLike | null;
-                }).getContext('2d', { colorSpace: 'display-p3' });
-            } catch {
-                ctx = null;
+        let fallbackCanvas: OffscreenCanvas | null = null;
+        const getFallbackCtx = (): Canvas2DContextLike | null => {
+            if (!fallbackCanvas) fallbackCanvas = new OffscreenCanvas(targetW, targetH);
+            let ctx: Canvas2DContextLike | null = null;
+            if (parsed.colorSpace === 'display-p3') {
+                try {
+                    ctx = (fallbackCanvas as unknown as {
+                        getContext(id: '2d', opts?: { colorSpace?: string }): Canvas2DContextLike | null;
+                    }).getContext('2d', { colorSpace: 'display-p3' });
+                } catch {
+                    ctx = null;
+                }
             }
-        }
-        if (!ctx) {
-            ctx = canvas.getContext('2d');
-        }
-        if (!ctx) {
-            ctxSelf.postMessage({ id, ok: false, workerUnsupported: true });
-            return;
-        }
+            if (!ctx) {
+                ctx = fallbackCanvas.getContext('2d');
+            }
+            return ctx;
+        };
 
-        const ok = await decoder.decodeToCanvas(
+        const result = await decoder.decodeToImageBitmap(
             buffer,
             parsed,
-            ctx,
             targetW,
             targetH,
+            getFallbackCtx,
             () => cancelledIds.has(id)
         );
 
         if (cancelledIds.has(id)) {
+            if (result && result !== 'fallback') {
+                try { result.close(); } catch { /* ignore */ }
+            }
             cancelledIds.delete(id);
             ctxSelf.postMessage({ id, ok: false, cancelled: true });
             return;
         }
 
-        if (!ok) {
+        if (!result) {
             ctxSelf.postMessage({ id, ok: false, unsupported: true });
             return;
         }
 
-        const bitmap = canvas.transferToImageBitmap();
+        const bitmap = result === 'fallback'
+            ? fallbackCanvas!.transferToImageBitmap()
+            : result;
         ctxSelf.postMessage(
             { id, ok: true, bitmap, width: targetW, height: targetH, downscaled, colorSpace: parsed.colorSpace },
             [bitmap]

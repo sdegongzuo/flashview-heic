@@ -1354,7 +1354,7 @@ function getWebCodecsCtors(): {
     VideoDecoder: WebCodecsVideoDecoderCtor;
     EncodedVideoChunk: WebCodecsEncodedVideoChunkCtor;
 } | null {
-    const g = window as unknown as {
+    const g = globalThis as unknown as {
         VideoDecoder?: WebCodecsVideoDecoderCtor;
         EncodedVideoChunk?: WebCodecsEncodedVideoChunkCtor;
     };
@@ -1811,6 +1811,46 @@ void main() {
         return this.gl.getError() !== this.gl.NO_ERROR;
     }
 
+    presentToImageBitmap(
+        target: WebGLTileTarget,
+        colorSpace: HeicColorSpace
+    ): ImageBitmap | null {
+        const gl = this.gl;
+        if (
+            !gl ||
+            !this.canvas ||
+            !this.program ||
+            !this.vbo ||
+            this.broken ||
+            gl.isContextLost()
+        ) {
+            return null;
+        }
+        const offscreen = this.canvas as unknown as { transferToImageBitmap?: () => ImageBitmap };
+        if (typeof offscreen.transferToImageBitmap !== 'function') return null;
+
+        if (this.canvas.width !== target.width || this.canvas.height !== target.height) {
+            this.canvas.width = target.width;
+            this.canvas.height = target.height;
+        }
+        this.applyColorSpace(gl, colorSpace);
+        gl.useProgram(this.program);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, target.width, target.height);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, target.tex);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.fullQuadData);
+        if (this.uUvMaxLoc) gl.uniform2f(this.uUvMaxLoc, 1, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.flush();
+        try {
+            return offscreen.transferToImageBitmap();
+        } catch {
+            return null;
+        }
+    }
+
     presentToCanvas2D(
         target: WebGLTileTarget,
         ctx: Canvas2DContextLike,
@@ -2085,16 +2125,16 @@ export class WebCodecsHeicDecoder {
                 data: tileData
             }));
 
-            let thmbTimer: number | undefined;
+            let thmbTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        thmbTimer = window.setTimeout(() => reject(new Error('thmb flush timeout')), 4000);
+                        thmbTimer = globalThis.setTimeout(() => reject(new Error('thmb flush timeout')), 4000);
                     })
                 ]);
             } finally {
-                if (thmbTimer !== undefined) window.clearTimeout(thmbTimer);
+                if (thmbTimer !== undefined) globalThis.clearTimeout(thmbTimer);
             }
             if (pendingThumbFrame) {
                 try {
@@ -2143,6 +2183,102 @@ export class WebCodecsHeicDecoder {
         isCancelled: () => boolean,
         onFirstFrame?: () => void
     ): Promise<boolean> {
+        const res = await this.decodeInternal(
+            buffer,
+            parsed,
+            ctx,
+            targetW,
+            targetH,
+            isCancelled,
+            onFirstFrame
+        );
+        return res;
+    }
+
+    /**
+     * Worker-friendly entry point: when WebGL2 succeeds on an OffscreenCanvas, transfers the
+     * GPU backing store directly as an ImageBitmap without an intermediate 2D OffscreenCanvas
+     * copy or 1x1 getImageData stall. Falls back to drawing onto `getFallbackCtx()` otherwise.
+     */
+    async decodeToImageBitmap(
+        buffer: ArrayBuffer,
+        parsed: ParsedHeicWebCodecs,
+        targetW: number,
+        targetH: number,
+        getFallbackCtx: () => Canvas2DContextLike | null,
+        isCancelled: () => boolean
+    ): Promise<ImageBitmap | 'fallback' | null> {
+        const ctors = getWebCodecsCtors();
+        if (!ctors) return null;
+        const supportedCodec = await this.resolveSupportedCodec(parsed);
+        if (!supportedCodec || isCancelled()) return null;
+
+        await this.acquire();
+        if (isCancelled()) {
+            this.release();
+            return null;
+        }
+
+        try {
+            if (parsed.hdrTransfer === 'none' && !this.copyToBroken) {
+                const glTarget = this.glCompositor.createTarget(targetW, targetH);
+                if (glTarget) {
+                    try {
+                        let outBitmap: ImageBitmap | null = null;
+                        const glOk = await this.decodeWithWebGL2(
+                            ctors,
+                            supportedCodec,
+                            buffer,
+                            parsed,
+                            glTarget,
+                            targetW,
+                            targetH,
+                            isCancelled,
+                            undefined,
+                            () => {
+                                outBitmap = this.glCompositor.presentToImageBitmap(glTarget, parsed.colorSpace);
+                                return outBitmap !== null;
+                            }
+                        );
+                        if (glOk && outBitmap) {
+                            return outBitmap;
+                        }
+                        if (isCancelled()) {
+                            return null;
+                        }
+                    } finally {
+                        this.glCompositor.destroyTarget(glTarget);
+                    }
+                }
+            }
+
+            const ctx = getFallbackCtx();
+            if (!ctx) return null;
+            const ok = await this.decodeWithBitmapFallback(
+                ctors,
+                supportedCodec,
+                buffer,
+                parsed,
+                ctx,
+                targetW,
+                targetH,
+                isCancelled
+            );
+            return ok ? 'fallback' : null;
+        } finally {
+            this.release();
+        }
+    }
+
+    private async decodeInternal(
+        buffer: ArrayBuffer,
+        parsed: ParsedHeicWebCodecs,
+        ctx: Canvas2DContextLike,
+        targetW: number,
+        targetH: number,
+        isCancelled: () => boolean,
+        onFirstFrame?: () => void
+    ): Promise<boolean> {
         const ctors = getWebCodecsCtors();
         if (!ctors) return false;
         const supportedCodec = await this.resolveSupportedCodec(parsed);
@@ -2167,11 +2303,11 @@ export class WebCodecsHeicDecoder {
                             buffer,
                             parsed,
                             glTarget,
-                            ctx,
                             targetW,
                             targetH,
                             isCancelled,
-                            onFirstFrame
+                            onFirstFrame,
+                            () => this.glCompositor.presentToCanvas2D(glTarget, ctx, parsed.colorSpace)
                         );
                         if (glOk || isCancelled()) {
                             return glOk;
@@ -2205,11 +2341,11 @@ export class WebCodecsHeicDecoder {
         buffer: ArrayBuffer,
         parsed: ParsedHeicWebCodecs,
         glTarget: WebGLTileTarget,
-        ctx: Canvas2DContextLike,
         targetW: number,
         targetH: number,
         isCancelled: () => boolean,
-        onFirstFrame?: () => void
+        onFirstFrame: (() => void) | undefined,
+        present: () => boolean
     ): Promise<boolean> {
         const bytes = new Uint8Array(buffer);
         const swap = parsed.rotationCCW === 90 || parsed.rotationCCW === 270;
@@ -2386,14 +2522,14 @@ export class WebCodecsHeicDecoder {
                         const finish = () => {
                             if (done) return;
                             done = true;
-                            window.clearTimeout(timer);
+                            globalThis.clearTimeout(timer);
                             if (decoder) decoder.ondequeue = null;
                             if (copyWake === finish) copyWake = null;
                             resolve();
                         };
                         if (decoder) decoder.ondequeue = finish;
                         copyWake = finish;
-                        const timer = window.setTimeout(finish, 8);
+                        const timer = globalThis.setTimeout(finish, 8);
                     });
                 }
 
@@ -2405,16 +2541,16 @@ export class WebCodecsHeicDecoder {
                 }));
             }
 
-            let flushTimer: number | undefined;
+            let flushTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        flushTimer = window.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
+                        flushTimer = globalThis.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
                     })
                 ]);
             } finally {
-                if (flushTimer !== undefined) window.clearTimeout(flushTimer);
+                if (flushTimer !== undefined) globalThis.clearTimeout(flushTimer);
             }
 
             if (copyTasks.length > 0) {
@@ -2425,7 +2561,7 @@ export class WebCodecsHeicDecoder {
             if (glFailed || isCancelled() || decodedFrames !== parsed.tiles.length) return false;
             if (this.glCompositor.hasError()) return false;
 
-            return this.glCompositor.presentToCanvas2D(glTarget, ctx, parsed.colorSpace);
+            return present();
         } finally {
             if (copyTasks.length > 0) {
                 try {
@@ -2646,12 +2782,12 @@ export class WebCodecsHeicDecoder {
                         const finish = () => {
                             if (done) return;
                             done = true;
-                            window.clearTimeout(timer);
+                            globalThis.clearTimeout(timer);
                             if (bitmapWake === finish) bitmapWake = null;
                             resolve();
                         };
                         bitmapWake = finish;
-                        const timer = window.setTimeout(finish, 12);
+                        const timer = globalThis.setTimeout(finish, 12);
                     });
                 }
 
@@ -2669,16 +2805,16 @@ export class WebCodecsHeicDecoder {
                 }
             }
 
-            let flushTimer: number | undefined;
+            let flushTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
             try {
                 await Promise.race([
                     decoder.flush(),
                     new Promise<never>((_, reject) => {
-                        flushTimer = window.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
+                        flushTimer = globalThis.setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000);
                     })
                 ]);
             } finally {
-                if (flushTimer !== undefined) window.clearTimeout(flushTimer);
+                if (flushTimer !== undefined) globalThis.clearTimeout(flushTimer);
             }
             if (pendingBitmaps.length > 0) {
                 await Promise.all(pendingBitmaps);
