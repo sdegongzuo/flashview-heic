@@ -1,7 +1,7 @@
 {
   "id": "flashview-heic",
   "name": "FlashView HEIC",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "minAppVersion": "1.7.2",
   "description": "Fast hardware-accelerated HEIC/HEIF & image viewer (desktop & mobile) with instant preview, HDR/P3 color, zero disk cache, and fullscreen lightbox.",
   "author": "sdegongzuo",

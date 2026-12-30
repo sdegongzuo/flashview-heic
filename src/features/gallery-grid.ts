@@ -216,6 +216,7 @@ export class GalleryGridOverlay {
         const token = this.openToken;
         const pendingTiles = new Map<Element, { item: GalleryGridItem; imgBox: HTMLElement }>();
         const tileData = new Map<Element, { item: GalleryGridItem; imgBox: HTMLElement }>();
+        const unloadedTiles = new WeakSet<Element>();
 
         if (typeof IntersectionObserver !== 'undefined') {
             this.observer = new IntersectionObserver(
@@ -242,12 +243,13 @@ export class GalleryGridOverlay {
                         const data = tileData.get(entry.target);
                         if (!data) continue;
                         if (entry.isIntersecting) {
-                            if (!data.imgBox.querySelector('img')) {
+                            if (unloadedTiles.has(entry.target) && !data.imgBox.querySelector('img')) {
                                 const known = this.resolvedUrls.get(data.item.id);
                                 if (known) this.mountImage(data.imgBox, known, data.item.name, data.item);
                                 else this.enqueueThumb(data.item, data.imgBox, token);
                             }
                         } else {
+                            if (data.imgBox.querySelector('img')) unloadedTiles.add(entry.target);
                             farBoxes.add(data.imgBox);
                             data.imgBox.querySelectorAll('img').forEach(img => {
                                 img.removeAttribute('src');
@@ -391,11 +393,16 @@ export class GalleryGridOverlay {
         img.draggable = false;
         if (item && src.startsWith('blob:')) {
             img.addEventListener('error', () => {
+                img.removeAttribute('src');
+                img.remove();
                 if (this.resolvedUrls.get(item.id) === src) {
                     this.resolvedUrls.delete(item.id);
-                    if (imgBox.isConnected) {
-                        this.enqueueThumb(item, imgBox, this.openToken);
-                    }
+                }
+                if (imgBox.isConnected && !imgBox.firstElementChild) {
+                    imgBox.createSpan({ cls: 'heic-grid-placeholder', text: 'HEIC' });
+                }
+                if (imgBox.isConnected) {
+                    this.enqueueThumb(item, imgBox, this.openToken);
                 }
             }, { once: true });
         }

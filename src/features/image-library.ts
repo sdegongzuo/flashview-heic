@@ -544,6 +544,7 @@ export class ImageLibraryView extends ItemView {
         const token = this.renderToken;
         const pending = new Map<Element, { file: TFile; imgBox: HTMLElement }>();
         const boxFiles = new Map<HTMLElement, TFile>();
+        const unloadedBoxes = new WeakSet<HTMLElement>();
         const root = this.bodyEl;
 
         if (typeof IntersectionObserver !== 'undefined') {
@@ -570,12 +571,13 @@ export class ImageLibraryView extends ItemView {
                     const file = boxFiles.get(box);
                     if (!file) continue;
                     if (entry.isIntersecting) {
-                        if (!box.querySelector('img')) {
+                        if (unloadedBoxes.has(box) && !box.querySelector('img')) {
                             const cached = this.getCachedThumb(file);
                             if (cached) this.mountThumb(box, cached, file.name, file);
                             else this.enqueueThumb(file, box, token);
                         }
                     } else {
+                        if (box.querySelector('img')) unloadedBoxes.add(box);
                         farBoxes.add(box);
                         box.querySelectorAll('img').forEach(img => {
                             img.removeAttribute('src');
@@ -727,11 +729,16 @@ export class ImageLibraryView extends ItemView {
         if (file && src.startsWith('blob:')) {
             const key = this.thumbKey(file);
             img.addEventListener('error', () => {
+                img.removeAttribute('src');
+                img.remove();
                 if (this.thumbCache.get(key) === src) {
                     this.thumbCache.delete(key);
-                    if (box.isConnected) {
-                        this.enqueueThumb(file, box, this.renderToken);
-                    }
+                }
+                if (box.isConnected && !box.firstElementChild) {
+                    box.createSpan({ cls: 'flashview-library-thumb-placeholder', text: file.extension.toUpperCase() });
+                }
+                if (box.isConnected) {
+                    this.enqueueThumb(file, box, this.renderToken);
                 }
             }, { once: true });
         }

@@ -3863,15 +3863,24 @@ export default class FlashViewHeicPlugin extends Plugin {
         const commit = (ok: boolean) => {
             if (settled) return;
             settled = true;
-            if (this.pendingImageSwaps.get(embed) !== token || !embed.isConnected) return;
+            if (this.pendingImageSwaps.get(embed) !== token || !embed.isConnected) {
+                if (replaceEl && replaceEl.tagName === 'CANVAS' && !replaceEl.isConnected) {
+                    resetCanvasSize(replaceEl as HTMLCanvasElement);
+                }
+                return;
+            }
 
             if (!ok) {
                 const msg = activeDocument.createElement('div');
                 msg.className = 'heic-own heic-placeholder heic-error';
                 msg.textContent = `Couldn't display ${src}.`;
                 stylePlaceholder(msg, true);
-                if (replaceEl && replaceEl.isConnected) replaceEl.replaceWith(msg);
-                else embed.appendChild(msg);
+                if (replaceEl && replaceEl.isConnected) {
+                    replaceEl.replaceWith(msg);
+                    if (replaceEl.tagName === 'CANVAS') resetCanvasSize(replaceEl as HTMLCanvasElement);
+                } else {
+                    embed.appendChild(msg);
+                }
                 return;
             }
 
@@ -4609,18 +4618,18 @@ export default class FlashViewHeicPlugin extends Plugin {
                 const head = new Uint8Array(await blob.slice(0, 262144).arrayBuffer());
                 const dims = parseImageDimensions(head);
                 if (dims) {
-                    const ratio = Math.min(1, targetEdge / Math.max(dims.width, dims.height));
-                    const tw = Math.max(1, Math.round(dims.width * ratio));
-                    const th = Math.max(1, Math.round(dims.height * ratio));
                     let bmp: ImageBitmap | null = null;
                     let canvas: HTMLCanvasElement | null = null;
                     try {
+                        // Constrain a single edge so createImageBitmap preserves aspect ratio after EXIF rotation.
                         bmp = await createImageBitmap(blob, {
-                            resizeWidth: tw,
-                            resizeHeight: th,
+                            resizeWidth: targetEdge,
                             resizeQuality: 'medium'
                         });
                         if (this.unloaded) return null;
+                        const ratio = Math.min(1, targetEdge / Math.max(bmp.width, bmp.height));
+                        const tw = Math.max(1, Math.round(bmp.width * ratio));
+                        const th = Math.max(1, Math.round(bmp.height * ratio));
                         canvas = activeDocument.createElement('canvas');
                         canvas.width = tw;
                         canvas.height = th;
