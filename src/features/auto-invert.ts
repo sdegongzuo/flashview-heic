@@ -36,23 +36,32 @@ export function isMostlyLightPixels(data: ArrayLike<number>): boolean {
  * Samples an already-loaded image/canvas onto a tiny canvas and classifies it.
  * Cross-origin images that taint the canvas are reported as "not light".
  */
+export type AutoInvertCacheMode = 'preview' | 'full' | 'image';
+
+/** Cache key separating preview samples from full-resolution samples of the same source. */
+export function autoInvertCacheKey(rawKey: string, mode: AutoInvertCacheMode): string {
+    const trimmed = rawKey.trim();
+    return trimmed ? `heic:${mode}:${trimmed}` : '';
+}
+
+/** Returns null when the source could not be sampled (tainted canvas, decode failure, ...). */
 export function isMostlyLightSource(
     source: CanvasImageSource,
     width: number,
     height: number,
     doc: Document
-): boolean {
+): boolean | null {
     try {
-        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
         const canvas = doc.createElement('canvas');
         canvas.width = AUTO_INVERT_SAMPLE_SIZE;
         canvas.height = AUTO_INVERT_SAMPLE_SIZE;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return false;
+        if (!ctx) return null;
         ctx.drawImage(source, 0, 0, AUTO_INVERT_SAMPLE_SIZE, AUTO_INVERT_SAMPLE_SIZE);
         return isMostlyLightPixels(ctx.getImageData(0, 0, AUTO_INVERT_SAMPLE_SIZE, AUTO_INVERT_SAMPLE_SIZE).data);
     } catch {
-        return false;
+        return null;
     }
 }
 

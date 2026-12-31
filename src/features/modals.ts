@@ -101,6 +101,8 @@ class TextPromptModal extends Modal {
         const confirm = row.createEl('button', { text: this.options.confirmText, cls: 'mod-cta', attr: { type: 'button' } });
         confirm.addEventListener('click', () => this.finish(input.value));
         input.addEventListener('keydown', event => {
+            const legacyKeyCode = (event as unknown as { keyCode?: number }).keyCode;
+            if (event.isComposing || legacyKeyCode === 229) return;
             event.stopPropagation();
             if (event.key === 'Enter') {
                 event.preventDefault();

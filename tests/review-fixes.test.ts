@@ -1,7 +1,8 @@
 import type { App, Editor, MarkdownFileInfo } from 'obsidian';
 import { Notice, TFile } from 'obsidian';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { commitProcessedImage, isBatchQualityApplicable, isValidBatchMaxEdge, normalizeBatchQuality } from '../src/features/batch-process';
+import { autoInvertCacheKey } from '../src/features/auto-invert';
+import { commitProcessedImage, isBatchQualityApplicable, isValidBatchMaxEdge, normalizeBatchQuality, parseBatchMaxEdgeInput } from '../src/features/batch-process';
 import { LinkIndexState, canTrashImage, thumbPathFromKey, trashUnreferencedImages } from '../src/features/image-library';
 import { ImagePasteHandler } from '../src/features/image-paste';
 import { DEFAULT_SETTINGS, type FlashViewSettings } from '../src/settings';
@@ -638,13 +639,30 @@ describe('batch modal helpers', () => {
         expect(isValidBatchMaxEdge(Number.NaN)).toBe(false);
     });
 
-    it('shows quality only for operations with lossy output', () => {
+    it('shows quality for every operation that can re-encode JPG/WebP', () => {
         expect(isBatchQualityApplicable('compress')).toBe(true);
         expect(isBatchQualityApplicable('to-webp')).toBe(true);
         expect(isBatchQualityApplicable('to-jpeg')).toBe(true);
         expect(isBatchQualityApplicable('resize')).toBe(true);
+        expect(isBatchQualityApplicable('grayscale')).toBe(true);
+        expect(isBatchQualityApplicable('invert')).toBe(true);
         expect(isBatchQualityApplicable('to-png')).toBe(false);
-        expect(isBatchQualityApplicable('grayscale')).toBe(false);
-        expect(isBatchQualityApplicable('invert')).toBe(false);
+    });
+
+    it('keeps fractional resize inputs intact so validation rejects them', () => {
+        expect(parseBatchMaxEdgeInput('15.6')).toBe(15.6);
+        expect(isValidBatchMaxEdge(parseBatchMaxEdgeInput('15.6'))).toBe(false);
+        expect(parseBatchMaxEdgeInput('16')).toBe(16);
+        expect(isValidBatchMaxEdge(parseBatchMaxEdgeInput('16'))).toBe(true);
+        expect(parseBatchMaxEdgeInput('')).toBe(0);
+        expect(parseBatchMaxEdgeInput('abc')).toBe(0);
+    });
+});
+
+describe('auto-invert cache keys', () => {
+    it('separates preview, full, and plain image samples', () => {
+        expect(autoInvertCacheKey('a|b.png|1|2', 'preview')).not.toBe(autoInvertCacheKey('a|b.png|1|2', 'full'));
+        expect(autoInvertCacheKey('a|b.png|1|2', 'full')).not.toBe(autoInvertCacheKey('a|b.png|1|2', 'image'));
+        expect(autoInvertCacheKey('  ', 'full')).toBe('');
     });
 });

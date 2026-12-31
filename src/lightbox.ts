@@ -178,6 +178,8 @@ export class ImageLightbox {
     private moreMenuEl: HTMLElement | null = null;
     private trashMenuEl: HTMLElement | null = null;
     private trashRemoveEmbedsInput: HTMLInputElement | null = null;
+    private trashCancelBtn: HTMLButtonElement | null = null;
+    private trashConfirmBtn: HTMLButtonElement | null = null;
     private filmstripMenuEl: HTMLElement | null = null;
     private filmstripToggleBtn: HTMLButtonElement | null = null;
     private filmstripPosBtns = new Map<FilmstripPosition, HTMLButtonElement>();
@@ -286,14 +288,12 @@ export class ImageLightbox {
             return;
         }
         if (this.trashConfirmOpen) {
+            // Only Escape is handled globally. Enter/Space are left to the focused
+            // button so tabbing to Cancel and pressing Enter cannot trigger deletion.
             if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
                 this.closeTrashConfirm();
-            } else if (event.key === 'Enter') {
-                event.preventDefault();
-                event.stopPropagation();
-                void this.confirmTrashCurrentImage();
             }
             return;
         }
@@ -733,8 +733,12 @@ export class ImageLightbox {
         }
     }
 
-    close() {
+    close(force = false) {
         if (this.closed) return;
+        if (!force && this.annotateOverlay?.isOpen()) {
+            // Route interactive closes through the annotate overlay's discard guard.
+            if (!this.annotateOverlay.requestClose()) return;
+        }
         this.closed = true;
         if (this.toastTimer !== null) {
             window.clearTimeout(this.toastTimer);
@@ -1131,7 +1135,7 @@ export class ImageLightbox {
         if (settings.autoInvertWhiteInDark && isDarkTheme(activeDocument)) {
             const w = this.imgEl.naturalWidth;
             const h = this.imgEl.naturalHeight;
-            if (isMostlyLightSource(this.imgEl, w, h, activeDocument)) {
+            if (isMostlyLightSource(this.imgEl, w, h, activeDocument) === true) {
                 next = true;
             }
         }
@@ -2940,6 +2944,8 @@ export class ImageLightbox {
         });
 
         input.addEventListener('keydown', event => {
+            const legacyKeyCode = (event as unknown as { keyCode?: number }).keyCode;
+            if (event.isComposing || legacyKeyCode === 229) return;
             event.stopPropagation();
             if (event.key === 'Enter') {
                 event.preventDefault();
@@ -3050,6 +3056,8 @@ export class ImageLightbox {
             void this.confirmTrashCurrentImage();
         });
 
+        this.trashCancelBtn = cancelBtn;
+        this.trashConfirmBtn = confirmBtn;
         this.trashMenuEl = menu;
     }
 
@@ -3067,6 +3075,12 @@ export class ImageLightbox {
         this.trashBtn?.setAttribute('aria-expanded', 'true');
         this.applyChromeState();
         this.positionTrashConfirm();
+        // Default focus to the safe (cancel) action for destructive confirmation.
+        try {
+            this.trashCancelBtn?.focus({ preventScroll: true });
+        } catch {
+            // Ignore focus errors while the menu is being positioned.
+        }
     }
 
     private positionTrashConfirm() {
@@ -3095,6 +3109,13 @@ export class ImageLightbox {
         this.trashBtn?.removeClass('is-active');
         this.trashBtn?.setAttribute('aria-expanded', 'false');
         this.applyChromeState();
+        if (!this.closed) {
+            try {
+                this.trashBtn?.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus errors if the trigger is gone.
+            }
+        }
     }
 
     private async confirmTrashCurrentImage() {

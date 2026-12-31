@@ -28,7 +28,7 @@ import {
     renameVaultImage,
     trashVaultImage
 } from './features/vault-actions';
-import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
+import { autoInvertCacheKey, isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { BatchProcessModal, BatchScope } from './features/batch-process';
 import { EmbedOccurrence, clampEmbedWidth, findEmbedOccurrenceAtCursor, findEmbedOccurrences, findImageSyntaxAtCursor, readEmbedWidthAt, updateEmbedWidthInEditor } from './features/embed-width';
 import {
@@ -1429,7 +1429,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         this.pool?.dispose();
         this.webCodecsWorker?.dispose();
         this.webCodecs?.dispose();
-        this.activeLightbox?.close();
+        this.activeLightbox?.close(true);
         this.activeLightbox = null;
         activeDocument.body.removeClass('heic-lightbox-open');
         activeDocument.body.removeClass('heic-all-images-enabled');
@@ -3811,7 +3811,7 @@ export default class FlashViewHeicPlugin extends Plugin {
 
     private launchLightbox(items: LightboxItem[], initialIndex: number, initialScope: GalleryScope = 'note') {
         if (items.length === 0) return;
-        this.activeLightbox?.close();
+        this.activeLightbox?.close(true);
         const lightbox = new ImageLightbox(items, initialIndex, this.createLightboxHost(), initialScope);
         this.activeLightbox = lightbox;
         lightbox.open();
@@ -3998,12 +3998,16 @@ export default class FlashViewHeicPlugin extends Plugin {
                 const rawKey = img
                     ? (img.currentSrc || img.src || '')
                     : (canvas?.getAttribute('data-heic-cache-key') || canvas?.getAttribute('aria-label') || '');
-                const cacheKey = rawKey ? `heic:${rawKey}` : '';
+                const mode = img
+                    ? 'image'
+                    : (canvas?.getAttribute('data-heic-painted') === 'preview' ? 'preview' : 'full');
+                const cacheKey = autoInvertCacheKey(rawKey, mode);
                 const cached = cacheKey ? this.autoInvertCache.get(cacheKey) : undefined;
                 let light = cached;
                 if (light === undefined) {
-                    light = isMostlyLightSource(el as CanvasImageSource, width, height, activeDocument);
-                    if (cacheKey) {
+                    const sampled = isMostlyLightSource(el as CanvasImageSource, width, height, activeDocument);
+                    light = sampled === true;
+                    if (cacheKey && sampled !== null) {
                         if (this.autoInvertCache.size >= 256) {
                             const oldest = this.autoInvertCache.keys().next();
                             if (!oldest.done) this.autoInvertCache.delete(oldest.value);
@@ -4039,13 +4043,14 @@ export default class FlashViewHeicPlugin extends Plugin {
         }
         let invert = false;
         if (isDarkTheme(activeDocument) && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            const cacheKey = img.currentSrc || img.src || '';
+            const cacheKey = autoInvertCacheKey(img.currentSrc || img.src || '', 'image');
             const cachedInvert = cacheKey ? this.autoInvertCache.get(cacheKey) : undefined;
             if (cachedInvert !== undefined) {
                 invert = cachedInvert;
             } else {
-                invert = isMostlyLightSource(img, img.naturalWidth, img.naturalHeight, activeDocument);
-                if (cacheKey) {
+                const sampled = isMostlyLightSource(img, img.naturalWidth, img.naturalHeight, activeDocument);
+                invert = sampled === true;
+                if (cacheKey && sampled !== null) {
                     if (this.autoInvertCache.size >= 256) {
                         const oldest = this.autoInvertCache.keys().next();
                         if (!oldest.done) this.autoInvertCache.delete(oldest.value);

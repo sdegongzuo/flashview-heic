@@ -114,6 +114,7 @@ export class AnnotateOverlay {
     private busyExport = false;
     /** Timestamp until which a second Esc/× is required to discard edits. */
     private closeConfirmUntil = 0;
+    private previousFocus: HTMLElement | null = null;
 
     constructor(
         private root: HTMLElement,
@@ -125,6 +126,8 @@ export class AnnotateOverlay {
         if (!sourceImg.naturalWidth || !sourceImg.naturalHeight) return;
 
         this.closeInternal(false);
+        const active = activeDocument.activeElement as HTMLElement | null;
+        this.previousFocus = active && active !== activeDocument.body && typeof active.focus === 'function' ? active : null;
         this.activeTool = 'arrow';
         this.activeColor = COLOR_PALETTE[0];
         this.activeSize = 'M';
@@ -140,6 +143,11 @@ export class AnnotateOverlay {
         this.buildDom();
         this.syncToolbarState();
         this.renderDisplay();
+        try {
+            this.overlayEl?.focus({ preventScroll: true });
+        } catch {
+            // Ignore focus errors.
+        }
     }
 
     public close(): void {
@@ -152,6 +160,13 @@ export class AnnotateOverlay {
 
     public handleKeyDown(event: KeyboardEvent): boolean {
         if (!this.isOpen()) return false;
+        const legacyKeyCode = (event as unknown as { keyCode?: number }).keyCode;
+        if (event.isComposing || legacyKeyCode === 229) return false;
+
+        if (event.key === 'Tab') {
+            this.trapTabFocus(event);
+            return true;
+        }
 
         const mod = event.ctrlKey || event.metaKey;
         const lower = event.key.toLowerCase();
@@ -173,6 +188,8 @@ export class AnnotateOverlay {
         if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
+            // Holding Esc must not count as the second press that discards edits.
+            if (event.repeat) return true;
             if (this.pendingCrop) {
                 this.pendingCrop = null;
                 this.syncToolbarState();
@@ -224,6 +241,15 @@ export class AnnotateOverlay {
             this.overlayEl.remove();
             this.overlayEl = null;
         }
+        const previous = this.previousFocus;
+        this.previousFocus = null;
+        if (previous?.isConnected) {
+            try {
+                previous.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus errors if the trigger is gone.
+            }
+        }
         if (notify && this.callbacks.onClose) {
             this.callbacks.onClose();
         }
@@ -264,7 +290,7 @@ export class AnnotateOverlay {
     private buildDom(): void {
         const overlay = this.root.createDiv({
             cls: 'heic-annotate-overlay',
-            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': this.labels.title }
+            attr: { role: 'dialog', 'aria-modal': 'true', 'aria-label': this.labels.title, tabindex: '-1' }
         });
         this.overlayEl = overlay;
 
@@ -410,6 +436,7 @@ export class AnnotateOverlay {
             if (event.button !== 0 || !this.baseW || !this.baseH) return;
             event.preventDefault();
             event.stopPropagation();
+            this.markEdited();
 
             const pt = this.clientToBasePoint(event.clientX, event.clientY);
             this.dragging = true;
@@ -883,6 +910,7 @@ export class AnnotateOverlay {
             w: Math.round(this.pendingCrop.w),
             h: Math.round(this.pendingCrop.h),
         };
+        this.markEdited();
         this.activeCrop = nextCrop;
         this.pendingCrop = null;
         this.history.push({ kind: 'crop', prevCrop, nextCrop });
@@ -897,6 +925,7 @@ export class AnnotateOverlay {
             this.pendingCrop = null;
         }
         if (this.activeCrop) {
+            this.markEdited();
             const prevCrop = { ...this.activeCrop };
             this.activeCrop = null;
             this.history.push({ kind: 'crop', prevCrop, nextCrop: null });
@@ -907,6 +936,7 @@ export class AnnotateOverlay {
 
     private undo(): void {
         if (this.pendingCrop) {
+            this.markEdited();
             this.pendingCrop = null;
             this.syncToolbarState();
             this.scheduleRender();
@@ -918,6 +948,7 @@ export class AnnotateOverlay {
             return;
         }
 
+        this.markEdited();
         if (last.kind === 'crop') {
             this.activeCrop = last.prevCrop ? { ...last.prevCrop } : null;
         } else if (last.kind === 'clear') {
@@ -940,6 +971,7 @@ export class AnnotateOverlay {
 
     private clearAll(): void {
         if (this.ops.length === 0 && !this.activeCrop && !this.pendingCrop) return;
+        this.markEdited();
         // Keep a snapshot so Clear can be undone with Ctrl/Cmd+Z like any other edit.
         this.history.push({
             kind: 'clear',
@@ -956,13 +988,47 @@ export class AnnotateOverlay {
     }
 
     /** Esc / × ask for a second press when there are edits to discard; public close() stays immediate. */
-    private requestClose(): void {
+    public requestClose(): boolean {
         if (this.history.length === 0 || Date.now() <= this.closeConfirmUntil) {
             this.close();
-            return;
+            return true;
         }
         this.closeConfirmUntil = Date.now() + 2500;
         this.callbacks.onToast(this.labels.discardConfirm);
+        return false;
+    }
+
+    /** Any new edit cancels a pending discard confirmation. */
+    private markEdited(): void {
+        this.closeConfirmUntil = 0;
+    }
+
+    private trapTabFocus(event: KeyboardEvent): void {
+        event.preventDefault();
+        event.stopPropagation();
+        const overlay = this.overlayEl;
+        if (!overlay) return;
+        const focusables = Array.from(overlay.querySelectorAll<HTMLElement>(
+            'button:not([disabled]):not(.is-hidden), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )).filter(el => el !== overlay && !el.hasAttribute('disabled'));
+        if (focusables.length === 0) {
+            try {
+                overlay.focus({ preventScroll: true });
+            } catch {
+                // Ignore focus errors.
+            }
+            return;
+        }
+        const active = activeDocument.activeElement as HTMLElement | null;
+        const index = active ? focusables.indexOf(active) : -1;
+        const nextIndex = event.shiftKey
+            ? (index <= 0 ? focusables.length - 1 : index - 1)
+            : (index === -1 || index === focusables.length - 1 ? 0 : index + 1);
+        try {
+            focusables[nextIndex].focus({ preventScroll: true });
+        } catch {
+            // Ignore focus errors.
+        }
     }
 
     private syncToolbarState(): void {

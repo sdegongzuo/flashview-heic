@@ -67,6 +67,8 @@ export class CompareOverlay {
     private rightLoading = false;
     private leftUrl: string | null = null;
     private rightUrl: string | null = null;
+    private leftPendingCleanup: (() => void) | null = null;
+    private rightPendingCleanup: (() => void) | null = null;
 
     private panState: { pointerId: number; startX: number; startY: number; startTx: number; startTy: number } | null = null;
     private pointers = new Map<number, { x: number; y: number }>();
@@ -116,6 +118,10 @@ export class CompareOverlay {
     }
 
     private closeInternal(notify: boolean): void {
+        this.leftPendingCleanup?.();
+        this.leftPendingCleanup = null;
+        this.rightPendingCleanup?.();
+        this.rightPendingCleanup = null;
         this.leftToken++;
         this.rightToken++;
         this.leftLoading = false;
@@ -647,15 +653,36 @@ export class CompareOverlay {
         this.updateLoader(this.curtainLoader, curtainLoading, curtainFailed);
     }
 
+    private currentToken(side: 'left' | 'right'): number {
+        return side === 'left' ? this.leftToken : this.rightToken;
+    }
+
+    private finishSideLoad(side: 'left' | 'right', token: number, url: string | null): void {
+        if (token !== this.currentToken(side)) return;
+        if (side === 'left') {
+            this.leftLoading = false;
+            this.leftUrl = url;
+        } else {
+            this.rightLoading = false;
+            this.rightUrl = url;
+        }
+        this.applyImageUrl(side, url);
+        this.syncLoaders();
+    }
+
     private async loadSide(side: 'left' | 'right', index: number): Promise<void> {
         const item = this.items[index];
         if (!item) return;
 
         const token = side === 'left' ? ++this.leftToken : ++this.rightToken;
         if (side === 'left') {
+            this.leftPendingCleanup?.();
+            this.leftPendingCleanup = null;
             this.leftLoading = true;
             this.leftUrl = null;
         } else {
+            this.rightPendingCleanup?.();
+            this.rightPendingCleanup = null;
             this.rightLoading = true;
             this.rightUrl = null;
         }
@@ -670,17 +697,79 @@ export class CompareOverlay {
         }
 
         if (!this.isOpen()) return;
-        const currentToken = side === 'left' ? this.leftToken : this.rightToken;
-        if (token !== currentToken) return;
+        if (token !== this.currentToken(side)) return;
 
-        if (side === 'left') {
-            this.leftLoading = false;
-            this.leftUrl = resolved;
-        } else {
-            this.rightLoading = false;
-            this.rightUrl = resolved;
+        if (!resolved) {
+            this.finishSideLoad(side, token, null);
+            return;
         }
-        this.applyImageUrl(side, resolved);
-        this.syncLoaders();
+
+        const imgs = (side === 'left'
+            ? [this.leftImgSbs, this.leftImgCurtain]
+            : [this.rightImgSbs, this.rightImgCurtain]
+        ).filter((el): el is HTMLImageElement => el !== null);
+        const loaded = await this.watchSideImages(side, token, imgs, () => this.applyImageUrl(side, resolved));
+        if (!this.isOpen()) return;
+        if (token !== this.currentToken(side)) return;
+        this.finishSideLoad(side, token, loaded ? resolved : null);
+    }
+
+    /** Waits for the real <img> elements to decode, tied to the current side token. */
+    private watchSideImages(
+        side: 'left' | 'right',
+        token: number,
+        imgs: HTMLImageElement[],
+        apply: () => void
+    ): Promise<boolean> {
+        return new Promise(resolve => {
+            if (imgs.length === 0) {
+                apply();
+                resolve(true);
+                return;
+            }
+            let remaining = imgs.length;
+            let settled = false;
+            const cleanup = () => {
+                for (const img of imgs) {
+                    img.removeEventListener('load', onLoad);
+                    img.removeEventListener('error', onError);
+                }
+                if (side === 'left') this.leftPendingCleanup = null;
+                else this.rightPendingCleanup = null;
+            };
+            const done = (ok: boolean) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(token === this.currentToken(side) ? ok : false);
+            };
+            const cancel = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(false);
+            };
+            const onLoad = () => {
+                if (settled) return;
+                remaining -= 1;
+                if (remaining <= 0) done(true);
+            };
+            const onError = () => done(false);
+            for (const img of imgs) {
+                img.addEventListener('load', onLoad);
+                img.addEventListener('error', onError);
+            }
+            if (side === 'left') this.leftPendingCleanup = cancel;
+            else this.rightPendingCleanup = cancel;
+            apply();
+            // Cached images can already be complete without firing load after src assignment.
+            for (const img of imgs) {
+                if (settled) break;
+                if (img.complete) {
+                    if (img.naturalWidth > 0) onLoad();
+                    else onError();
+                }
+            }
+        });
     }
 }

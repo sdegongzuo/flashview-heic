@@ -16,7 +16,8 @@ const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_COUNT = 100;
 const MAX_TOTAL_IMPORT_BYTES = 200 * 1024 * 1024;
 
-const inFlightNotes = new Set<string>();
+// Track the TFile object identity so renaming the note mid-download cannot leak a lock.
+const inFlightNotes = new Set<TFile>();
 
 export interface ImportNoteImagesResult {
     saved: number;
@@ -58,15 +59,15 @@ export async function importNoteImages(
     if (note.extension.toLowerCase() !== 'md') {
         return { saved: 0, failed: 0, total: 0 };
     }
-    if (inFlightNotes.has(note.path)) {
+    if (inFlightNotes.has(note)) {
         notify(getMessages().importImagesBusy);
         return { saved: 0, failed: 0, total: 0 };
     }
-    inFlightNotes.add(note.path);
+    inFlightNotes.add(note);
     try {
         return await importNoteImagesInner(app, note, notify);
     } finally {
-        inFlightNotes.delete(note.path);
+        inFlightNotes.delete(note);
     }
 }
 

@@ -29,11 +29,17 @@ export const BATCH_MAX_EDGE_MAX = 12000;
 
 /** Whether the encoding-quality control affects the selected operation. */
 export function isBatchQualityApplicable(op: BatchOperation): boolean {
-    return op === 'compress' || op === 'to-webp' || op === 'to-jpeg' || op === 'resize';
+    // Grayscale/invert still re-encode JPG/WebP sources with the quality value.
+    return op !== 'to-png';
 }
 
 export function isValidBatchMaxEdge(value: number): boolean {
     return Number.isInteger(value) && value >= BATCH_MAX_EDGE_MIN && value <= BATCH_MAX_EDGE_MAX;
+}
+
+export function parseBatchMaxEdgeInput(value: string): number {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : 0;
 }
 
 export interface BatchResult {
@@ -668,8 +674,7 @@ export class BatchProcessModal extends Modal {
             text.inputEl.max = String(BATCH_MAX_EDGE_MAX);
             text.setValue(String(this.maxEdge))
                 .onChange(value => {
-                    const parsed = Math.round(Number(value));
-                    this.maxEdge = Number.isFinite(parsed) ? parsed : 0;
+                    this.maxEdge = parseBatchMaxEdgeInput(value);
                 });
             text.inputEl.addClass('flashview-text-input');
             maxEdgeInput = text.inputEl;
