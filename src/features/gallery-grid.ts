@@ -79,6 +79,7 @@ export interface GridTrashResult {
     failed: number;
     skipped: number;
     removedEmbeds: number;
+    embedCleanupSkipped?: boolean;
 }
 
 export interface GridPreviewResult {
@@ -252,8 +253,11 @@ export class GalleryGridOverlay {
     private tileRecords = new Map<number, TileRecord>();
     private resolvedUrls = new Map<string, string>();
     private retriedBlobIds = new Set<string>();
-    // Keyed by originalIndex (stable across in-place rename/move where item.id changes).
-    private loadingIndices = new Set<number>();
+    // Maps originalIndex -> unique load token so an old task never clears a newer task's lock.
+    private loadingIndices = new Map<number, number>();
+    private thumbLoadSeq = 0;
+    // Bumped on every structural render so in-flight loads from a previous layout are dropped.
+    private thumbGeneration = 0;
     private loadQueue: Array<{ item: GalleryGridItem; imgBox: HTMLElement; token: number }> = [];
     private activeThumbBoxes = new Set<HTMLElement>();
     private activeLoads = 0;
@@ -499,6 +503,7 @@ export class GalleryGridOverlay {
         this.hoverImg = null;
         this.hoverNameEl = null;
 
+        this.thumbGeneration++;
         this.loadingIndices.clear();
         this.loadQueue = [];
         this.activeThumbBoxes.clear();
@@ -1063,6 +1068,10 @@ export class GalleryGridOverlay {
             this.initialFillRaf = null;
         }
         this.appendMoreTiles = null;
+        // Invalidate in-flight thumbnail loads from the previous layout so their
+        // results cannot be cached/mounted onto reassigned originalIndex tiles.
+        this.thumbGeneration++;
+        this.loadingIndices.clear();
         this.loadQueue = [];
         this.activeThumbBoxes.clear();
         this.tileEls.clear();
@@ -1461,22 +1470,32 @@ export class GalleryGridOverlay {
             }
             if (this.loadingIndices.has(job.item.originalIndex)) continue;
             const origIndex = job.item.originalIndex;
-            this.loadingIndices.add(origIndex);
+            const loadId = ++this.thumbLoadSeq;
+            const jobGen = this.thumbGeneration;
+            this.loadingIndices.set(origIndex, loadId);
             this.activeThumbBoxes.add(job.imgBox);
             this.activeLoads++;
             void job.item.resolveThumb()
                 .then(url => {
-                    this.loadingIndices.delete(origIndex);
+                    // Only release our own lock token; never a newer task's lock.
+                    if (this.loadingIndices.get(origIndex) === loadId) {
+                        this.loadingIndices.delete(origIndex);
+                    }
                     if (!url) return;
-                    if (job.token !== this.openToken) return;
-                    // The item may have been renamed/moved in place while loading:
-                    // store and mount under its current id, not the queued wrapper's.
-                    const liveItem = this.itemByOriginal.get(origIndex) ?? job.item;
+                    // Drop results from a previous structural generation (items may have
+                    // been removed and originalIndex reassigned to a different image).
+                    if (job.token !== this.openToken || jobGen !== this.thumbGeneration) return;
+                    // In-place rename keeps generation unchanged and originalIndex stable,
+                    // so liveItem is the same physical file with its current id.
+                    const liveItem = this.itemByOriginal.get(origIndex);
+                    if (!liveItem) return;
                     this.resolvedUrls.set(liveItem.id, url);
                     this.mountCachedForItem(liveItem.id, url);
                 })
                 .catch(() => {
-                    this.loadingIndices.delete(origIndex);
+                    if (this.loadingIndices.get(origIndex) === loadId) {
+                        this.loadingIndices.delete(origIndex);
+                    }
                 })
                 .finally(() => {
                     this.activeThumbBoxes.delete(job.imgBox);
@@ -3348,6 +3367,7 @@ export class GalleryGridOverlay {
                 const parts: string[] = [baseText];
                 if (res.failed > 0) parts.push(msg.gridTrashFailedBatch(res.failed));
                 if (res.skipped > 0) parts.push(msg.gridTrashSkipped(res.skipped));
+                if (res.embedCleanupSkipped) parts.push(msg.trashEmbedsSkippedChangedNote);
                 this.closeModal(true);
                 this.showToast(parts.join(' · '));
             } catch {
@@ -3556,16 +3576,51 @@ export class GalleryGridOverlay {
         st.loader.setText(msg.gridPeekLoading);
         st.loader.removeClass('is-hidden');
 
-        const known = this.resolvedUrls.get(item.id) ?? item.initialThumbUrl;
-        if (known) {
-            st.img.src = known;
-            st.img.alt = item.name;
+        const stillCurrent = () => Boolean(this.peekState === st && token === this.peekToken && st.index === origIndex);
+        let thumbLoaded = false;
+        const showLoaded = () => {
+            if (!stillCurrent()) return;
             st.img.removeClass('is-hidden');
             st.el.removeClass('is-loading');
+            st.el.removeClass('is-error');
             st.loader.addClass('is-hidden');
-        }
+        };
+        const showError = (text: string) => {
+            if (!stillCurrent()) return;
+            st.img.onload = null;
+            st.img.onerror = null;
+            st.img.removeAttribute('src');
+            st.img.addClass('is-hidden');
+            st.el.removeClass('is-loading');
+            st.el.addClass('is-error');
+            st.loader.setText(text);
+            st.loader.removeClass('is-hidden');
+        };
 
         const actions = this.actions;
+        const known = this.resolvedUrls.get(item.id) ?? item.initialThumbUrl;
+        if (known) {
+            const markThumbLoaded = () => {
+                if (!stillCurrent()) return;
+                thumbLoaded = true;
+                showLoaded();
+            };
+            st.img.onload = markThumbLoaded;
+            st.img.onerror = () => {
+                if (!stillCurrent()) return;
+                thumbLoaded = false;
+                st.img.onload = null;
+                st.img.onerror = null;
+                st.img.removeAttribute('src');
+                st.img.addClass('is-hidden');
+                // If a real preview is still coming, keep its loading state; otherwise error.
+                if (!actions) showError(msg.gridPeekPreviewError);
+            };
+            st.img.src = known;
+            st.img.alt = item.name;
+            if (st.img.complete && st.img.naturalWidth > 0) markThumbLoaded();
+        }
+
         if (!actions) {
             if (!known) {
                 st.loader.setText(msg.gridPeekEmpty);
@@ -3576,76 +3631,59 @@ export class GalleryGridOverlay {
             if (token !== this.peekToken) return Promise.resolve(null);
             return actions.resolvePreview(origIndex, controller.signal, !this.isMobile);
         }).then(res => {
-            if (!this.peekState || token !== this.peekToken || this.peekState.index !== origIndex) {
+            if (!stillCurrent()) {
                 if (res && res.ownedByGrid && res.url.startsWith('blob:')) {
                     try { URL.revokeObjectURL(res.url); } catch { /* ignore */ }
                 }
                 return;
             }
             if (!res || !res.url) {
-                if (!st.img.getAttribute('src')) {
-                    st.el.removeClass('is-loading');
-                    st.el.addClass('is-error');
-                    st.loader.setText(msg.gridPeekEmpty);
-                    st.loader.removeClass('is-hidden');
-                } else {
-                    st.el.removeClass('is-loading');
-                }
+                if (thumbLoaded && st.img.getAttribute('src')) showLoaded();
+                else showError(msg.gridPeekEmpty);
                 return;
             }
             if (res.ownedByGrid) this.peekOwnedUrl = res.url;
-            const fallbackSrc = st.img.getAttribute('src');
-            const stillCurrent = () => Boolean(this.peekState === st && token === this.peekToken && st.index === origIndex);
-            const markLoaded = () => {
-                if (!stillCurrent()) return;
-                st.img.removeClass('is-hidden');
-                st.el.removeClass('is-loading');
-                st.el.removeClass('is-error');
-                st.loader.addClass('is-hidden');
+            const fallbackSrc = thumbLoaded ? st.img.getAttribute('src') : null;
+
+            // Mounts a URL and only reveals/hides loader on real load. On error of the
+            // preview URL, tries the known thumbnail (also verified via load/error)
+            // and surfaces an explicit error state if that also fails.
+            const mountVerified = (url: string, allowFallback: boolean) => {
+                const markLoaded = () => {
+                    if (!stillCurrent()) return;
+                    thumbLoaded = true;
+                    showLoaded();
+                };
+                st.img.onload = markLoaded;
+                st.img.onerror = () => {
+                    if (!stillCurrent()) return;
+                    if (allowFallback && fallbackSrc && url !== fallbackSrc) {
+                        mountVerified(fallbackSrc, false);
+                        return;
+                    }
+                    showError(msg.gridPeekPreviewError);
+                };
+                st.img.src = url;
+                st.img.alt = item.name;
+                if (st.img.complete && st.img.naturalWidth > 0) markLoaded();
             };
-            st.img.onload = markLoaded;
-            st.img.onerror = () => {
-                if (!stillCurrent()) return;
-                st.img.onload = null;
-                st.img.onerror = null;
-                // Decode/URL failure: fall back to an already-shown thumbnail if any,
-                // otherwise surface an error state instead of a blank image.
-                if (fallbackSrc && st.img.getAttribute('src') !== fallbackSrc) {
-                    st.img.src = fallbackSrc;
-                    st.img.removeClass('is-hidden');
-                    st.el.removeClass('is-loading');
-                    st.el.removeClass('is-error');
-                    st.loader.addClass('is-hidden');
-                    return;
-                }
-                st.img.removeAttribute('src');
-                st.img.addClass('is-hidden');
-                st.el.removeClass('is-loading');
-                st.el.addClass('is-error');
-                st.loader.setText(msg.gridPeekPreviewError);
-                st.loader.removeClass('is-hidden');
-            };
+
             if (!fallbackSrc || fallbackSrc !== res.url) {
-                if (!fallbackSrc) {
+                if (!thumbLoaded) {
                     st.el.addClass('is-loading');
                     st.loader.setText(msg.gridPeekLoading);
                     st.loader.removeClass('is-hidden');
                 }
-            }
-            st.img.src = res.url;
-            st.img.alt = item.name;
-            if (st.img.complete && st.img.naturalWidth > 0) markLoaded();
-        }).catch(() => {
-            if (!this.peekState || token !== this.peekToken || this.peekState.index !== origIndex) return;
-            st.el.removeClass('is-loading');
-            if (st.img.getAttribute('src')) {
                 st.el.removeClass('is-error');
-                st.loader.addClass('is-hidden');
+            }
+            mountVerified(res.url, true);
+        }).catch(() => {
+            if (!stillCurrent()) return;
+            if (thumbLoaded && st.img.getAttribute('src')) {
+                showLoaded();
                 return;
             }
-            st.el.addClass('is-error');
-            st.loader.setText(msg.gridPeekPreviewError);
-            st.loader.removeClass('is-hidden');
+            showError(msg.gridPeekPreviewError);
         });
     }
 

@@ -117,7 +117,8 @@ describe('dot review round 2: frozen trash safety', () => {
 
     it('never matches bare basenames when resolution options are provided', () => {
         const targetA = makeFile('A/photo.png');
-        const resolve = (link: string) => (link === 'photo.png' ? makeFile('B/photo.png') : null);
+        const resolve = (link: string) =>
+            link === 'photo.png' ? makeFile('B/photo.png') : link === 'A/photo.png' ? targetA : null;
         const strict = removeImageEmbedsFromContent('![[photo.png]]\n![[A/photo.png]]', targetA, {
             sourcePath: 'note.md',
             resolveLinkpathDest: resolve,

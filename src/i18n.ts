@@ -98,6 +98,7 @@ const EN = {
     trashCancelBtn: 'Cancel',
     trashSuccess: (name: string) => `Moved ${name} to trash`,
     trashSuccessWithEmbeds: (name: string, n: number) => `Moved ${name} to trash (removed ${n} embed${n === 1 ? '' : 's'})`,
+    trashEmbedsSkippedChangedNote: 'Note changed during trash; existing embed links were left untouched',
     trashFailed: 'Failed to move file to trash',
 
     oneToOneShortcut: '1:1 actual pixels (1)',
@@ -610,6 +611,7 @@ const ZH: MessageTable = {
     trashCancelBtn: '取消',
     trashSuccess: (name: string) => `已将 ${name} 移入回收站`,
     trashSuccessWithEmbeds: (name: string, n: number) => `已将 ${name} 移入回收站并清理 ${n} 处笔记引用`,
+    trashEmbedsSkippedChangedNote: '操作期间笔记发生变化，已保留现有嵌入链接未清理',
     trashFailed: '移入回收站失败',
 
     oneToOneShortcut: '1:1 真实像素 (1)',

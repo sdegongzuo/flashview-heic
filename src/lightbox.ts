@@ -2261,7 +2261,10 @@ export class ImageLightbox {
         height: number;
         close?: () => void;
     }> {
-        if (item === this.currentItem && this.imgEl.src && this.imgEl.naturalWidth > 0 && this.imgEl.naturalHeight > 0) {
+        // Never reuse the on-screen element while it is showing a temporary EXIF preview
+        // (item.url/fullUrl not yet populated); fall through to await the real decode.
+        const hasDecodedSource = item.kind === 'standard' || Boolean(item.fullUrl || item.url);
+        if (hasDecodedSource && item === this.currentItem && this.imgEl.src && this.imgEl.naturalWidth > 0 && this.imgEl.naturalHeight > 0) {
             return {
                 source: this.imgEl,
                 width: this.imgEl.naturalWidth,
@@ -3368,30 +3371,30 @@ export class ImageLightbox {
         }
         const removeEmbeds = Boolean(this.trashRemoveEmbedsInput?.checked);
         const fileName = item.name;
-        const trashedPath = item.file.path;
+        const frozenFile = item.file;
         this.closeTrashConfirm();
 
         const msg = getMessages();
-        const { trashed, removedEmbeds } = await trashVaultImage(app, item.file, removeEmbeds);
+        const { trashed, removedEmbeds, embedCleanupSkipped } = await trashVaultImage(app, frozenFile, removeEmbeds);
         if (!trashed) {
             this.showToast(msg.trashFailed);
             return;
         }
 
-        // Remove every reference to the trashed physical file, not just the current tile.
-        const removeIdxs = new Set<number>();
-        this.items.forEach((it, i) => {
-            if (i === this.currentIndex || it.id === item.id || (it.file && it.file.path === trashedPath)) {
-                removeIdxs.add(i);
-            }
-        });
-        this.initialNoteItems = this.initialNoteItems.filter(it => it.file?.path !== trashedPath && it.id !== item.id);
+        // Remove only items belonging to the frozen trashed file (never whatever
+        // tile happens to sit at currentIndex after the async trash completed).
+        const prevCurrent = this.currentItem;
+        const prevCurrentIndex = this.currentIndex;
+        const matchesTrashed = (it: LightboxItem) =>
+            it === item || it.file === frozenFile || it.id === item.id;
+        this.initialNoteItems = this.initialNoteItems.filter(it => !matchesTrashed(it));
         const kept: LightboxItem[] = [];
-        let nextIndex = 0;
-        let countedBefore = 0;
+        let removedBeforeCurrent = 0;
         for (let i = 0; i < this.items.length; i++) {
-            if (removeIdxs.has(i)) continue;
-            if (i < this.currentIndex) countedBefore++;
+            if (matchesTrashed(this.items[i])) {
+                if (i < prevCurrentIndex) removedBeforeCurrent++;
+                continue;
+            }
             kept.push(this.items[i]);
         }
         this.items = kept;
@@ -3401,18 +3404,18 @@ export class ImageLightbox {
             return;
         }
 
-        nextIndex = Math.min(Math.max(0, countedBefore), this.items.length - 1);
-        this.currentIndex = nextIndex;
+        const currentStillPresent = prevCurrent ? this.items.indexOf(prevCurrent) : -1;
+        this.currentIndex = currentStillPresent >= 0
+            ? currentStillPresent
+            : Math.min(Math.max(0, prevCurrentIndex - removedBeforeCurrent), this.items.length - 1);
         this.rebuildFilmstripTiles();
         this.syncMultiImageControls();
         this.syncDockVisibility();
         this.resetTransform(false);
         this.showCurrentItem();
-        this.showToast(
-            removedEmbeds > 0
-                ? msg.trashSuccessWithEmbeds(fileName, removedEmbeds)
-                : msg.trashSuccess(fileName)
-        );
+        const parts = [removedEmbeds > 0 ? msg.trashSuccessWithEmbeds(fileName, removedEmbeds) : msg.trashSuccess(fileName)];
+        if (embedCleanupSkipped) parts.push(msg.trashEmbedsSkippedChangedNote);
+        this.showToast(parts.join(' · '));
     }
 
     /* ---- Gallery Scope Switcher (#8) -------------------------------------- */
@@ -4192,6 +4195,7 @@ export class ImageLightbox {
         let failed = 0;
         let skipped = 0;
         let removedEmbeds = 0;
+        let embedCleanupSkipped = false;
         if (!app) {
             return { trashed: 0, failed: 0, skipped: unique.length, removedEmbeds: 0 };
         }
@@ -4213,9 +4217,13 @@ export class ImageLightbox {
         // Freeze the source note once at confirmation time; later active-file changes
         // must never redirect embed cleanup to another note.
         const frozenNote = freezeTrashNote(app, removeEmbeds);
-        const trashedPaths = new Set<string>();
-        const trashedIds = new Set<string>();
-        const trashedFiles = new Set<TFile>();
+        // Freeze every target and its affected tiles synchronously before the first await.
+        const pendingTargets: Array<{
+            file: TFile;
+            filePath: string;
+            frozen: NonNullable<ReturnType<typeof freezeTrashTarget>>;
+            collected: Array<{ item: LightboxItem; oldId: string }>;
+        }> = [];
         for (const file of files) {
             const filePath = file.path;
             const frozen = freezeTrashTarget(app, file, frozenNote);
@@ -4223,7 +4231,14 @@ export class ImageLightbox {
                 skipped++;
                 continue;
             }
-            const collected = this.collectItemsForFile(file);
+            pendingTargets.push({ file, filePath, frozen, collected: this.collectItemsForFile(file) });
+        }
+
+        const trashedPaths = new Set<string>();
+        const trashedIds = new Set<string>();
+        const trashedFiles = new Set<TFile>();
+        for (const entry of pendingTargets) {
+            const { file, filePath, frozen, collected } = entry;
             const res = await trashFrozenVaultImage(app, frozen);
             if (!res.trashed) {
                 failed++;
@@ -4231,6 +4246,7 @@ export class ImageLightbox {
             }
             trashed++;
             removedEmbeds += res.removedEmbeds;
+            if (res.embedCleanupSkipped) embedCleanupSkipped = true;
             trashedPaths.add(filePath);
             trashedFiles.add(file);
             for (const entry of collected) {
@@ -4258,7 +4274,7 @@ export class ImageLightbox {
         if (keptItems.length === 0) {
             this.gridOverlay?.close();
             this.close();
-            return { trashed, failed, skipped, removedEmbeds };
+            return embedCleanupSkipped ? { trashed, failed, skipped, removedEmbeds, embedCleanupSkipped } : { trashed, failed, skipped, removedEmbeds };
         }
         const pos = keptOld.indexOf(this.currentIndex);
         const newCurrent = pos >= 0
@@ -4278,7 +4294,7 @@ export class ImageLightbox {
                 keptOriginalIndices: keptOld
             });
         }
-        return { trashed, failed, skipped, removedEmbeds };
+        return embedCleanupSkipped ? { trashed, failed, skipped, removedEmbeds, embedCleanupSkipped } : { trashed, failed, skipped, removedEmbeds };
     }
 
     private async gridResolvePreview(
