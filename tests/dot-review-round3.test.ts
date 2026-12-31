@@ -120,4 +120,25 @@ describe('dot review round 3: P0 edge cases', () => {
         expect(res.embedCleanupSkipped).toBe(true);
         expect(notes['note.md']).toContain('![[A/photo.png]]');
     });
+    it('skips cleanup when original path is recreated by a new file while note content stays identical', async () => {
+        const img = makeFile('A/photo.png');
+        const newImg = makeFile('A/photo.png');
+        const note = makeFile('note.md');
+        const notes = { 'note.md': '![[A/photo.png]]' };
+        let mapRef: Map<string, TFile> | null = null;
+        const { app, fileMap } = makeApp({
+            files: [img, note],
+            notes,
+            active: note,
+            resolve: () => newImg,
+            onTrash: () => {
+                mapRef?.set('A/photo.png', newImg);
+            },
+        });
+        mapRef = fileMap;
+        const target = freezeTrashTarget(app, img, freezeTrashNote(app, true))!;
+        const res = await trashFrozenVaultImage(app, target);
+        expect(res).toEqual({ trashed: true, removedEmbeds: 0, embedCleanupSkipped: true });
+        expect(notes['note.md']).toBe('![[A/photo.png]]');
+    });
 });

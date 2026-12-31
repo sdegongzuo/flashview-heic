@@ -340,14 +340,20 @@ export async function trashFrozenVaultImage(
         if (noteCurrent === plan.note && plan.note.path === plan.notePath) {
             try {
                 await app.vault.process(plan.note, (content: string) => {
-                    if (content === plan.original) {
-                        removedEmbeds = plan.count;
-                        return plan.content;
+                    // Re-verify inside the callback itself: the note object/path must still
+                    // match, the content must be byte-identical, and the trashed image's
+                    // original path must NOT have been taken by a different (recreated) file.
+                    const noteStillValid =
+                        app.vault.getAbstractFileByPath(plan.notePath) === plan.note
+                        && plan.note.path === plan.notePath;
+                    const occupant = app.vault.getAbstractFileByPath(path);
+                    const pathNotReused = !occupant || occupant === file;
+                    if (!noteStillValid || !pathNotReused || content !== plan.original) {
+                        embedCleanupSkipped = true;
+                        return content;
                     }
-                    // The note changed during trash: leave its current links untouched
-                    // and let the user know cleanup was skipped.
-                    embedCleanupSkipped = true;
-                    return content;
+                    removedEmbeds = plan.count;
+                    return plan.content;
                 });
             } catch {
                 // Keep trashed: true even if note cleanup fails.

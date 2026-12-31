@@ -2261,10 +2261,10 @@ export class ImageLightbox {
         height: number;
         close?: () => void;
     }> {
-        // Never reuse the on-screen element while it is showing a temporary EXIF preview
-        // (item.url/fullUrl not yet populated); fall through to await the real decode.
-        const hasDecodedSource = item.kind === 'standard' || Boolean(item.fullUrl || item.url);
-        if (hasDecodedSource && item === this.currentItem && this.imgEl.src && this.imgEl.naturalWidth > 0 && this.imgEl.naturalHeight > 0) {
+        // Standard images can reuse the already-loaded on-screen element. HEIC items always
+        // go through loadImageElement on a real decoded URL so we never grab the temporary
+        // EXIF preview or a URL whose img load has not finished yet.
+        if (item.kind === 'standard' && item === this.currentItem && this.imgEl.complete && this.imgEl.src && this.imgEl.naturalWidth > 0 && this.imgEl.naturalHeight > 0) {
             return {
                 source: this.imgEl,
                 width: this.imgEl.naturalWidth,
@@ -2301,11 +2301,10 @@ export class ImageLightbox {
             }
             add(item.url);
         } else {
+            // Desktop copy/export also accepts only real decoded URLs (never EXIF previewUrl/thumbUrl).
             const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
             if (ready) add(ready);
             add(item.url);
-            add(item.previewUrl);
-            add(item.thumbUrl);
             if (!item.url && item.file && (!item.fullUrl || item.downscaled)) {
                 try {
                     const res = await this.host.resolveHeicInline(item.file, true);
