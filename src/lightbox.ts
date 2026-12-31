@@ -113,6 +113,7 @@ type LightboxBackground = 'default' | 'black' | 'white';
 
 class LightboxModalHost extends Modal {
     private mounted = false;
+    private closing = false;
 
     constructor(app: App, private lightbox: ImageLightbox) {
         super(app);
@@ -124,6 +125,15 @@ class LightboxModalHost extends Modal {
         this.modalEl.addClass('heic-lightbox-modal');
         this.contentEl.addClass('heic-lightbox-modal-content');
         this.lightbox.mountInHostModal(this.contentEl, this);
+    }
+
+    close(): void {
+        if (this.closing) return;
+        // Give the lightbox (and its annotate discard guard) a chance to keep the
+        // modal on screen before Obsidian tears the content down.
+        if (this.mounted && !this.lightbox.requestHostModalClose()) return;
+        this.closing = true;
+        super.close();
     }
 
     onClose(): void {
@@ -708,10 +718,20 @@ export class ImageLightbox {
         this.showCurrentItem();
     }
 
+    /** Called by the mobile host modal before it closes; false keeps the modal open for the annotate discard guard. */
+    requestHostModalClose(): boolean {
+        if (this.closed) return true;
+        if (this.annotateOverlay?.isOpen()) {
+            return this.annotateOverlay.requestClose();
+        }
+        return true;
+    }
+
     onHostModalClosed() {
         this.hostModal = null;
         if (!this.closed) {
-            this.close();
+            // The host has already emptied its content, so cleanup can no longer be deferred.
+            this.close(true);
         }
     }
 

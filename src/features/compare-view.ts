@@ -727,7 +727,7 @@ export class CompareOverlay {
                 resolve(true);
                 return;
             }
-            let remaining = imgs.length;
+            const loaded = new Set<HTMLImageElement>();
             let settled = false;
             const cleanup = () => {
                 for (const img of imgs) {
@@ -749,10 +749,14 @@ export class CompareOverlay {
                 cleanup();
                 resolve(false);
             };
-            const onLoad = () => {
-                if (settled) return;
-                remaining -= 1;
-                if (remaining <= 0) done(true);
+            // Each <img> counts once: a cached image can be both complete and fire load.
+            const markLoaded = (img: HTMLImageElement) => {
+                if (settled || loaded.has(img)) return;
+                loaded.add(img);
+                if (loaded.size >= imgs.length) done(true);
+            };
+            const onLoad = (event: Event) => {
+                markLoaded(event.currentTarget as HTMLImageElement);
             };
             const onError = () => done(false);
             for (const img of imgs) {
@@ -766,8 +770,8 @@ export class CompareOverlay {
             for (const img of imgs) {
                 if (settled) break;
                 if (img.complete) {
-                    if (img.naturalWidth > 0) onLoad();
-                    else onError();
+                    if (img.naturalWidth > 0) markLoaded(img);
+                    else done(false);
                 }
             }
         });
