@@ -2756,219 +2756,1904 @@ body.heic-lightbox-open .status-bar {
 
 /* ---- Gallery Grid Overlay (G) ------------------------------------------- */
 
-.heic-grid-overlay {
-    position: fixed;
+.heic-lightbox.is-grid-open > :not(.heic-grid-overlay) {
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
+.heic-lightbox .heic-grid-overlay {
+    --heic-grid-bg: color-mix(in srgb, var(--background-primary) 97%, transparent);
+    --heic-grid-fg: var(--text-normal);
+    --heic-grid-muted: var(--text-muted);
+    --heic-grid-border: color-mix(in srgb, var(--background-modifier-border) 78%, transparent);
+    --heic-grid-tile-bg: color-mix(in srgb, var(--background-secondary) 72%, transparent);
+    --heic-grid-tile-hover: var(--background-modifier-hover);
+    --heic-grid-tile-current: color-mix(in srgb, var(--interactive-accent) 14%, var(--background-secondary));
+    --heic-grid-control-bg: color-mix(in srgb, var(--background-modifier-hover) 72%, transparent);
+    --heic-grid-control-hover: color-mix(in srgb, var(--background-modifier-hover) 100%, transparent);
+    --heic-grid-thumb-bg: color-mix(in srgb, var(--background-modifier-border) 42%, transparent);
+    --heic-grid-panel-bg: var(--background-primary);
+    --heic-grid-input-bg: var(--background-primary);
+    --heic-grid-backdrop: rgba(0, 0, 0, 0.42);
+    --heic-grid-shadow: 0 18px 52px rgba(0, 0, 0, 0.32);
+    --heic-grid-accent: var(--interactive-accent);
+    --heic-grid-accent-fg: var(--text-on-accent, #ffffff);
+    --heic-grid-danger: #c62828;
+    --heic-grid-focus: var(--interactive-accent);
+    position: absolute;
     inset: 0;
     z-index: 22;
     display: flex;
     flex-direction: column;
-    background-color: color-mix(in srgb, var(--background-primary) 92%, transparent);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-    color: var(--text-normal);
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background-color: var(--heic-grid-bg);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    color: var(--heic-grid-fg);
+    font-family: var(--font-interface);
+    font-size: 13px;
+    line-height: 1.4;
     overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    outline: none;
 }
 
-.heic-lightbox.heic-bg-dark .heic-grid-overlay {
-    background-color: rgba(14, 14, 16, 0.94);
-    color: #f5f5f5;
+.heic-lightbox[data-heic-surface="dark"] .heic-grid-overlay {
+    --heic-grid-bg: rgb(15, 15, 17);
+    --heic-grid-fg: #f4f4f5;
+    --heic-grid-muted: rgba(244, 244, 245, 0.62);
+    --heic-grid-border: rgba(255, 255, 255, 0.12);
+    --heic-grid-tile-bg: rgb(27, 27, 30);
+    --heic-grid-tile-hover: rgb(41, 41, 46);
+    --heic-grid-tile-current: color-mix(in srgb, var(--interactive-accent) 24%, rgb(27, 27, 30));
+    --heic-grid-control-bg: rgba(255, 255, 255, 0.07);
+    --heic-grid-control-hover: rgba(255, 255, 255, 0.14);
+    --heic-grid-thumb-bg: rgb(38, 38, 43);
+    --heic-grid-panel-bg: rgb(29, 29, 33);
+    --heic-grid-input-bg: rgb(21, 21, 24);
+    --heic-grid-backdrop: rgba(0, 0, 0, 0.58);
+    --heic-grid-shadow: 0 20px 56px rgba(0, 0, 0, 0.58);
+    --heic-grid-accent-fg: #ffffff;
+    --heic-grid-danger: #ff6b6b;
 }
 
-.heic-lightbox.heic-bg-light .heic-grid-overlay {
-    background-color: rgba(248, 248, 250, 0.94);
-    color: #1a1a1a;
+.heic-lightbox[data-heic-surface="light"] .heic-grid-overlay {
+    --heic-grid-bg: rgb(245, 245, 247);
+    --heic-grid-fg: #1a1a1c;
+    --heic-grid-muted: rgba(26, 26, 28, 0.6);
+    --heic-grid-border: rgba(0, 0, 0, 0.12);
+    --heic-grid-tile-bg: rgb(255, 255, 255);
+    --heic-grid-tile-hover: rgb(236, 236, 240);
+    --heic-grid-tile-current: color-mix(in srgb, var(--interactive-accent) 16%, rgb(255, 255, 255));
+    --heic-grid-control-bg: rgba(0, 0, 0, 0.055);
+    --heic-grid-control-hover: rgba(0, 0, 0, 0.11);
+    --heic-grid-thumb-bg: rgb(229, 229, 234);
+    --heic-grid-panel-bg: rgb(255, 255, 255);
+    --heic-grid-input-bg: rgb(255, 255, 255);
+    --heic-grid-backdrop: rgba(0, 0, 0, 0.32);
+    --heic-grid-shadow: 0 18px 52px rgba(0, 0, 0, 0.22);
+    --heic-grid-danger: #c62828;
 }
 
-.heic-grid-header {
+.heic-lightbox .heic-grid-overlay *,
+.heic-lightbox .heic-grid-overlay *::before,
+.heic-lightbox .heic-grid-overlay *::after {
+    box-sizing: border-box;
+}
+
+.heic-lightbox .heic-grid-overlay .is-hidden {
+    display: none !important;
+}
+
+.heic-lightbox .heic-grid-overlay button {
+    margin: 0;
+    box-shadow: none;
+    text-shadow: none;
+    font-family: inherit;
+    letter-spacing: normal;
+    text-transform: none;
+}
+
+.heic-lightbox .heic-grid-overlay input {
+    font-family: inherit;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+/* Header */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-header {
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) + 12px) 18px 12px;
-    border-bottom: 1px solid color-mix(in srgb, var(--background-modifier-border) 55%, transparent);
-}
-
-.heic-lightbox.is-mobile .heic-grid-header {
-    padding-top: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 10px);
-    padding-left: 12px;
-    padding-right: 12px;
     gap: 8px;
+    min-height: 48px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--heic-grid-border);
+    background-color: color-mix(in srgb, var(--heic-grid-bg) 88%, transparent);
 }
 
-.heic-grid-title-wrap {
+.heic-lightbox .heic-grid-overlay .heic-grid-title-wrap {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
+    min-width: 0;
 }
 
-.heic-grid-title {
+.heic-lightbox .heic-grid-overlay .heic-grid-title {
     font-size: 14px;
     font-weight: 600;
+    white-space: nowrap;
+    color: var(--heic-grid-fg);
 }
 
-.heic-grid-count {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-muted);
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--background-modifier-border) 45%, transparent);
-    font-variant-numeric: tabular-nums;
-}
-
-.heic-grid-search-wrap {
-    position: relative;
-    flex: 1 1 200px;
-    max-width: 340px;
-    margin-left: auto;
-    display: flex;
-    align-items: center;
-}
-
-.heic-grid-search-icon {
-    position: absolute;
-    left: 10px;
+.heic-lightbox .heic-grid-overlay button.heic-grid-count-btn {
     display: inline-flex;
     align-items: center;
-    color: var(--text-muted);
-    pointer-events: none;
+    justify-content: center;
+    height: 26px;
+    padding: 0 9px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 999px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-muted);
+    box-shadow: none;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
 }
 
-.heic-grid-search-icon svg {
+.heic-lightbox .heic-grid-overlay button.heic-grid-count-btn:hover {
+    background: var(--heic-grid-control-hover);
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1 1 160px;
+    min-width: 160px;
+    max-width: 340px;
+    margin-left: 4px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-search-icon {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--heic-grid-muted);
+    pointer-events: none;
+    z-index: 1;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-search-icon svg {
     width: 14px;
     height: 14px;
 }
 
-.heic-grid-search-input {
+.heic-lightbox .heic-grid-overlay .heic-grid-search-input {
     width: 100%;
     height: 32px;
-    padding: 0 12px 0 32px;
+    padding: 0 30px 0 30px;
+    border: 1px solid var(--heic-grid-border);
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--background-modifier-border) 65%, transparent);
-    background-color: color-mix(in srgb, var(--background-secondary) 80%, transparent);
-    color: var(--text-normal);
+    background-color: var(--heic-grid-input-bg);
+    color: var(--heic-grid-fg);
     font-size: 13px;
     outline: none;
 }
 
-.heic-grid-search-input:focus {
-    border-color: var(--interactive-accent);
+.heic-lightbox .heic-grid-overlay .heic-grid-search-input::placeholder {
+    color: var(--heic-grid-muted);
+    opacity: 1;
 }
 
-.heic-lightbox button.heic-grid-close-btn {
+.heic-lightbox .heic-grid-overlay .heic-grid-search-input:focus {
+    border-color: var(--heic-grid-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--heic-grid-accent) 24%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-search-clear {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 24px;
+    height: 24px;
     padding: 0;
+    margin: 0;
     border: none;
     border-radius: 50%;
-    box-shadow: none;
     background: transparent;
-    color: var(--text-normal);
+    color: var(--heic-grid-muted);
+    box-shadow: none;
     cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-search-clear:hover {
+    background: var(--heic-grid-control-hover);
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-search-clear svg {
+    width: 13px;
+    height: 13px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-zoom {
+    display: flex;
+    align-items: center;
+    gap: 4px;
     flex-shrink: 0;
 }
 
-.heic-lightbox button.heic-grid-close-btn:hover {
-    background: rgba(220, 53, 69, 0.2);
-    color: #ff6b6b;
+.heic-lightbox .heic-grid-overlay button.heic-grid-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 32px;
+    height: 32px;
+    padding: 0 8px;
+    margin: 0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--heic-grid-fg);
     box-shadow: none;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 120ms ease, color 120ms ease;
 }
 
-.heic-grid-scroll {
+.heic-lightbox .heic-grid-overlay button.heic-grid-tool-btn:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-tool-btn[aria-expanded="true"],
+.heic-lightbox .heic-grid-overlay button.heic-grid-tool-btn.is-active {
+    background: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-btn-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-btn-icon svg {
+    width: 16px;
+    height: 16px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-btn-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-zoom-btn {
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+    border-color: var(--heic-grid-border);
+    background: var(--heic-grid-control-bg);
+    border-radius: 7px;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-zoom-btn:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-size-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 84px;
+    height: 28px;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    accent-color: var(--heic-grid-accent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-size-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--heic-grid-border);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-size-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;
+    border-radius: 50%;
+    background: var(--heic-grid-accent);
+    border: 2px solid var(--heic-grid-panel-bg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-size-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--heic-grid-border);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-size-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--heic-grid-accent);
+    border: 2px solid var(--heic-grid-panel-bg);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-size-value {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    height: 28px;
+    padding: 0 6px;
+    margin: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--heic-grid-muted);
+    box-shadow: none;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-size-value:hover {
+    background: var(--heic-grid-control-hover);
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-close-btn {
+    border-radius: 50%;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-close-btn:hover {
+    background: color-mix(in srgb, var(--heic-grid-danger) 18%, transparent);
+    color: var(--heic-grid-danger);
+}
+
+/* Extension filter bar */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-extbar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 4px 14px;
+    border-bottom: 1px solid var(--heic-grid-border);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-extbar::-webkit-scrollbar {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 999px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: none;
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-chip:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-chip.is-active {
+    background: var(--heic-grid-accent);
+    border-color: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-chip-count {
+    font-size: 11px;
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Selection (multi-select) bar */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-selection-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--heic-grid-border);
+    background: var(--heic-grid-control-bg);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    white-space: nowrap;
+}
+
+.heic-lightbox .heic-grid-overlay.is-multi .heic-grid-extbar {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-selection-count {
+    flex-shrink: 0;
+    margin-right: 4px;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 8px;
+    background: var(--heic-grid-tile-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: none;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn svg {
+    width: 15px;
+    height: 15px;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn.is-primary {
+    background: var(--heic-grid-accent);
+    border-color: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn.is-danger {
+    color: var(--heic-grid-danger);
+    border-color: color-mix(in srgb, var(--heic-grid-danger) 42%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-sel-btn.is-danger:hover {
+    background: color-mix(in srgb, var(--heic-grid-danger) 12%, transparent);
+}
+
+/* Scroller and tile grid */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-scroll {
+    position: relative;
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
-    padding: 18px;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    padding: 14px;
+    scrollbar-gutter: stable;
+    outline: none;
 }
 
-.heic-lightbox.is-mobile .heic-grid-scroll {
-    padding: 12px;
-}
-
-.heic-grid-tiles {
+.heic-lightbox .heic-grid-overlay .heic-grid-tiles {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(min(var(--heic-grid-tile-size, 148px), 100%), 1fr));
+    gap: var(--heic-grid-gap, 12px);
+    align-items: start;
+    align-content: start;
+    width: 100%;
 }
 
-.heic-lightbox.is-mobile .heic-grid-tiles {
-    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
-    gap: 10px;
+.heic-lightbox .heic-grid-overlay .heic-grid-group-header {
+    grid-column: 1 / -1;
+    position: sticky;
+    top: -14px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 2px 4px;
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--heic-grid-muted);
+    background: linear-gradient(var(--heic-grid-bg) 72%, transparent);
+    pointer-events: none;
 }
 
-.heic-lightbox button.heic-grid-tile {
+.heic-lightbox .heic-grid-overlay .heic-grid-group-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-sentinel {
+    width: 100%;
+    height: 1px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile {
+    position: relative;
+    display: block;
+    min-width: 0;
+    margin: 0;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    background: var(--heic-grid-tile-bg);
+    box-shadow: none;
+    transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+    content-visibility: auto;
+    contain-intrinsic-size: auto var(--heic-grid-tile-size, 148px);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile:hover {
+    background: var(--heic-grid-tile-hover);
+    border-color: color-mix(in srgb, var(--heic-grid-accent) 38%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-active:not(.is-current) {
+    border-color: color-mix(in srgb, var(--heic-grid-accent) 30%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-current {
+    border-color: var(--heic-grid-accent);
+    background: var(--heic-grid-tile-current);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--heic-grid-accent) 35%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-selected {
+    border-color: var(--heic-grid-accent);
+    background: color-mix(in srgb, var(--heic-grid-accent) 18%, var(--heic-grid-tile-bg));
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-tile-main {
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
+    width: 100%;
+    height: auto;
+    min-width: 0;
     padding: 6px;
-    border-radius: 12px;
-    border: 2px solid transparent;
+    margin: 0;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--heic-grid-fg);
     box-shadow: none;
-    background: color-mix(in srgb, var(--background-secondary) 60%, transparent);
-    color: var(--text-normal);
+    font-size: inherit;
+    font-weight: 400;
     text-align: left;
     cursor: pointer;
-    height: auto;
-    transition: transform 140ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 
-.heic-lightbox button.heic-grid-tile:hover {
-    transform: translateY(-2px);
-    border-color: color-mix(in srgb, var(--interactive-accent) 55%, transparent);
-    background: color-mix(in srgb, var(--background-modifier-hover) 72%, transparent);
-    box-shadow: none;
+.heic-lightbox .heic-grid-overlay button.heic-grid-tile-main:focus-visible {
+    outline: 2px solid var(--heic-grid-focus);
+    outline-offset: 2px;
 }
 
-.heic-lightbox button.heic-grid-tile.is-current {
-    border-color: var(--interactive-accent);
-    background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
-}
-
-.heic-grid-thumb-box {
+.heic-lightbox .heic-grid-overlay .heic-grid-thumb-box {
+    position: relative;
+    display: block;
     width: 100%;
     aspect-ratio: 1 / 1;
     border-radius: 8px;
     overflow: hidden;
-    background: color-mix(in srgb, var(--background-modifier-border) 35%, transparent);
+    background: var(--heic-grid-thumb-bg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-thumb-frame {
+    position: absolute;
+    inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
+    overflow: hidden;
 }
 
-.heic-grid-thumb-img {
+.heic-lightbox .heic-grid-overlay .heic-grid-thumb-img {
+    display: block;
     width: 100%;
     height: 100%;
+    max-width: none;
+    max-height: none;
     object-fit: cover;
-    display: block;
+    object-position: center;
+    border-radius: 0;
+    user-select: none;
+    -webkit-user-drag: none;
+    transition: transform 140ms ease;
 }
 
-.heic-grid-placeholder {
+.heic-lightbox .heic-grid-overlay.is-fit-contain .heic-grid-thumb-frame {
+    padding: 4px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-fit-contain .heic-grid-thumb-img {
+    object-fit: contain;
+    border-radius: 4px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-placeholder {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
-    color: var(--text-muted);
+    color: var(--heic-grid-muted);
+    user-select: none;
 }
 
-.heic-grid-caption {
+.heic-lightbox .heic-grid-overlay .heic-grid-badge-current {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    z-index: 2;
+    display: none;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.6;
+    pointer-events: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-current .heic-grid-badge-current {
+    display: inline-flex;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-caption {
+    display: block;
+    padding: 0 3px 1px;
+    color: var(--heic-grid-fg);
     font-size: 11.5px;
     line-height: 1.3;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    padding: 0 2px;
-    color: var(--text-normal);
+    opacity: 0.92;
 }
 
-.heic-grid-empty {
-    padding: 48px 16px;
+.heic-lightbox .heic-grid-overlay.is-hide-names .heic-grid-caption {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-hide-names .heic-grid-tile-main {
+    gap: 0;
+}
+
+.heic-lightbox .heic-grid-overlay[data-density="compact"] .heic-grid-tile {
+    border-radius: 9px;
+}
+
+.heic-lightbox .heic-grid-overlay[data-density="compact"] button.heic-grid-tile-main {
+    padding: 3px;
+    gap: 3px;
+}
+
+.heic-lightbox .heic-grid-overlay[data-density="compact"] .heic-grid-thumb-box {
+    border-radius: 6px;
+}
+
+.heic-lightbox .heic-grid-overlay[data-density="compact"] .heic-grid-caption {
+    font-size: 10.5px;
+    padding: 0 2px 1px;
+}
+
+/* Per-tile checkbox */
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-tile-check {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    box-shadow: none;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-check-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(255, 255, 255, 0.92);
+    background: rgba(0, 0, 0, 0.46);
+    color: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-check-icon svg {
+    width: 13px;
+    height: 13px;
+    opacity: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-selected .heic-grid-check-icon {
+    background: var(--heic-grid-accent);
+    border-color: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile.is-selected .heic-grid-check-icon svg {
+    opacity: 1;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile:hover .heic-grid-tile-check,
+.heic-lightbox .heic-grid-overlay .heic-grid-tile:focus-within .heic-grid-tile-check,
+.heic-lightbox .heic-grid-overlay .heic-grid-tile[data-selected="true"] .heic-grid-tile-check,
+.heic-lightbox .heic-grid-overlay.is-multi .heic-grid-tile-check {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+/* Per-tile quick action bar */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile-actions {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(18, 18, 22, 0.58);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-tile:hover .heic-grid-tile-actions,
+.heic-lightbox .heic-grid-overlay .heic-grid-tile:focus-within .heic-grid-tile-actions {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-act {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #ffffff;
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-act:hover {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-act svg {
+    width: 15px;
+    height: 15px;
+}
+
+/* Pure mode & floating controls */
+
+.heic-lightbox .heic-grid-overlay.is-pure .heic-grid-header,
+.heic-lightbox .heic-grid-overlay.is-pure .heic-grid-extbar,
+.heic-lightbox .heic-grid-overlay.is-pure .heic-grid-selection-bar {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-pure .heic-grid-scroll {
+    padding-top: 12px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-pure.is-pure-reveal:not(.is-mobile) .heic-grid-header {
+    display: flex;
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 8;
+    background-color: var(--heic-grid-bg);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-pure-restore {
+    position: absolute;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    right: 12px;
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--heic-grid-panel-bg) 78%, transparent);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    cursor: pointer;
+    transition: opacity 140ms ease;
+}
+
+.heic-lightbox .heic-grid-overlay.is-pure:not(.is-mobile):not(.is-pure-reveal) button.heic-grid-pure-restore {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-jump-current {
+    position: absolute;
+    left: 50%;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 18px);
+    transform: translateX(-50%);
+    z-index: 7;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 999px;
+    background: var(--heic-grid-panel-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-jump-current:hover {
+    background: var(--heic-grid-tile-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-jump-current.is-hidden {
+    display: none !important;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-jump-current svg {
+    width: 15px;
+    height: 15px;
+}
+
+/* Empty state */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 56px 16px;
     text-align: center;
-    color: var(--text-muted);
+    color: var(--heic-grid-muted);
     font-size: 14px;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-empty-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 14px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 999px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: none;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-empty-clear:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+/* Portal layer (menus, modals, peek, hover preview, toast) */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-portal {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    pointer-events: none;
+    overflow: hidden;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-portal > * {
+    pointer-events: auto;
+}
+
+/* Context / sort / view menus */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-menu-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: transparent;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-menu {
+    position: absolute;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 210px;
+    max-width: min(320px, calc(100vw - 16px));
+    max-height: min(70vh, 520px);
+    overflow-y: auto;
+    padding: 6px;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 12px;
+    background: var(--heic-grid-panel-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+    outline: none;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 10px;
+    margin: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 400;
+    text-align: left;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item:hover,
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item:focus-visible {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item.is-danger {
+    color: var(--heic-grid-danger);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item.is-danger:hover,
+.heic-lightbox .heic-grid-overlay button.heic-grid-menu-item.is-danger:focus-visible {
+    background: color-mix(in srgb, var(--heic-grid-danger) 12%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-menu-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    opacity: 0.86;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-menu-icon svg {
+    width: 15px;
+    height: 15px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-menu-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Modal dialogs (rename / move / trash / help) */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: var(--heic-grid-backdrop);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: min(420px, calc(100% - 32px));
+    max-height: calc(100% - 40px);
+    overflow-y: auto;
+    padding: 18px;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 14px;
+    background: var(--heic-grid-panel-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-modal {
+    width: min(540px, calc(100% - 32px));
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal-desc {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--heic-grid-muted);
+    overflow-wrap: anywhere;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-field-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-text-input,
+.heic-lightbox .heic-grid-overlay .heic-grid-rename-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 8px;
+    background: var(--heic-grid-input-bg);
+    color: var(--heic-grid-fg);
+    font-size: 13px;
+    outline: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-text-input:focus,
+.heic-lightbox .heic-grid-overlay .heic-grid-rename-input:focus {
+    border-color: var(--heic-grid-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--heic-grid-accent) 24%, transparent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-rename-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-rename-row .heic-grid-rename-input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-rename-ext {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 9px;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 8px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-muted);
+    font-size: 12.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-form-error {
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--heic-grid-danger);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--heic-grid-fg);
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-checkbox {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex-shrink: 0;
+    accent-color: var(--heic-grid-accent);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-modal-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 76px;
+    height: 34px;
+    padding: 0 14px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 8px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-modal-btn:hover:not(:disabled) {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-modal-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-modal-btn.is-primary {
+    background: var(--heic-grid-accent);
+    border-color: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-modal-btn.is-danger {
+    background: var(--heic-grid-danger);
+    border-color: var(--heic-grid-danger);
+    color: #ffffff;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    max-height: min(56vh, 420px);
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-row {
+    display: grid;
+    grid-template-columns: minmax(110px, 40%) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--heic-grid-border) 55%, transparent);
+    font-size: 12.5px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-row:last-child {
+    border-bottom: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-keys {
+    display: inline-block;
+    justify-self: start;
+    padding: 2px 6px;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 6px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-fg);
+    font-family: var(--font-monospace);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: normal;
+    box-shadow: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-help-desc {
+    color: var(--heic-grid-muted);
+    line-height: 1.45;
+    min-width: 0;
+}
+
+/* Quick peek */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-backdrop {
+    position: absolute;
+    inset: 0;
+    background: var(--heic-grid-backdrop);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-card {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    width: min(920px, 100%);
+    max-height: 100%;
+    overflow: hidden;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 16px;
+    background: var(--heic-grid-panel-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px 10px 16px;
+    border-bottom: 1px solid var(--heic-grid-border);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-peek-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--heic-grid-muted);
+    box-shadow: none;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-peek-close:hover {
+    background: var(--heic-grid-control-hover);
+    color: var(--heic-grid-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-close-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-close-icon svg {
+    width: 17px;
+    height: 17px;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    background: color-mix(in srgb, var(--heic-grid-thumb-bg) 62%, var(--heic-grid-panel-bg));
+    overflow: hidden;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-img {
+    display: block;
+    max-width: 100%;
+    max-height: min(60vh, 580px);
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 6px;
+    user-select: none;
+    -webkit-user-drag: none;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-loader {
+    padding: 44px 24px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--heic-grid-muted);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek.is-error .heic-grid-peek-loader {
+    color: var(--heic-grid-danger);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-footer {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--heic-grid-border);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-hint {
+    flex: 1 1 140px;
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--heic-grid-muted);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-peek-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 34px;
+    height: 32px;
+    padding: 0 10px;
+    margin: 0;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 8px;
+    background: var(--heic-grid-control-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: none;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-peek-btn:hover {
+    background: var(--heic-grid-control-hover);
+}
+
+.heic-lightbox .heic-grid-overlay button.heic-grid-peek-btn.heic-grid-peek-open {
+    background: var(--heic-grid-accent);
+    border-color: var(--heic-grid-accent);
+    color: var(--heic-grid-accent-fg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-btn-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-peek-btn-icon svg {
+    width: 15px;
+    height: 15px;
+}
+
+/* Hover preview */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-hover-preview,
+.heic-lightbox .heic-grid-overlay .heic-grid-portal > .heic-grid-hover-preview {
+    position: absolute;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: min(320px, 70vw);
+    padding: 6px;
+    border: 1px solid var(--heic-grid-border);
+    border-radius: 12px;
+    background: var(--heic-grid-panel-bg);
+    color: var(--heic-grid-fg);
+    box-shadow: var(--heic-grid-shadow);
+    pointer-events: none !important;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-hover-img {
+    display: block;
+    width: 240px;
+    max-width: 100%;
+    height: auto;
+    max-height: 240px;
+    object-fit: contain;
+    border-radius: 8px;
+    background: var(--heic-grid-thumb-bg);
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-hover-preview.is-loading .heic-grid-hover-img {
+    min-width: 160px;
+    min-height: 120px;
+    opacity: 0.55;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-hover-name {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 2px 1px;
+    font-size: 11.5px;
+    color: var(--heic-grid-muted);
+}
+
+/* Toast */
+
+.heic-lightbox .heic-grid-overlay .heic-grid-toast {
+    position: absolute;
+    left: 50%;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+    transform: translate(-50%, 8px);
+    z-index: 20;
+    max-width: min(80vw, 420px);
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(20, 20, 24, 0.92);
+    color: #ffffff;
+    font-size: 12.5px;
+    line-height: 1.4;
+    text-align: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.heic-lightbox .heic-grid-overlay .heic-grid-toast.is-visible {
+    opacity: 1;
+    transform: translate(-50%, 0);
+}
+
+.heic-lightbox .heic-grid-overlay.is-multi .heic-grid-jump-current,
+.heic-lightbox .heic-grid-overlay.is-multi .heic-grid-toast {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 76px);
+}
+
+/* Responsive: desktop narrow window */
+
+@media (max-width: 719px) {
+    .heic-lightbox .heic-grid-overlay:not(.is-mobile) .heic-grid-header {
+        flex-wrap: wrap;
+        row-gap: 6px;
+        padding: 8px 12px;
+        min-height: 0;
+    }
+
+    .heic-lightbox .heic-grid-overlay:not(.is-mobile) .heic-grid-size-slider {
+        display: none;
+    }
+
+    .heic-lightbox .heic-grid-overlay:not(.is-mobile) .heic-grid-search-wrap {
+        order: 10;
+        flex: 1 1 100%;
+        max-width: none;
+        min-width: 0;
+        margin-left: 0;
+    }
+
+    .heic-lightbox .heic-grid-overlay:not(.is-mobile) .heic-grid-btn-label {
+        display: none;
+    }
+}
+
+@media (max-width: 980px) and (min-width: 720px) {
+    .heic-lightbox .heic-grid-overlay:not(.is-mobile) .heic-grid-btn-label {
+        display: none;
+    }
+}
+
+/* Mobile layout */
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-header {
+    flex-wrap: wrap;
+    gap: 6px;
+    min-height: 0;
+    padding: 6px 8px 8px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-title {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-title-wrap {
+    order: 10;
+    gap: 4px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-help-btn {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-count-btn {
+    height: 44px;
+    padding: 0 10px;
+    border-radius: 10px;
+    font-size: 12.5px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-search-wrap {
+    order: 11;
+    flex: 1 1 0;
+    max-width: none;
+    min-width: 0;
+    margin-left: 0;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-search-input {
+    height: 44px;
+    padding-left: 34px;
+    padding-right: 36px;
+    font-size: 16px;
+    border-radius: 12px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-search-icon {
+    left: 11px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-search-clear {
+    right: 6px;
+    width: 32px;
+    height: 32px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-btn-label {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-tool-btn {
+    min-width: 40px;
+    height: 44px;
+    padding: 0 6px;
+    border-radius: 10px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-zoom-btn {
+    width: 40px;
+    min-width: 40px;
+    height: 44px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-size-slider {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-size-value {
+    min-width: 46px;
+    height: 44px;
+    font-size: 12.5px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-extbar {
+    padding: 6px 10px;
+    min-height: 40px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-chip {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 12.5px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-scroll {
+    padding: 10px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-group-header {
+    top: -10px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-selection-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 6;
+    min-height: 52px;
+    padding: 6px 10px calc(env(safe-area-inset-bottom, 0px) + 6px);
+    border-top: 1px solid var(--heic-grid-border);
+    border-bottom: none;
+    background: var(--heic-grid-panel-bg);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile.is-multi .heic-grid-scroll {
+    padding-bottom: 76px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-sel-btn {
+    height: 40px;
+    min-width: 44px;
+    padding: 0 12px;
+    font-size: 13px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-tile-main {
+    padding: 4px;
+    gap: 4px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-tile-check {
+    top: 0;
+    left: 0;
+    width: 44px;
+    height: 44px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-check-icon {
+    width: 24px;
+    height: 24px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-caption {
+    font-size: 11px;
+    padding: 0 2px 1px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-pure-restore {
+    width: 44px;
+    height: 44px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-jump-current {
+    height: 44px;
+    padding: 0 16px;
+    font-size: 13px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: 72vh;
+    padding: 8px 8px calc(env(safe-area-inset-bottom, 0px) + 8px);
+    border-radius: 16px 16px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-menu.is-sheet {
+    box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.35);
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-menu-item {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-modal {
+    width: calc(100% - 24px);
+    max-height: calc(100% - 32px);
+    padding: 16px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-text-input,
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-rename-input {
+    height: 44px;
+    font-size: 16px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-modal-btn {
+    min-width: 88px;
+    height: 44px;
+    font-size: 14px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-checkbox-row {
+    min-height: 44px;
+    font-size: 14px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-checkbox {
+    width: 20px;
+    height: 20px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-peek {
+    padding: 10px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-peek-card {
+    max-height: 100%;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-peek-img {
+    max-height: 54vh;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-peek-close {
+    width: 44px;
+    height: 44px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile button.heic-grid-peek-btn {
+    min-width: 44px;
+    height: 44px;
+    font-size: 13px;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-peek-hint {
+    display: none;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-peek-footer {
+    justify-content: center;
+}
+
+.heic-lightbox .heic-grid-overlay.is-mobile .heic-grid-help-row {
+    grid-template-columns: minmax(96px, 42%) minmax(0, 1fr);
+    font-size: 12px;
+}
+
+/* Touch / coarse pointer: simplify per-tile actions to a single "more" button */
+
+@media (hover: none), (pointer: coarse) {
+    .heic-lightbox .heic-grid-overlay .heic-grid-tile-actions {
+        top: 0;
+        right: 0;
+        padding: 0;
+        background: transparent;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        opacity: 1;
+        pointer-events: none;
+    }
+
+    .heic-lightbox .heic-grid-overlay button.heic-grid-act {
+        display: none;
+    }
+
+    .heic-lightbox .heic-grid-overlay button.heic-grid-act-more {
+        position: relative;
+        display: inline-flex;
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        pointer-events: auto;
+    }
+
+    .heic-lightbox .heic-grid-overlay button.heic-grid-act-more::before {
+        content: '';
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 24px;
+        height: 24px;
+        transform: translate(-50%, -50%);
+        border-radius: 50%;
+        background: rgba(18, 18, 22, 0.56);
+    }
+
+    .heic-lightbox .heic-grid-overlay button.heic-grid-act-more svg {
+        position: relative;
+        z-index: 1;
+        width: 15px;
+        height: 15px;
+    }
+
+    .heic-lightbox .heic-grid-overlay .heic-grid-tile-actions {
+        z-index: 6;
+    }
 }
 
 /* ---- Keyboard Shortcuts Cheatsheet (?) ---------------------------------- */
@@ -3520,7 +5205,11 @@ body.heic-resize-active {
     background-color: rgba(255, 255, 255, 0.94);
 }
 
-.heic-lightbox.is-mobile .heic-grid-overlay,
+.heic-lightbox.is-mobile .heic-grid-overlay {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+}
+
 .heic-lightbox.is-mobile .heic-shortcuts-backdrop {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
@@ -3578,7 +5267,11 @@ body.heic-resize-active {
         background-color: rgba(20, 20, 22, 0.96);
     }
 
-    .heic-grid-overlay,
+    .heic-lightbox .heic-grid-overlay {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+    }
+
     .heic-shortcuts-backdrop {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;

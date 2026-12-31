@@ -1,5 +1,11 @@
 import { App, Plugin, PluginSettingTab, Setting } from 'obsidian';
 import { getMessages } from './i18n';
+import {
+    clampTileSize,
+    type GridDensity,
+    type GridFitMode,
+    type GridSortMode
+} from './features/gallery-grid-logic';
 
 export type BackgroundMode = 'transparent' | 'black' | 'white' | 'custom';
 export type TopBarLayout = 'split' | 'center';
@@ -17,6 +23,14 @@ export interface FlashViewSettings {
     showFilmstrip: boolean;
     filmstripPosition: FilmstripPosition;
     filmstripSize: number;
+    gridTileSize: number;
+    gridMobileTileSize: number;
+    gridFitMode: GridFitMode;
+    gridShowFilenames: boolean;
+    gridDensity: GridDensity;
+    gridDefaultSort: GridSortMode;
+    gridGroupByDate: boolean;
+    gridHoverPreview: boolean;
     topBarLayout: TopBarLayout;
     toolbarStyle: ToolbarStyle;
     doubleClickZoomMode: DoubleClickZoomMode;
@@ -39,6 +53,14 @@ export const DEFAULT_SETTINGS: FlashViewSettings = {
     showFilmstrip: true,
     filmstripPosition: 'bottom',
     filmstripSize: 48,
+    gridTileSize: 148,
+    gridMobileTileSize: 104,
+    gridFitMode: 'cover',
+    gridShowFilenames: true,
+    gridDensity: 'comfortable',
+    gridDefaultSort: 'default',
+    gridGroupByDate: false,
+    gridHoverPreview: false,
     topBarLayout: 'split',
     toolbarStyle: 'compact',
     doubleClickZoomMode: '2x',
@@ -128,6 +150,104 @@ export class FlashViewSettingTab extends PluginSettingTab {
                 thumbSizeSetting.setDesc(msg.settingFilmstripSizeDesc(value));
                 await this.plugin.saveSettings();
             }));
+
+        const gridSizeSetting = new Setting(containerEl)
+            .setName(msg.settingGridTileSizeName)
+            .setDesc(msg.settingGridTileSizeDesc(this.plugin.settings.gridTileSize));
+        gridSizeSetting.addSlider(slider => slider
+            .setLimits(80, 360, 4)
+            .setValue(clampTileSize(this.plugin.settings.gridTileSize, false))
+            .setDynamicTooltip()
+            .onChange(async value => {
+                this.plugin.settings.gridTileSize = clampTileSize(value, false);
+                gridSizeSetting.setDesc(msg.settingGridTileSizeDesc(this.plugin.settings.gridTileSize));
+                await this.plugin.saveSettings();
+            }));
+
+        const gridMobileSizeSetting = new Setting(containerEl)
+            .setName(msg.settingGridMobileTileSizeName)
+            .setDesc(msg.settingGridMobileTileSizeDesc(this.plugin.settings.gridMobileTileSize));
+        gridMobileSizeSetting.addSlider(slider => slider
+            .setLimits(72, 240, 4)
+            .setValue(clampTileSize(this.plugin.settings.gridMobileTileSize, true))
+            .setDynamicTooltip()
+            .onChange(async value => {
+                this.plugin.settings.gridMobileTileSize = clampTileSize(value, true);
+                gridMobileSizeSetting.setDesc(msg.settingGridMobileTileSizeDesc(this.plugin.settings.gridMobileTileSize));
+                await this.plugin.saveSettings();
+            }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridFitModeName)
+            .setDesc(msg.settingGridFitModeDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('cover', msg.settingGridFitCover)
+                .addOption('contain', msg.settingGridFitContain)
+                .setValue(this.plugin.settings.gridFitMode)
+                .onChange(async value => {
+                    this.plugin.settings.gridFitMode = value as GridFitMode;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridShowFilenamesName)
+            .setDesc(msg.settingGridShowFilenamesDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.gridShowFilenames)
+                .onChange(async value => {
+                    this.plugin.settings.gridShowFilenames = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridDensityName)
+            .setDesc(msg.settingGridDensityDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('comfortable', msg.settingGridDensityComfortable)
+                .addOption('compact', msg.settingGridDensityCompact)
+                .setValue(this.plugin.settings.gridDensity)
+                .onChange(async value => {
+                    this.plugin.settings.gridDensity = value as GridDensity;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridDefaultSortName)
+            .setDesc(msg.settingGridDefaultSortDesc)
+            .addDropdown(dropdown => dropdown
+                .addOption('default', msg.gridSortDefault)
+                .addOption('name-asc', msg.gridSortNameAsc)
+                .addOption('name-desc', msg.gridSortNameDesc)
+                .addOption('mtime-desc', msg.gridSortMtimeDesc)
+                .addOption('mtime-asc', msg.gridSortMtimeAsc)
+                .addOption('size-desc', msg.gridSortSizeDesc)
+                .addOption('size-asc', msg.gridSortSizeAsc)
+                .addOption('random', msg.gridSortRandom)
+                .setValue(this.plugin.settings.gridDefaultSort)
+                .onChange(async value => {
+                    this.plugin.settings.gridDefaultSort = value as GridSortMode;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridGroupByDateName)
+            .setDesc(msg.settingGridGroupByDateDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.gridGroupByDate)
+                .onChange(async value => {
+                    this.plugin.settings.gridGroupByDate = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(msg.settingGridHoverPreviewName)
+            .setDesc(msg.settingGridHoverPreviewDesc)
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.gridHoverPreview)
+                .onChange(async value => {
+                    this.plugin.settings.gridHoverPreview = value;
+                    await this.plugin.saveSettings();
+                }));
 
         new Setting(containerEl)
             .setName(msg.settingTopBarLayoutName)

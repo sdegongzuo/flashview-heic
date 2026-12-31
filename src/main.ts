@@ -4143,6 +4143,7 @@ export default class FlashViewHeicPlugin extends Plugin {
         // 5. Dark-mode auto invert re-evaluation on theme switch
         this.registerEvent(this.app.workspace.on('css-change', () => {
             this.refreshRenderedImages();
+            this.activeLightbox?.refreshSurface();
         }));
     }
 

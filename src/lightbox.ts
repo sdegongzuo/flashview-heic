@@ -4,7 +4,20 @@ import { AnnotateOverlay } from './features/annotate-editor';
 import { isDarkTheme, isMostlyLightSource } from './features/auto-invert';
 import { drawWatermark } from './features/export-watermark';
 import { CompareItemOption, CompareOverlay } from './features/compare-view';
-import { GalleryGridItem, GalleryGridOverlay } from './features/gallery-grid';
+import {
+    GalleryGridHostActions,
+    GalleryGridItem,
+    GalleryGridOverlay,
+    GalleryGridPreferences,
+    GalleryGridSelectOptions,
+    GridActionResult,
+    GridMoveResult,
+    GridPreviewResult,
+    GridRenameResult,
+    GridTrashResult
+} from './features/gallery-grid';
+import { extractExt } from './features/gallery-grid-logic';
+import { arrayBufferToBase64 } from './features/note-image-utils';
 import { LivePhotoController } from './features/live-photo';
 import { ZoomMinimap } from './features/minimap';
 import { computeOneToOneForElement, isAtOneToOneScale } from './features/pixel-zoom';
@@ -34,6 +47,56 @@ export function backgroundColorFor(mode: BackgroundMode, custom: string): string
         case 'custom': return custom || '#161616';
         default: return 'transparent';
     }
+}
+
+const GRID_IMAGE_MIME_BY_EXT: Record<string, string> = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    jfif: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    bmp: 'image/bmp',
+    svg: 'image/svg+xml',
+    avif: 'image/avif',
+    ico: 'image/x-icon',
+    tif: 'image/tiff',
+    tiff: 'image/tiff',
+    heic: 'image/heic',
+    heif: 'image/heif',
+    hif: 'image/heif'
+};
+
+function gridMimeForExtension(ext: string): string {
+    return GRID_IMAGE_MIME_BY_EXT[ext.replace(/^\.+/, '').toLowerCase()] ?? 'application/octet-stream';
+}
+
+function surfaceFromCssColor(raw: string): 'dark' | 'light' | null {
+    const color = raw.trim().toLowerCase();
+    if (!color) return null;
+    if (color === 'black') return 'dark';
+    if (color === 'white') return 'light';
+    const luminance = (r: number, g: number, b: number): number => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(color);
+    if (hex) {
+        const h = hex[1];
+        const full = h.length === 3 ? h.split('').map(ch => ch + ch).join('') : h;
+        const r = parseInt(full.slice(0, 2), 16);
+        const g = parseInt(full.slice(2, 4), 16);
+        const b = parseInt(full.slice(4, 6), 16);
+        if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+        return luminance(r, g, b) < 0.5 ? 'dark' : 'light';
+    }
+    const rgb = /^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)/.exec(color);
+    if (rgb) {
+        const r = Number(rgb[1]);
+        const g = Number(rgb[2]);
+        const b = Number(rgb[3]);
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+            return luminance(r, g, b) < 0.5 ? 'dark' : 'light';
+        }
+    }
+    return null;
 }
 
 export function setInvert(img: HTMLElement, invert: boolean) {
@@ -206,6 +269,7 @@ export class ImageLightbox {
     private minimap: ZoomMinimap | null = null;
 
     private initialNoteItems: LightboxItem[] = [];
+    private itemRotations = new Map<string, number>();
     private currentScope: GalleryScope = 'note';
     private hasNoteScope = true;
     private scopeMenuOpen = false;
@@ -346,7 +410,7 @@ export class ImageLightbox {
             if (key === '0') {
                 event.preventDefault();
                 event.stopPropagation();
-                this.resetTransform(true);
+                this.resetTransformAndRotation(true);
                 return;
             }
             return;
@@ -426,7 +490,7 @@ export class ImageLightbox {
             case '0':
                 event.preventDefault();
                 event.stopPropagation();
-                this.resetTransform(true);
+                this.resetTransformAndRotation(true);
                 return;
             case '1':
                 event.preventDefault();
@@ -503,6 +567,10 @@ export class ImageLightbox {
 
     private onDialogCancel = (event: Event) => {
         event.preventDefault();
+        if (this.gridOverlay?.isOpen()) {
+            this.gridOverlay.handleEscape();
+            return;
+        }
         this.close();
     };
 
@@ -721,6 +789,10 @@ export class ImageLightbox {
     /** Called by the mobile host modal before it closes; false keeps the modal open for the annotate discard guard. */
     requestHostModalClose(): boolean {
         if (this.closed) return true;
+        if (this.gridOverlay?.isOpen()) {
+            this.gridOverlay.handleEscape();
+            return false;
+        }
         if (this.annotateOverlay?.isOpen()) {
             return this.annotateOverlay.requestClose();
         }
@@ -894,6 +966,8 @@ export class ImageLightbox {
     private showCurrentItem() {
         const item = this.currentItem;
         if (!item) return;
+        this.rotation = this.getStoredRotation(item);
+        this.livePhoto?.setRotation(this.rotation);
         if (this.prefetchTimer !== null) {
             window.clearTimeout(this.prefetchTimer);
             this.prefetchTimer = null;
@@ -1146,6 +1220,26 @@ export class ImageLightbox {
         this.root.setCssProps({ '--heic-lightbox-bg': color });
         this.root.toggleClass('heic-bg-dark', this.background === 'black');
         this.root.toggleClass('heic-bg-light', this.background === 'white');
+
+        const themeSurface: 'dark' | 'light' = isDarkTheme(activeDocument) ? 'dark' : 'light';
+        let surface: 'dark' | 'light' = themeSurface;
+        if (this.background === 'black') {
+            surface = 'dark';
+        } else if (this.background === 'white') {
+            surface = 'light';
+        } else if (this.host.settings.backgroundMode === 'transparent') {
+            surface = themeSurface;
+        } else {
+            const configured = backgroundColorFor(this.host.settings.backgroundMode, this.host.settings.customBackgroundColor);
+            surface = surfaceFromCssColor(configured) ?? themeSurface;
+        }
+        this.root.dataset.heicSurface = surface;
+    }
+
+    /** Re-evaluate theme-derived surface colors (called on Obsidian css-change). */
+    refreshSurface(): void {
+        if (this.closed) return;
+        this.applyBackground();
     }
 
     private applyAutoInvert(): void {
@@ -1198,7 +1292,21 @@ export class ImageLightbox {
         this.applyTransform(true);
         this.updateStatusBadge();
         const norm = ((this.rotation % 360) + 360) % 360;
+        const item = this.currentItem;
+        if (item) this.itemRotations.set(item.id, norm);
         this.showToast(`${norm}°`);
+    }
+
+    private getStoredRotation(item: LightboxItem | undefined): number {
+        if (!item) return 0;
+        const raw = this.itemRotations.get(item.id) ?? 0;
+        return ((raw % 360) + 360) % 360;
+    }
+
+    private resetTransformAndRotation(showToast: boolean) {
+        const item = this.currentItem;
+        if (item) this.itemRotations.set(item.id, 0);
+        this.resetTransform(showToast);
     }
 
     private syncDockVisibility() {
@@ -1509,7 +1617,7 @@ export class ImageLightbox {
         this.statusBadgeEl.addEventListener('click', event => {
             event.stopPropagation();
             if (event.detail > 0) this.statusBadgeEl.blur();
-            this.resetTransform(true);
+            this.resetTransformAndRotation(true);
         });
 
         // Top-right: toolbar buttons pill
@@ -2128,14 +2236,100 @@ export class ImageLightbox {
         }
     }
 
+    private loadImageElement(url: string): Promise<HTMLImageElement> {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.decoding = 'async';
+            img.onload = () => {
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    resolve(img);
+                    return;
+                }
+                reject(new Error('Image has no intrinsic size'));
+            };
+            img.onerror = () => reject(new Error('Failed to load image'));
+            img.src = url;
+        });
+    }
+
+    private async loadDrawableForItem(item: LightboxItem): Promise<{
+        source: CanvasImageSource | null;
+        width: number;
+        height: number;
+        close?: () => void;
+    }> {
+        if (item === this.currentItem && this.imgEl.src && this.imgEl.naturalWidth > 0 && this.imgEl.naturalHeight > 0) {
+            return {
+                source: this.imgEl,
+                width: this.imgEl.naturalWidth,
+                height: this.imgEl.naturalHeight
+            };
+        }
+
+        const candidates: string[] = [];
+        const add = (url?: string) => {
+            if (url && !candidates.includes(url)) candidates.push(url);
+        };
+
+        if (item.kind === 'standard') {
+            add(item.url);
+            add(item.fullUrl);
+            add(item.previewUrl);
+            add(item.externalUrl);
+        } else if (this.isMobile) {
+            add(item.previewUrl);
+            add(item.url);
+            add(item.thumbUrl);
+        } else {
+            const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
+            if (ready) add(ready);
+            add(item.url);
+            add(item.previewUrl);
+            add(item.thumbUrl);
+            if (!item.url && item.file && (!item.fullUrl || item.downscaled)) {
+                try {
+                    const res = await this.host.resolveHeicInline(item.file, true);
+                    item.url = res.url;
+                    item.fullUrl = res.fullUrl;
+                    item.downscaled = res.downscaled;
+                    if (!item.thumbUrl) item.thumbUrl = res.url;
+                    const liveIdx = this.items.indexOf(item);
+                    if (liveIdx >= 0 && !this.closed) {
+                        this.updateThumbnailVisual(liveIdx, res.url);
+                    }
+                    if (res.fullUrl) candidates.unshift(res.fullUrl);
+                    if (res.url) candidates.unshift(res.url);
+                } catch {
+                    // Fall back to any existing URL below.
+                }
+            }
+        }
+
+        for (const url of candidates) {
+            try {
+                const img = await this.loadImageElement(url);
+                return { source: img, width: img.naturalWidth, height: img.naturalHeight };
+            } catch {
+                // Try the next candidate URL.
+            }
+        }
+
+        return { source: null, width: 0, height: 0 };
+    }
+
     private async renderCurrentImageToBlob(
         item: LightboxItem,
         mime: 'image/png' | 'image/jpeg',
         quality?: number,
-        watermark = ''
+        watermark = '',
+        rotationDeg?: number
     ): Promise<Blob | null> {
-        const normRot = ((this.rotation % 360) + 360) % 360;
+        const rawRot = rotationDeg !== undefined
+            ? rotationDeg
+            : (item === this.currentItem ? this.rotation : this.getStoredRotation(item));
+        const normRot = ((rawRot % 360) + 360) % 360;
         const drawSource = async (source: CanvasImageSource, w: number, h: number): Promise<Blob | null> => {
+            if (w <= 0 || h <= 0) return null;
             const swap = normRot === 90 || normRot === 270;
             const canvas = activeDocument.createElement('canvas');
             canvas.width = swap ? h : w;
@@ -2171,22 +2365,32 @@ export class ImageLightbox {
             }
         };
 
+        const drawable = await this.loadDrawableForItem(item);
         try {
-            const blob = await drawSource(this.imgEl, this.imgEl.naturalWidth, this.imgEl.naturalHeight);
-            if (blob && blob.size > 0) return blob;
+            if (drawable.source) {
+                const blob = await drawSource(drawable.source, drawable.width, drawable.height);
+                if (blob && blob.size > 0) return blob;
+            }
         } catch {
             // Likely a CORS-tainted external image; retry via Obsidian requestUrl below.
+        } finally {
+            drawable.close?.();
         }
 
         const remoteUrl = item.externalUrl || item.url;
         if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
-            const res = await requestUrl({ url: remoteUrl });
-            const rawBlob = new Blob([res.arrayBuffer]);
-            const bmp = await createImageBitmap(rawBlob);
             try {
-                return await drawSource(bmp, bmp.width, bmp.height);
-            } finally {
-                bmp.close();
+                const res = await requestUrl({ url: remoteUrl });
+                const rawBlob = new Blob([res.arrayBuffer]);
+                const bmp = await createImageBitmap(rawBlob);
+                try {
+                    const blob = await drawSource(bmp, bmp.width, bmp.height);
+                    return blob && blob.size > 0 ? blob : null;
+                } finally {
+                    bmp.close();
+                }
+            } catch {
+                return null;
             }
         }
         return null;
@@ -3303,7 +3507,7 @@ export class ImageLightbox {
 
     /* ---- Compare Two Images (#5) ------------------------------------------ */
 
-    private openCompare() {
+    private openCompare(rightIndexParam?: number) {
         const msg = getMessages();
         if (this.items.length < 2) {
             this.showToast(msg.compareNeedTwo);
@@ -3348,7 +3552,12 @@ export class ImageLightbox {
             }
         }));
 
-        const rightIndex = (this.currentIndex + 1) % this.items.length;
+        const rightIndex = rightIndexParam !== undefined
+            && rightIndexParam >= 0
+            && rightIndexParam < this.items.length
+            && rightIndexParam !== this.currentIndex
+            ? rightIndexParam
+            : (this.currentIndex + 1) % this.items.length;
         this.compareOverlay.open(options, this.currentIndex, rightIndex);
     }
 
@@ -3438,21 +3647,18 @@ export class ImageLightbox {
         this.closeAllPopovers();
         this.cancelInlineRename();
         if (this.infoOpen) this.toggleInfo(false);
+        if (this.shortcutsOverlay?.isOpen()) {
+            this.shortcutsOverlay.close();
+            this.shortcutsBtn?.setAttribute('aria-expanded', 'false');
+        }
 
         if (!this.gridOverlay) {
             this.gridOverlay = new GalleryGridOverlay(
                 this.root,
-                {
-                    title: msg.gridTitle,
-                    searchPlaceholder: msg.gridSearchPlaceholder,
-                    emptyResult: msg.gridEmptyResult,
-                    close: msg.closeShortcut,
-                    countLabel: msg.gridCountLabel
-                },
-                selectedIndex => {
-                    this.goTo(selectedIndex);
-                },
+                getMessages(),
+                (index, opts) => this.handleGridSelect(index, opts),
                 () => {
+                    this.gridBtn?.setAttribute('aria-expanded', 'false');
                     if (!this.closed) {
                         try {
                             this.root.focus({ preventScroll: true });
@@ -3460,13 +3666,67 @@ export class ImageLightbox {
                             // Ignore focus errors.
                         }
                     }
+                },
+                {
+                    isMobile: this.isMobile,
+                    settings: this.getGridSettingsSnapshot(),
+                    onSettingsChange: patch => {
+                        Object.assign(this.host.settings, patch);
+                        void this.host.saveSettings?.();
+                    },
+                    getInitialRotations: () => {
+                        const map = new Map<number, number>();
+                        this.items.forEach((it, i) => {
+                            map.set(i, this.getStoredRotation(it));
+                        });
+                        return map;
+                    },
+                    getCurrentScope: () => this.currentScope,
+                    actions: this.buildGridActions()
                 }
             );
         }
 
-        const gridItems: GalleryGridItem[] = this.items.map((item, idx) => ({
+        this.gridOverlay.open(this.buildGridItems(), this.currentIndex);
+        this.gridBtn?.setAttribute('aria-expanded', 'true');
+    }
+
+    private handleGridSelect(index: number, opts?: GalleryGridSelectOptions) {
+        if (index < 0 || index >= this.items.length) return;
+        if (opts?.compareWithCurrent) {
+            if (index === this.currentIndex) return;
+            this.openCompare(index);
+            return;
+        }
+        if (index !== this.currentIndex) {
+            this.goTo(index);
+        }
+        if (opts?.startSlideshow) {
+            this.closeAllPopovers();
+            this.slideshow?.start();
+            return;
+        }
+        if (opts?.openInfo) {
+            this.toggleInfo(true);
+        }
+    }
+
+    private buildGridItems(): GalleryGridItem[] {
+        return this.items.map((item, idx) => ({
             id: item.id,
             name: item.name,
+            originalIndex: idx,
+            ext: extractExt(item.name),
+            mtime: item.file?.stat?.mtime,
+            size: item.file?.stat?.size,
+            canTrash: Boolean(item.file && this.host.app),
+            canRename: Boolean(item.file && this.host.app),
+            canMove: Boolean(item.file && this.host.app),
+            canReveal: Platform.isDesktopApp && Boolean(item.file || item.externalUrl),
+            canOpenExternal: Platform.isDesktopApp && Boolean(item.file || item.externalUrl),
+            canCopyPath: Boolean(item.file || item.externalUrl),
+            canCopyEmbed: Boolean(item.file?.path),
+            canCopyBase64: Boolean(item.file),
             initialThumbUrl: item.thumbUrl || (item.kind === 'standard' && item.file ? undefined : (item.url || item.previewUrl)),
             resolveThumb: async () => {
                 if (item.kind === 'standard') {
@@ -3489,8 +3749,9 @@ export class ImageLightbox {
                     const thumb = await this.host.resolveHeicQuickThumb(item.file);
                     if (thumb && !item.thumbUrl) {
                         item.thumbUrl = thumb;
-                        if (!this.closed) {
-                            this.updateThumbnailVisual(idx, thumb);
+                        const liveIdx = this.items.indexOf(item);
+                        if (liveIdx >= 0 && !this.closed) {
+                            this.updateThumbnailVisual(liveIdx, thumb);
                         }
                     }
                     return thumb ?? item.previewUrl ?? null;
@@ -3499,8 +3760,472 @@ export class ImageLightbox {
                 }
             }
         }));
+    }
 
-        this.gridOverlay.open(gridItems, this.currentIndex);
+    private buildGridActions(): GalleryGridHostActions {
+        return {
+            onCycleBackground: () => this.cycleBackground(),
+            onRotate: (index, delta) => this.gridRotate(index, delta),
+            onCopyEmbed: index => this.gridCopyEmbed(index),
+            onCopyPath: index => this.gridCopyPath(index),
+            onCopyImage: index => this.gridCopyImage(index),
+            onCopyBase64: index => this.gridCopyBase64(index),
+            onExportCopy: index => this.gridExportCopy(index),
+            onRevealInExplorer: index => this.gridReveal(index),
+            onOpenExternal: index => this.gridOpenExternal(index),
+            onCopyBatchEmbeds: indices => this.gridCopyBatchEmbeds(indices),
+            onCopyBatchPaths: indices => this.gridCopyBatchPaths(indices),
+            onRename: (index, newBase) => this.gridRename(index, newBase),
+            onMove: (indices, folderPath) => this.gridMove(indices, folderPath),
+            onTrash: (indices, removeEmbeds) => this.gridTrash(indices, removeEmbeds),
+            resolvePreview: (index, signal, allowFullDecode) => this.gridResolvePreview(index, signal, allowFullDecode)
+        };
+    }
+
+    private getGridSettingsSnapshot(): GalleryGridPreferences {
+        const s = this.host.settings;
+        return {
+            gridTileSize: s.gridTileSize,
+            gridMobileTileSize: s.gridMobileTileSize,
+            gridFitMode: s.gridFitMode,
+            gridShowFilenames: s.gridShowFilenames,
+            gridDensity: s.gridDensity,
+            gridDefaultSort: s.gridDefaultSort,
+            gridGroupByDate: s.gridGroupByDate,
+            gridHoverPreview: s.gridHoverPreview
+        };
+    }
+
+    private gridRotate(index: number, deltaDeg: number): number {
+        const item = this.items[index];
+        if (!item) return 0;
+        const base = index === this.currentIndex ? this.rotation : this.getStoredRotation(item);
+        const norm = ((base + deltaDeg) % 360 + 360) % 360;
+        this.itemRotations.set(item.id, norm);
+        if (index === this.currentIndex) {
+            this.rotation = norm;
+            this.shareReady = null;
+            this.livePhoto?.setRotation(norm);
+            if (this.scale > 1.001) this.clampPan();
+            this.applyTransform(true);
+            this.updateStatusBadge();
+        }
+        return norm;
+    }
+
+    private getItemPath(item: LightboxItem | undefined): string | null {
+        if (!item) return null;
+        if (item.file?.path) return item.file.path;
+        if (item.externalUrl) return item.externalUrl;
+        return null;
+    }
+
+    private async gridCopyEmbed(index: number): Promise<GridActionResult> {
+        const msg = getMessages();
+        const item = this.items[index];
+        const path = item?.file?.path;
+        if (!path) return { ok: false, message: msg.copyTextFailed };
+        const ok = await this.copyText(`![[${path}]]`);
+        return ok ? { ok: true, message: msg.embedLinkCopied } : { ok: false, message: msg.copyTextFailed };
+    }
+
+    private async gridCopyPath(index: number): Promise<GridActionResult> {
+        const msg = getMessages();
+        const path = this.getItemPath(this.items[index]);
+        if (!path) return { ok: false, message: msg.noticeCopyFailed };
+        const ok = await this.copyText(path);
+        return ok ? { ok: true, message: msg.noticeCopied } : { ok: false, message: msg.noticeCopyFailed };
+    }
+
+    private async gridCopyBatchEmbeds(indices: number[]): Promise<GridActionResult> {
+        const msg = getMessages();
+        const links: string[] = [];
+        for (const index of indices) {
+            const path = this.items[index]?.file?.path;
+            if (path) links.push(`![[${path}]]`);
+        }
+        if (links.length === 0) return { ok: false, message: msg.copyTextFailed };
+        const ok = await this.copyText(links.join('\n'));
+        return ok
+            ? { ok: true, message: msg.gridCopiedEmbeds(links.length) }
+            : { ok: false, message: msg.copyTextFailed };
+    }
+
+    private async gridCopyBatchPaths(indices: number[]): Promise<GridActionResult> {
+        const msg = getMessages();
+        const paths: string[] = [];
+        for (const index of indices) {
+            const path = this.getItemPath(this.items[index]);
+            if (path) paths.push(path);
+        }
+        if (paths.length === 0) return { ok: false, message: msg.copyTextFailed };
+        const ok = await this.copyText(paths.join('\n'));
+        return ok
+            ? { ok: true, message: msg.gridCopiedPaths(paths.length) }
+            : { ok: false, message: msg.copyTextFailed };
+    }
+
+    private async gridCopyImage(index: number): Promise<GridActionResult> {
+        const msg = getMessages();
+        const item = this.items[index];
+        if (!item) return { ok: false, message: msg.copyFailed };
+        try {
+            const blob = await this.renderCurrentImageToBlob(item, 'image/png');
+            if (!blob) return { ok: false, message: msg.copyFailed };
+            const status = await this.writePngBlobToClipboard(blob);
+            return status === 'ok'
+                ? { ok: true, message: msg.copiedToClipboard }
+                : { ok: false, message: msg.copyNotSupported };
+        } catch {
+            return { ok: false, message: msg.copyFailed };
+        }
+    }
+
+    private async gridCopyBase64(index: number): Promise<GridActionResult> {
+        const msg = getMessages();
+        const item = this.items[index];
+        const file = item?.file;
+        const app = this.host.app;
+        if (!file || !app) return { ok: false, message: msg.noticeCopyFailed };
+        if ((file.stat?.size ?? 0) > 20 * 1024 * 1024) {
+            return { ok: false, message: msg.noticeBase64TooLarge };
+        }
+        try {
+            const buffer = await app.vault.readBinary(file);
+            const base64 = arrayBufferToBase64(buffer);
+            const mime = gridMimeForExtension(file.extension || extractExt(file.name));
+            const ok = await this.copyText(`data:${mime};base64,${base64}`);
+            return ok
+                ? { ok: true, message: msg.noticeBase64Copied }
+                : { ok: false, message: msg.copyFailed };
+        } catch {
+            return { ok: false, message: msg.copyFailed };
+        }
+    }
+
+    private async gridExportCopy(index: number): Promise<GridActionResult> {
+        const msg = getMessages();
+        const item = this.items[index];
+        if (!item) return { ok: false, message: msg.exportFailed };
+        try {
+            const blob = await this.renderCurrentImageToBlob(item, 'image/jpeg', 0.92, this.exportWatermarkText());
+            if (!blob) return { ok: false, message: msg.exportFailed };
+            const fileName = `${this.fileBaseName(item)}.jpg`;
+            if (this.isMobile) {
+                try {
+                    const shared = await this.tryShareFile(blob, fileName, item.name);
+                    if (shared) return { ok: true, message: msg.exportSaved(fileName) };
+                } catch (err) {
+                    const name = (err as { name?: string } | null)?.name;
+                    if (name === 'AbortError') return { ok: false, message: msg.shareCancelled };
+                    return { ok: false, message: msg.shareFailed };
+                }
+            }
+            this.triggerDownload(blob, fileName);
+            return { ok: true, message: msg.exportSaved(fileName) };
+        } catch {
+            return { ok: false, message: msg.exportFailed };
+        }
+    }
+
+    private gridReveal(index: number): void {
+        const item = this.items[index];
+        if (item?.file) this.host.revealInFolder(item.file);
+    }
+
+    private gridOpenExternal(index: number): void {
+        const item = this.items[index];
+        if (!item) return;
+        if (item.file) {
+            this.host.openExternalFile(item.file);
+            return;
+        }
+        if (Platform.isDesktopApp && item.externalUrl) {
+            try {
+                activeWindow.open(item.externalUrl, '_blank', 'noopener,noreferrer');
+            } catch {
+                // Ignore popup failures.
+            }
+        }
+    }
+
+    private migrateItemIdentity(item: LightboxItem, oldId: string, oldPath: string, newFile: TFile): void {
+        const newPath = newFile.path;
+        const newId = oldPath && oldId.includes(oldPath)
+            ? oldId.split(oldPath).join(newPath)
+            : `${oldId}@${newPath}`;
+        if (newId !== oldId) {
+            const migrateSet = (set: Set<string>) => {
+                if (set.has(oldId)) {
+                    set.delete(oldId);
+                    set.add(newId);
+                }
+            };
+            migrateSet(this.fullRequestedIds);
+            migrateSet(this.retriedEvictedIds);
+            migrateSet(this.thumbRequestedIds);
+            migrateSet(this.preloadedUrls);
+            if (this.itemRotations.has(oldId)) {
+                const rot = this.itemRotations.get(oldId) ?? 0;
+                this.itemRotations.delete(oldId);
+                this.itemRotations.set(newId, rot);
+            }
+            item.id = newId;
+        }
+        item.file = newFile;
+        item.name = newFile.name;
+    }
+
+    private async gridRename(index: number, newBase: string): Promise<GridRenameResult> {
+        const item = this.items[index];
+        const app = this.host.app;
+        if (!item?.file || !app) return { ok: false, error: 'failed' };
+        const oldId = item.id;
+        const oldPath = item.file.path;
+        try {
+            const result = await renameVaultImage(app, item.file, newBase);
+            if (!result.ok) return { ok: false, error: result.reason };
+            this.migrateItemIdentity(item, oldId, oldPath, result.file);
+            this.shareReady = null;
+            const tile = this.thumbEls[index];
+            if (tile) {
+                tile.setAttribute('title', `${index + 1}. ${result.file.name}`);
+                tile.setAttribute('aria-label', result.file.name);
+            }
+            if (this.gridOverlay?.isOpen()) {
+                this.gridOverlay.refreshItems(this.buildGridItems(), this.currentIndex, { type: 'rename' });
+            }
+            if (index === this.currentIndex) {
+                this.updateChrome();
+                if (this.infoOpen) void this.refreshInfoPanel();
+            }
+            return { ok: true, name: result.file.name };
+        } catch {
+            return { ok: false, error: 'failed' };
+        }
+    }
+
+    private normalizeGridFolderPath(raw: string): string {
+        return raw.trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/+|\/+$/g, '');
+    }
+
+    private async gridMove(indices: number[], folderPath: string): Promise<GridMoveResult> {
+        const app = this.host.app;
+        if (!app) return { ok: false, moved: 0, failed: 0, error: 'noApp' };
+        const normalized = this.normalizeGridFolderPath(folderPath);
+        if (normalized) {
+            const target = app.vault.getAbstractFileByPath(normalized);
+            if (!target || !Array.isArray((target as unknown as { children?: unknown }).children)) {
+                return { ok: false, moved: 0, failed: 0, error: 'invalid' };
+            }
+        }
+        const unique = Array.from(new Set(indices)).filter(i => i >= 0 && i < this.items.length && Boolean(this.items[i]?.file));
+        if (unique.length === 0) return { ok: false, moved: 0, failed: 0, error: 'invalid' };
+        const parentOf = (file: TFile): string => (file.parent && !file.parent.isRoot() ? file.parent.path : '');
+        const candidates = unique.filter(i => parentOf(this.items[i].file!) !== normalized);
+        if (candidates.length === 0) return { ok: false, moved: 0, failed: 0, error: 'same' };
+
+        let moved = 0;
+        let failed = 0;
+        const movedIndices = new Set<number>();
+        const movedItems: LightboxItem[] = [];
+        const movedPaths = new Set<string>();
+        for (const idx of candidates) {
+            const item = this.items[idx];
+            const file = item.file;
+            if (!file) {
+                failed++;
+                continue;
+            }
+            const destPath = normalized ? `${normalized}/${file.name}` : file.name;
+            const existing = app.vault.getAbstractFileByPath(destPath);
+            if (existing && existing !== file) {
+                failed++;
+                continue;
+            }
+            const oldId = item.id;
+            const oldPath = file.path;
+            try {
+                await app.fileManager.renameFile(file, destPath);
+                const after = app.vault.getAbstractFileByPath(destPath);
+                const newFile = after instanceof TFile ? after : file;
+                this.migrateItemIdentity(item, oldId, oldPath, newFile);
+                this.shareReady = null;
+                moved++;
+                movedIndices.add(idx);
+                movedItems.push(item);
+                movedPaths.add(oldPath);
+            } catch {
+                failed++;
+            }
+        }
+        if (moved === 0) return { ok: false, moved: 0, failed, error: 'failed' };
+
+        if (this.currentScope === 'folder') {
+            // Images moved out of the folder gallery leave the current scope.
+            this.initialNoteItems = this.initialNoteItems.filter(it => {
+                if (movedItems.includes(it)) return false;
+                if (it.file && movedPaths.has(it.file.path)) return false;
+                return true;
+            });
+            const keptItems: LightboxItem[] = [];
+            const keptOld: number[] = [];
+            for (let i = 0; i < this.items.length; i++) {
+                if (movedIndices.has(i)) continue;
+                keptItems.push(this.items[i]);
+                keptOld.push(i);
+            }
+            if (keptItems.length === 0) {
+                this.gridOverlay?.close();
+                this.close();
+                return { ok: true, moved, failed };
+            }
+            const pos = keptOld.indexOf(this.currentIndex);
+            const newCurrent = pos >= 0
+                ? pos
+                : Math.min(keptOld.filter(i => i < this.currentIndex).length, keptItems.length - 1);
+            this.items = keptItems;
+            this.currentIndex = newCurrent;
+            this.rebuildFilmstripTiles();
+            this.syncMultiImageControls();
+            this.syncDockVisibility();
+            this.syncFilmstripButtonState();
+            this.resetTransform(false);
+            this.showCurrentItem();
+            if (this.gridOverlay?.isOpen()) {
+                this.gridOverlay.refreshItems(this.buildGridItems(), this.currentIndex, {
+                    type: 'move',
+                    keptOriginalIndices: keptOld
+                });
+            }
+        } else if (this.gridOverlay?.isOpen()) {
+            this.gridOverlay.refreshItems(this.buildGridItems(), this.currentIndex, { type: 'move' });
+        }
+        return { ok: true, moved, failed };
+    }
+
+    private async gridTrash(indices: number[], removeEmbeds: boolean): Promise<GridTrashResult> {
+        const app = this.host.app;
+        const unique = Array.from(new Set(indices)).filter(i => i >= 0 && i < this.items.length);
+        let trashed = 0;
+        let failed = 0;
+        let skipped = 0;
+        let removedEmbeds = 0;
+        if (!app) {
+            return { trashed: 0, failed: 0, skipped: unique.length, removedEmbeds: 0 };
+        }
+        const trashedIndices = new Set<number>();
+        const trashedItems: LightboxItem[] = [];
+        for (const idx of unique) {
+            const item = this.items[idx];
+            if (!item?.file) {
+                skipped++;
+                continue;
+            }
+            const res = await trashVaultImage(app, item.file, removeEmbeds);
+            if (res.trashed) {
+                trashed++;
+                removedEmbeds += res.removedEmbeds;
+                trashedIndices.add(idx);
+                trashedItems.push(item);
+            } else {
+                failed++;
+            }
+        }
+        if (trashed === 0) return { trashed: 0, failed, skipped, removedEmbeds: 0 };
+
+        const trashedPaths = new Set(trashedItems.map(it => it.file?.path).filter((p): p is string => Boolean(p)));
+        const trashedIds = new Set(trashedItems.map(it => it.id));
+        this.initialNoteItems = this.initialNoteItems.filter(it => {
+            if (trashedIds.has(it.id)) return false;
+            if (it.file && trashedPaths.has(it.file.path)) return false;
+            return true;
+        });
+        const keptItems: LightboxItem[] = [];
+        const keptOld: number[] = [];
+        for (let i = 0; i < this.items.length; i++) {
+            if (trashedIndices.has(i)) continue;
+            keptItems.push(this.items[i]);
+            keptOld.push(i);
+        }
+        if (keptItems.length === 0) {
+            this.gridOverlay?.close();
+            this.close();
+            return { trashed, failed, skipped, removedEmbeds };
+        }
+        const pos = keptOld.indexOf(this.currentIndex);
+        const newCurrent = pos >= 0
+            ? pos
+            : Math.min(keptOld.filter(i => i < this.currentIndex).length, keptItems.length - 1);
+        this.items = keptItems;
+        this.currentIndex = newCurrent;
+        this.rebuildFilmstripTiles();
+        this.syncMultiImageControls();
+        this.syncDockVisibility();
+        this.syncFilmstripButtonState();
+        this.resetTransform(false);
+        this.showCurrentItem();
+        if (this.gridOverlay?.isOpen()) {
+            this.gridOverlay.refreshItems(this.buildGridItems(), this.currentIndex, {
+                type: 'trash',
+                keptOriginalIndices: keptOld
+            });
+        }
+        return { trashed, failed, skipped, removedEmbeds };
+    }
+
+    private async gridResolvePreview(
+        index: number,
+        signal: AbortSignal,
+        allowFullDecode: boolean
+    ): Promise<GridPreviewResult | null> {
+        const item = this.items[index];
+        if (!item || signal.aborted) return null;
+        const aborted = () => signal.aborted;
+        if (item.kind === 'standard') {
+            const url = item.url || item.fullUrl || item.previewUrl || item.externalUrl || null;
+            return url ? { url, ownedByGrid: false } : null;
+        }
+        const canFull = allowFullDecode && !this.isMobile;
+        if (!canFull) {
+            if (item.thumbUrl) return { url: item.thumbUrl, ownedByGrid: false };
+            if (item.previewUrl) return { url: item.previewUrl, ownedByGrid: false };
+            if (item.url) return { url: item.url, ownedByGrid: false };
+            if (!item.file) return null;
+            try {
+                const thumb = await this.host.resolveHeicQuickThumb(item.file);
+                if (aborted()) return null;
+                if (thumb) {
+                    if (!item.thumbUrl) item.thumbUrl = thumb;
+                    return { url: thumb, ownedByGrid: false };
+                }
+            } catch {
+                // Fall through to existing preview/url below.
+            }
+            const fallback = item.previewUrl || item.url || null;
+            return fallback ? { url: fallback, ownedByGrid: false } : null;
+        }
+        const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
+        if (ready) return { url: ready, ownedByGrid: false };
+        if (item.previewUrl) return { url: item.previewUrl, ownedByGrid: false };
+        if (!item.file) return item.url ? { url: item.url, ownedByGrid: false } : null;
+        try {
+            const res = await this.host.resolveHeicInline(item.file, true);
+            if (aborted()) return null;
+            item.url = res.url;
+            item.fullUrl = res.fullUrl;
+            item.downscaled = res.downscaled;
+            if (!item.thumbUrl) item.thumbUrl = res.url;
+            const liveIdx = this.items.indexOf(item);
+            if (liveIdx >= 0 && !this.closed) {
+                this.updateThumbnailVisual(liveIdx, res.url);
+            }
+            const url = res.fullUrl || res.url || item.url;
+            return url ? { url, ownedByGrid: false } : null;
+        } catch {
+            const fallback = item.url || item.previewUrl || item.thumbUrl || null;
+            return fallback ? { url: fallback, ownedByGrid: false } : null;
+        }
     }
 
     /* ---- Keyboard Shortcuts Cheatsheet (?) -------------------------------- */
