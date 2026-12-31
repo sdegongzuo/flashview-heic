@@ -29,7 +29,10 @@ import {
     findImageBacklinks,
     formatGpsCoordinates,
     formatPhotoCaption,
+    freezeTrashNote,
+    freezeTrashTarget,
     renameVaultImage,
+    trashFrozenVaultImage,
     trashVaultImage
 } from './features/vault-actions';
 import { getMessages } from './i18n';
@@ -2277,9 +2280,23 @@ export class ImageLightbox {
             add(item.previewUrl);
             add(item.externalUrl);
         } else if (this.isMobile) {
-            add(item.previewUrl);
+            // Copy/export: use a real decoded body when available. Never silently
+            // export the EXIF/quick thumbnail as if it were the original image.
+            const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
+            if (ready) add(ready);
+            if (item.file && (!item.fullUrl || item.downscaled)) {
+                try {
+                    const res = await this.host.resolveHeicInline(item.file, true);
+                    item.url = res.url;
+                    item.fullUrl = res.fullUrl;
+                    item.downscaled = res.downscaled;
+                    if (res.fullUrl) add(res.fullUrl);
+                    if (res.url) add(res.url);
+                } catch {
+                    // Fall through to an already-decoded copy below.
+                }
+            }
             add(item.url);
-            add(item.thumbUrl);
         } else {
             const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
             if (ready) add(ready);
@@ -3351,6 +3368,7 @@ export class ImageLightbox {
         }
         const removeEmbeds = Boolean(this.trashRemoveEmbedsInput?.checked);
         const fileName = item.name;
+        const trashedPath = item.file.path;
         this.closeTrashConfirm();
 
         const msg = getMessages();
@@ -3360,18 +3378,31 @@ export class ImageLightbox {
             return;
         }
 
-        // Remove from initialNoteItems if present
-        this.initialNoteItems = this.initialNoteItems.filter(it => it.file?.path !== item.file?.path && it.id !== item.id);
-        this.items.splice(this.currentIndex, 1);
+        // Remove every reference to the trashed physical file, not just the current tile.
+        const removeIdxs = new Set<number>();
+        this.items.forEach((it, i) => {
+            if (i === this.currentIndex || it.id === item.id || (it.file && it.file.path === trashedPath)) {
+                removeIdxs.add(i);
+            }
+        });
+        this.initialNoteItems = this.initialNoteItems.filter(it => it.file?.path !== trashedPath && it.id !== item.id);
+        const kept: LightboxItem[] = [];
+        let nextIndex = 0;
+        let countedBefore = 0;
+        for (let i = 0; i < this.items.length; i++) {
+            if (removeIdxs.has(i)) continue;
+            if (i < this.currentIndex) countedBefore++;
+            kept.push(this.items[i]);
+        }
+        this.items = kept;
 
         if (this.items.length === 0) {
             this.close();
             return;
         }
 
-        if (this.currentIndex >= this.items.length) {
-            this.currentIndex = this.items.length - 1;
-        }
+        nextIndex = Math.min(Math.max(0, countedBefore), this.items.length - 1);
+        this.currentIndex = nextIndex;
         this.rebuildFilmstripTiles();
         this.syncMultiImageControls();
         this.syncDockVisibility();
@@ -3659,7 +3690,10 @@ export class ImageLightbox {
                 (index, opts) => this.handleGridSelect(index, opts),
                 () => {
                     this.gridBtn?.setAttribute('aria-expanded', 'false');
-                    if (!this.closed) {
+                    // Grid close() already restores previousFocus; only fall back to root
+                    // when focus was dropped to body or a detached element.
+                    const activeEl = activeDocument.activeElement as HTMLElement | null;
+                    if (!this.closed && (!activeEl || activeEl === activeDocument.body || !activeEl.isConnected)) {
                         try {
                             this.root.focus({ preventScroll: true });
                         } catch {
@@ -3738,10 +3772,10 @@ export class ImageLightbox {
                                 return thumb;
                             }
                         } catch {
-                            // Fall back to the full image URL.
+                            // Keep any existing thumbnail below; never mount the full original.
                         }
                     }
-                    return item.url ?? null;
+                    return item.thumbUrl ?? null;
                 }
                 if (item.thumbUrl || item.url) return item.thumbUrl || item.url || null;
                 if (!item.file) return item.previewUrl ?? null;
@@ -3976,26 +4010,72 @@ export class ImageLightbox {
         item.name = newFile.name;
     }
 
+    /** Collects every item (current scope + original note scope) pointing at `file`, with its current id. */
+    private collectItemsForFile(file: TFile): Array<{ item: LightboxItem; oldId: string }> {
+        const seen = new Set<LightboxItem>();
+        const out: Array<{ item: LightboxItem; oldId: string }> = [];
+        for (const list of [this.items, this.initialNoteItems]) {
+            for (const it of list) {
+                if (seen.has(it)) continue;
+                const same = it.file === file || Boolean(file.path && it.file && it.file.path === file.path);
+                if (!same) continue;
+                seen.add(it);
+                out.push({ item: it, oldId: it.id });
+            }
+        }
+        return out;
+    }
+
+    /** Migrates identity/caches for items collected before a rename/move and refreshes stale standard URLs. */
+    private migrateCollectedItems(
+        collected: Array<{ item: LightboxItem; oldId: string }>,
+        oldPath: string,
+        newFile: TFile,
+        app: App
+    ): void {
+        for (const entry of collected) {
+            this.migrateItemIdentity(entry.item, entry.oldId, oldPath, newFile);
+            if (entry.item.kind === 'standard' && typeof app.vault.getResourcePath === 'function') {
+                try {
+                    entry.item.url = app.vault.getResourcePath(newFile);
+                    entry.item.fullUrl = undefined;
+                    entry.item.previewUrl = undefined;
+                    entry.item.thumbUrl = undefined;
+                } catch {
+                    // Keep existing URLs if resource path resolution fails.
+                }
+            }
+        }
+    }
+
     private async gridRename(index: number, newBase: string): Promise<GridRenameResult> {
         const item = this.items[index];
         const app = this.host.app;
         if (!item?.file || !app) return { ok: false, error: 'failed' };
-        const oldId = item.id;
-        const oldPath = item.file.path;
+        const file = item.file;
+        const oldPath = file.path;
+        if (app.vault.getAbstractFileByPath(oldPath) !== file) return { ok: false, error: 'failed' };
+        const collected = this.collectItemsForFile(file);
         try {
-            const result = await renameVaultImage(app, item.file, newBase);
+            const result = await renameVaultImage(app, file, newBase);
             if (!result.ok) return { ok: false, error: result.reason };
-            this.migrateItemIdentity(item, oldId, oldPath, result.file);
+            this.migrateCollectedItems(collected, oldPath, result.file, app);
             this.shareReady = null;
-            const tile = this.thumbEls[index];
-            if (tile) {
-                tile.setAttribute('title', `${index + 1}. ${result.file.name}`);
-                tile.setAttribute('aria-label', result.file.name);
+            const touched = new Set(collected.map(entry => entry.item));
+            for (let i = 0; i < this.items.length; i++) {
+                const it = this.items[i];
+                if (!touched.has(it)) continue;
+                const tile = this.thumbEls[i];
+                if (tile) {
+                    tile.setAttribute('title', `${i + 1}. ${it.name}`);
+                    tile.setAttribute('aria-label', it.name);
+                }
             }
             if (this.gridOverlay?.isOpen()) {
                 this.gridOverlay.refreshItems(this.buildGridItems(), this.currentIndex, { type: 'rename' });
             }
-            if (index === this.currentIndex) {
+            const current = this.items[this.currentIndex];
+            if (current && touched.has(current)) {
                 this.updateChrome();
                 if (this.infoOpen) void this.refreshInfoPanel();
             }
@@ -4022,18 +4102,25 @@ export class ImageLightbox {
         const unique = Array.from(new Set(indices)).filter(i => i >= 0 && i < this.items.length && Boolean(this.items[i]?.file));
         if (unique.length === 0) return { ok: false, moved: 0, failed: 0, error: 'invalid' };
         const parentOf = (file: TFile): string => (file.parent && !file.parent.isRoot() ? file.parent.path : '');
-        const candidates = unique.filter(i => parentOf(this.items[i].file!) !== normalized);
+        // Deduplicate selected tiles by physical file so duplicate embeds move once.
+        const files: TFile[] = [];
+        const seenPaths = new Set<string>();
+        for (const idx of unique) {
+            const file = this.items[idx].file!;
+            if (seenPaths.has(file.path)) continue;
+            seenPaths.add(file.path);
+            files.push(file);
+        }
+        const candidates = files.filter(file => parentOf(file) !== normalized);
         if (candidates.length === 0) return { ok: false, moved: 0, failed: 0, error: 'same' };
 
         let moved = 0;
         let failed = 0;
-        const movedIndices = new Set<number>();
-        const movedItems: LightboxItem[] = [];
-        const movedPaths = new Set<string>();
-        for (const idx of candidates) {
-            const item = this.items[idx];
-            const file = item.file;
-            if (!file) {
+        const movedItems = new Set<LightboxItem>();
+        for (const file of candidates) {
+            const oldPath = file.path;
+            // Re-verify target identity right before moving.
+            if (app.vault.getAbstractFileByPath(oldPath) !== file) {
                 failed++;
                 continue;
             }
@@ -4043,18 +4130,15 @@ export class ImageLightbox {
                 failed++;
                 continue;
             }
-            const oldId = item.id;
-            const oldPath = file.path;
+            const collected = this.collectItemsForFile(file);
             try {
                 await app.fileManager.renameFile(file, destPath);
                 const after = app.vault.getAbstractFileByPath(destPath);
                 const newFile = after instanceof TFile ? after : file;
-                this.migrateItemIdentity(item, oldId, oldPath, newFile);
+                this.migrateCollectedItems(collected, oldPath, newFile, app);
                 this.shareReady = null;
                 moved++;
-                movedIndices.add(idx);
-                movedItems.push(item);
-                movedPaths.add(oldPath);
+                for (const entry of collected) movedItems.add(entry.item);
             } catch {
                 failed++;
             }
@@ -4062,16 +4146,13 @@ export class ImageLightbox {
         if (moved === 0) return { ok: false, moved: 0, failed, error: 'failed' };
 
         if (this.currentScope === 'folder') {
-            // Images moved out of the folder gallery leave the current scope.
-            this.initialNoteItems = this.initialNoteItems.filter(it => {
-                if (movedItems.includes(it)) return false;
-                if (it.file && movedPaths.has(it.file.path)) return false;
-                return true;
-            });
+            // Images moved out of the folder gallery leave the current grid scope.
+            // Note-scope items (initialNoteItems) are kept: FileManager updates the
+            // note's links so the moved image is still referenced there.
             const keptItems: LightboxItem[] = [];
             const keptOld: number[] = [];
             for (let i = 0; i < this.items.length; i++) {
-                if (movedIndices.has(i)) continue;
+                if (movedItems.has(this.items[i])) continue;
                 keptItems.push(this.items[i]);
                 keptOld.push(i);
             }
@@ -4114,38 +4195,64 @@ export class ImageLightbox {
         if (!app) {
             return { trashed: 0, failed: 0, skipped: unique.length, removedEmbeds: 0 };
         }
-        const trashedIndices = new Set<number>();
-        const trashedItems: LightboxItem[] = [];
+        // Deduplicate selected tiles by physical file: several embeds may point to the same TFile.
+        const files: TFile[] = [];
+        const seenPaths = new Set<string>();
         for (const idx of unique) {
-            const item = this.items[idx];
-            if (!item?.file) {
+            const file = this.items[idx]?.file;
+            if (!file) {
                 skipped++;
                 continue;
             }
-            const res = await trashVaultImage(app, item.file, removeEmbeds);
-            if (res.trashed) {
-                trashed++;
-                removedEmbeds += res.removedEmbeds;
-                trashedIndices.add(idx);
-                trashedItems.push(item);
-            } else {
+            if (seenPaths.has(file.path)) continue;
+            seenPaths.add(file.path);
+            files.push(file);
+        }
+        if (files.length === 0) return { trashed: 0, failed, skipped, removedEmbeds: 0 };
+
+        // Freeze the source note once at confirmation time; later active-file changes
+        // must never redirect embed cleanup to another note.
+        const frozenNote = freezeTrashNote(app, removeEmbeds);
+        const trashedPaths = new Set<string>();
+        const trashedIds = new Set<string>();
+        const trashedFiles = new Set<TFile>();
+        for (const file of files) {
+            const filePath = file.path;
+            const frozen = freezeTrashTarget(app, file, frozenNote);
+            if (!frozen) {
+                skipped++;
+                continue;
+            }
+            const collected = this.collectItemsForFile(file);
+            const res = await trashFrozenVaultImage(app, frozen);
+            if (!res.trashed) {
                 failed++;
+                continue;
+            }
+            trashed++;
+            removedEmbeds += res.removedEmbeds;
+            trashedPaths.add(filePath);
+            trashedFiles.add(file);
+            for (const entry of collected) {
+                trashedIds.add(entry.item.id);
+                trashedIds.add(entry.oldId);
             }
         }
         if (trashed === 0) return { trashed: 0, failed, skipped, removedEmbeds: 0 };
 
-        const trashedPaths = new Set(trashedItems.map(it => it.file?.path).filter((p): p is string => Boolean(p)));
-        const trashedIds = new Set(trashedItems.map(it => it.id));
         this.initialNoteItems = this.initialNoteItems.filter(it => {
             if (trashedIds.has(it.id)) return false;
-            if (it.file && trashedPaths.has(it.file.path)) return false;
+            if (it.file && (trashedPaths.has(it.file.path) || trashedFiles.has(it.file))) return false;
             return true;
         });
         const keptItems: LightboxItem[] = [];
         const keptOld: number[] = [];
         for (let i = 0; i < this.items.length; i++) {
-            if (trashedIndices.has(i)) continue;
-            keptItems.push(this.items[i]);
+            const it = this.items[i];
+            const isTrashed = trashedIds.has(it.id)
+                || Boolean(it.file && (trashedPaths.has(it.file.path) || trashedFiles.has(it.file)));
+            if (isTrashed) continue;
+            keptItems.push(it);
             keptOld.push(i);
         }
         if (keptItems.length === 0) {
@@ -4183,27 +4290,49 @@ export class ImageLightbox {
         if (!item || signal.aborted) return null;
         const aborted = () => signal.aborted;
         if (item.kind === 'standard') {
-            const url = item.url || item.fullUrl || item.previewUrl || item.externalUrl || null;
-            return url ? { url, ownedByGrid: false } : null;
+            if (allowFullDecode && !this.isMobile) {
+                const url = item.url || item.fullUrl || item.previewUrl || item.externalUrl || null;
+                return url ? { url, ownedByGrid: false } : null;
+            }
+            // Peek/hover: thumbnails only. Never mount the original local image.
+            if (item.thumbUrl) return { url: item.thumbUrl, ownedByGrid: false };
+            if (!item.file) {
+                // External images have no separate thumbnail; reuse what the grid tile already shows.
+                const tileUrl = item.previewUrl || item.url || item.externalUrl || null;
+                return tileUrl ? { url: tileUrl, ownedByGrid: false } : null;
+            }
+            if (this.host.resolveStandardThumb) {
+                try {
+                    const thumb = await this.host.resolveStandardThumb(item.file);
+                    if (aborted()) return null;
+                    if (thumb) {
+                        item.thumbUrl = thumb;
+                        return { url: thumb, ownedByGrid: false };
+                    }
+                } catch {
+                    // No thumbnail available: do not fall back to the full image.
+                }
+            }
+            return null;
         }
         const canFull = allowFullDecode && !this.isMobile;
         if (!canFull) {
+            // Peek/hover: thumbnails only, never the full decoded body.
             if (item.thumbUrl) return { url: item.thumbUrl, ownedByGrid: false };
-            if (item.previewUrl) return { url: item.previewUrl, ownedByGrid: false };
-            if (item.url) return { url: item.url, ownedByGrid: false };
-            if (!item.file) return null;
-            try {
-                const thumb = await this.host.resolveHeicQuickThumb(item.file);
-                if (aborted()) return null;
-                if (thumb) {
-                    if (!item.thumbUrl) item.thumbUrl = thumb;
-                    return { url: thumb, ownedByGrid: false };
+            if (item.file) {
+                try {
+                    const thumb = await this.host.resolveHeicQuickThumb(item.file);
+                    if (aborted()) return null;
+                    if (thumb) {
+                        if (!item.thumbUrl) item.thumbUrl = thumb;
+                        return { url: thumb, ownedByGrid: false };
+                    }
+                } catch {
+                    // Fall back to a small EXIF preview if one exists.
                 }
-            } catch {
-                // Fall through to existing preview/url below.
             }
-            const fallback = item.previewUrl || item.url || null;
-            return fallback ? { url: fallback, ownedByGrid: false } : null;
+            if (item.previewUrl) return { url: item.previewUrl, ownedByGrid: false };
+            return null;
         }
         const ready = item.fullUrl || (item.url && !item.downscaled ? item.url : undefined);
         if (ready) return { url: ready, ownedByGrid: false };

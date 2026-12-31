@@ -8,6 +8,7 @@ import {
     clampTileSize,
     collectAvailableExts,
     computeGridNavTarget,
+    computeInitialRenderCount,
     computeRangeSelection,
     computeVisibleItems,
     computeWheelZoomSize,
@@ -16,8 +17,12 @@ import {
     extractExt,
     getAvailableSortModes,
     groupVisibleItemsByDate,
+    nextInitialFillCount,
+    pruneHiddenSelection,
     reconcileStateAfterRefresh,
     resolveActiveAfterFilter,
+    sameGroupKeys,
+    sameOriginalOrder,
     stepTileSize,
     type GridDateGroup,
     type GridDensity,
@@ -193,6 +198,7 @@ export class GalleryGridOverlay {
     private observer: IntersectionObserver | null = null;
     private unloadObserver: IntersectionObserver | null = null;
     private sentinelObserver: IntersectionObserver | null = null;
+    private initialFillRaf: number | null = null;
 
     private items: GalleryGridItem[] = [];
     private itemByOriginal = new Map<number, GalleryGridItem>();
@@ -246,7 +252,8 @@ export class GalleryGridOverlay {
     private tileRecords = new Map<number, TileRecord>();
     private resolvedUrls = new Map<string, string>();
     private retriedBlobIds = new Set<string>();
-    private loadingIds = new Set<string>();
+    // Keyed by originalIndex (stable across in-place rename/move where item.id changes).
+    private loadingIndices = new Set<number>();
     private loadQueue: Array<{ item: GalleryGridItem; imgBox: HTMLElement; token: number }> = [];
     private activeThumbBoxes = new Set<HTMLElement>();
     private activeLoads = 0;
@@ -332,7 +339,7 @@ export class GalleryGridOverlay {
         this.openToken++;
         this.isComposing = false;
         this.suppressClickUntil = 0;
-        this.loadingIds.clear();
+        this.loadingIndices.clear();
         this.retriedBlobIds.clear();
         this.resolvedUrls.clear();
         this.loadQueue = [];
@@ -456,6 +463,10 @@ export class GalleryGridOverlay {
         this.unloadObserver = null;
         this.sentinelObserver?.disconnect();
         this.sentinelObserver = null;
+        if (this.initialFillRaf !== null) {
+            activeWindow.cancelAnimationFrame(this.initialFillRaf);
+            this.initialFillRaf = null;
+        }
         activeWindow.removeEventListener('resize', this.onWindowResize);
 
         const overlay = this.overlayEl;
@@ -488,7 +499,7 @@ export class GalleryGridOverlay {
         this.hoverImg = null;
         this.hoverNameEl = null;
 
-        this.loadingIds.clear();
+        this.loadingIndices.clear();
         this.loadQueue = [];
         this.activeThumbBoxes.clear();
         this.resolvedUrls.clear();
@@ -936,38 +947,60 @@ export class GalleryGridOverlay {
         this.renderPlan = plan;
     }
 
-    private applyFilters(opts?: { scrollActive?: boolean }): void {
-        if (!this.overlayEl) return;
+    private computeFilterProjection(): {
+        sortMode: GridSortMode;
+        extFilter: string | null;
+        exts: GridExtCount[];
+        groups: GridDateGroup[] | null;
+        visibleItems: GridSourceItem[];
+        activeOriginalIndex: number | null;
+    } {
         const availableSort = getAvailableSortModes(this.items);
-        if (!availableSort.includes(this.sortMode)) this.sortMode = 'default';
+        const sortMode = availableSort.includes(this.sortMode) ? this.sortMode : 'default';
         const exts = collectAvailableExts(this.items);
-        if (this.extFilter && !exts.some(entry => entry.ext === this.extFilter)) {
-            this.extFilter = null;
-        }
+        const extFilter = this.extFilter && exts.some(entry => entry.ext === this.extFilter)
+            ? this.extFilter
+            : null;
         const sorted = computeVisibleItems(this.items, {
             query: this.appliedQuery,
-            extFilter: this.extFilter,
-            sortMode: this.sortMode,
+            extFilter,
+            sortMode,
             shuffleSeed: this.shuffleSeed
         });
-        if (this.groupByDate) {
-            const grouped = groupVisibleItemsByDate(sorted, Date.now());
-            this.groups = grouped.groups;
-            this.visibleItems = grouped.flatItems;
-        } else {
-            this.groups = null;
-            this.visibleItems = sorted;
-        }
-        const nextActive = resolveActiveAfterFilter(this.visibleItems, {
+        const grouped = this.groupByDate ? groupVisibleItemsByDate(sorted, Date.now()) : null;
+        const visibleItems = grouped ? grouped.flatItems : sorted;
+        const activeOriginalIndex = resolveActiveAfterFilter(visibleItems, {
             query: this.appliedQuery,
             currentOriginalIndex: this.currentOriginalIndex,
             activeOriginalIndex: this.activeOriginalIndex,
             userMovedInQuery: this.userMovedInQuery
         });
+        return {
+            sortMode,
+            extFilter,
+            exts,
+            groups: grouped ? grouped.groups : null,
+            visibleItems,
+            activeOriginalIndex
+        };
+    }
+
+    private applyFilters(opts?: { scrollActive?: boolean }): void {
+        if (!this.overlayEl) return;
+        const proj = this.computeFilterProjection();
+        this.sortMode = proj.sortMode;
+        this.extFilter = proj.extFilter;
+        this.groups = proj.groups;
+        this.visibleItems = proj.visibleItems;
+        // Destructive batch actions only ever act on items currently visible.
+        const pruned = pruneHiddenSelection(this.selected, this.visibleItems, this.selectionAnchor);
+        this.selected = pruned.selected;
+        this.selectionAnchor = pruned.anchor;
+        const nextActive = proj.activeOriginalIndex;
         this.activeOriginalIndex = nextActive;
         this.updateCountLabel();
         this.updateSortLabel();
-        this.renderExtChips(exts);
+        this.renderExtChips(proj.exts);
         this.buildRenderPlan();
         this.renderTiles();
         if (this.multiSelect) this.updateSelectionUi();
@@ -1025,6 +1058,10 @@ export class GalleryGridOverlay {
         this.unloadObserver = null;
         this.sentinelObserver?.disconnect();
         this.sentinelObserver = null;
+        if (this.initialFillRaf !== null) {
+            activeWindow.cancelAnimationFrame(this.initialFillRaf);
+            this.initialFillRaf = null;
+        }
         this.appendMoreTiles = null;
         this.loadQueue = [];
         this.activeThumbBoxes.clear();
@@ -1170,12 +1207,11 @@ export class GalleryGridOverlay {
             }
         };
 
-        const activePos = this.activeOriginalIndex === null
+        const activeOrig = this.activeOriginalIndex;
+        const activePos = activeOrig === null
             ? -1
-            : this.visibleItems.findIndex(item => item.originalIndex === this.activeOriginalIndex);
-        const initialLimit = activePos >= 0
-            ? Math.min(totalTiles, Math.max(GalleryGridOverlay.PAGE_SIZE, activePos + 60))
-            : Math.min(totalTiles, GalleryGridOverlay.PAGE_SIZE);
+            : this.visibleItems.findIndex(item => item.originalIndex === activeOrig);
+        const initialLimit = computeInitialRenderCount(totalTiles, GalleryGridOverlay.PAGE_SIZE);
         appendUpTo(initialLimit);
 
         if (this.renderedTiles < totalTiles) {
@@ -1190,6 +1226,24 @@ export class GalleryGridOverlay {
             } else {
                 appendUpTo(totalTiles);
             }
+        }
+
+        // If the initial active item sits far down, fill chunks across animation
+        // frames instead of building the whole prefix synchronously on first paint.
+        if (activePos >= this.renderedTiles) {
+            const stepFill = () => {
+                this.initialFillRaf = null;
+                if (token !== this.openToken || this.listEl !== list || this.overlayEl === null) return;
+                const next = nextInitialFillCount(this.renderedTiles, totalTiles, activePos, GalleryGridOverlay.PAGE_SIZE);
+                if (next <= this.renderedTiles) {
+                    this.scrollTileIntoView(activeOrig!, 'center');
+                    this.updateJumpButton();
+                    return;
+                }
+                appendUpTo(next);
+                this.initialFillRaf = activeWindow.requestAnimationFrame(stepFill);
+            };
+            this.initialFillRaf = activeWindow.requestAnimationFrame(stepFill);
         }
     }
 
@@ -1390,7 +1444,7 @@ export class GalleryGridOverlay {
             this.mountImage(imgBox, cached, item);
             return;
         }
-        if (this.loadingIds.has(item.id) || this.activeThumbBoxes.has(imgBox) || this.loadQueue.some(job => job.imgBox === imgBox)) return;
+        if (this.loadingIndices.has(item.originalIndex) || this.activeThumbBoxes.has(imgBox) || this.loadQueue.some(job => job.imgBox === imgBox)) return;
         this.loadQueue.push({ item, imgBox, token });
         this.pumpThumbs();
     }
@@ -1405,20 +1459,24 @@ export class GalleryGridOverlay {
                 this.mountImage(job.imgBox, cached, job.item);
                 continue;
             }
-            if (this.loadingIds.has(job.item.id)) continue;
-            this.loadingIds.add(job.item.id);
+            if (this.loadingIndices.has(job.item.originalIndex)) continue;
+            const origIndex = job.item.originalIndex;
+            this.loadingIndices.add(origIndex);
             this.activeThumbBoxes.add(job.imgBox);
             this.activeLoads++;
             void job.item.resolveThumb()
                 .then(url => {
-                    this.loadingIds.delete(job.item.id);
+                    this.loadingIndices.delete(origIndex);
                     if (!url) return;
                     if (job.token !== this.openToken) return;
-                    this.resolvedUrls.set(job.item.id, url);
-                    this.mountCachedForItem(job.item.id, url);
+                    // The item may have been renamed/moved in place while loading:
+                    // store and mount under its current id, not the queued wrapper's.
+                    const liveItem = this.itemByOriginal.get(origIndex) ?? job.item;
+                    this.resolvedUrls.set(liveItem.id, url);
+                    this.mountCachedForItem(liveItem.id, url);
                 })
                 .catch(() => {
-                    this.loadingIds.delete(job.item.id);
+                    this.loadingIndices.delete(origIndex);
                 })
                 .finally(() => {
                     this.activeThumbBoxes.delete(job.imgBox);
@@ -1847,21 +1905,46 @@ export class GalleryGridOverlay {
                         this.retriedBlobIds.delete(oldItem.id);
                         this.retriedBlobIds.add(newItem.id);
                     }
-                    if (this.loadingIds.has(oldItem.id)) {
-                        this.loadingIds.delete(oldItem.id);
-                        this.loadingIds.add(newItem.id);
-                    }
                 }
             }
             this.items = newItems;
             this.itemByOriginal = new Map(newItems.map(item => [item.originalIndex, item]));
+            this.currentOriginalIndex = newCurrentIndex;
+
+            // Rename/move can change filter matches, sort order, or date groups.
+            const proj = this.computeFilterProjection();
+            const structureUnchanged =
+                sameOriginalOrder(this.visibleItems, proj.visibleItems)
+                && sameGroupKeys(this.groups, proj.groups)
+                && proj.activeOriginalIndex === this.activeOriginalIndex;
+
+            if (!structureUnchanged) {
+                const prevActive = this.activeOriginalIndex;
+                const scroller = this.scrollerEl;
+                const prevScrollTop = scroller?.scrollTop ?? 0;
+                this.applyFilters({ scrollActive: false });
+                if (prevActive !== null && proj.visibleItems.some(item => item.originalIndex === prevActive)) {
+                    this.setActive(prevActive, { scroll: false });
+                }
+                if (scroller) {
+                    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                    scroller.scrollTop = Math.max(0, Math.min(prevScrollTop, maxScroll || prevScrollTop));
+                }
+                this.updateJumpButton();
+                return;
+            }
+
+            this.sortMode = proj.sortMode;
+            this.extFilter = proj.extFilter;
+            this.visibleItems = proj.visibleItems;
+            this.groups = proj.groups;
+            this.buildRenderPlan();
             for (let i = 0; i < newItems.length; i++) {
                 const newItem = newItems[i];
                 const tile = this.tileEls.get(newItem.originalIndex);
                 const record = this.tileRecords.get(newItem.originalIndex);
                 if (!tile || !record) continue;
                 record.item = newItem;
-                this.itemByOriginal.set(newItem.originalIndex, newItem);
                 const main = tile.querySelector('.heic-grid-tile-main');
                 const caption = tile.querySelector('.heic-grid-caption');
                 const img = tile.querySelector<HTMLImageElement>('img.heic-grid-thumb-img');
@@ -1875,7 +1958,6 @@ export class GalleryGridOverlay {
                 this.updateTileSelectionState(newItem.originalIndex);
                 this.applyTileRotation(tile, newItem.originalIndex);
             }
-            this.currentOriginalIndex = newCurrentIndex;
             // current marker may move if host changed current index; update classes on rendered tiles.
             for (const [orig, tile] of this.tileEls) {
                 const isCurrent = orig === this.currentOriginalIndex;
@@ -1884,7 +1966,7 @@ export class GalleryGridOverlay {
             }
             this.updateCountLabel();
             this.updateSortLabel();
-            this.renderExtChips(collectAvailableExts(this.items));
+            this.renderExtChips(proj.exts);
             this.updateSelectionUi();
             this.updateJumpButton();
             return;
@@ -2436,14 +2518,7 @@ export class GalleryGridOverlay {
         if (key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
-            const value = this.searchInputEl?.value ?? '';
-            if (value !== '') {
-                this.clearSearch(true);
-            } else if (this.appliedQuery !== '') {
-                this.clearSearch(true);
-            } else {
-                this.close();
-            }
+            this.handleEscape();
             return;
         }
         if (mod && !event.altKey && (key === '+' || key === '=')) {
@@ -2490,17 +2565,17 @@ export class GalleryGridOverlay {
         if (!scope) return [];
         const selector = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
         const nodes = Array.from(scope.querySelectorAll<HTMLElement>(selector));
+        const scopeInPortal = Boolean(this.portalEl && (scope === this.portalEl || this.portalEl.contains(scope)));
         return nodes.filter(el => {
             if (el.hasAttribute('disabled')) return false;
             if (el.getAttribute('aria-hidden') === 'true') return false;
             if (el.classList.contains('is-hidden')) return false;
             if (el.tabIndex < 0) return false;
             if (this.pureMode && this.overlayEl && !this.isMobile && !this.pureRevealed && el === this.pureRestoreBtn) return false;
-            if (el === this.portalEl || this.portalEl?.contains(el)) {
-                // Portal overlays handle their own focus trap.
+            if (!scopeInPortal && (el === this.portalEl || this.portalEl?.contains(el) || el.closest('.heic-grid-portal'))) {
+                // Portal overlays handle their own focus trap when trapping on the grid.
                 return false;
             }
-            if (el.closest('.heic-grid-portal')) return false;
             if (el.closest('.is-hidden')) return false;
             const rects = el.getClientRects();
             if (rects.length === 0) {
@@ -3027,7 +3102,7 @@ export class GalleryGridOverlay {
         const base = dot > 0 ? item.name.slice(0, dot) : item.name;
         const ext = dot > 0 ? item.name.slice(dot) : '';
 
-        const form = card.createEl('form', { cls: 'heic-grid-modal-body' });
+        const form = card.createEl('form', { cls: 'heic-grid-modal-body', attr: { id: 'heic-grid-rename-form' } });
         const label = form.createEl('label', { cls: 'heic-grid-field-label', text: msg.gridRenameLabel });
         const input = form.createEl('input', {
             cls: 'heic-grid-text-input heic-grid-rename-input',
@@ -3055,7 +3130,7 @@ export class GalleryGridOverlay {
         });
         const confirmBtn = actionsRow.createEl('button', {
             cls: 'heic-grid-modal-btn is-primary',
-            attr: { type: 'submit' },
+            attr: { type: 'submit', form: 'heic-grid-rename-form' },
             text: msg.renameConfirm
         });
         cancelBtn.addEventListener('click', event => {
@@ -3121,7 +3196,7 @@ export class GalleryGridOverlay {
         this.cancelHoverPreview();
         const prev = this.activeTileFocusTarget();
         const { card } = this.createModalShell('move', 'heic-grid-modal heic-grid-move-modal', msg.gridMoveTitle, prev);
-        const form = card.createEl('form', { cls: 'heic-grid-modal-body' });
+        const form = card.createEl('form', { cls: 'heic-grid-modal-body', attr: { id: 'heic-grid-move-form' } });
         form.createDiv({ cls: 'heic-grid-modal-desc', text: msg.gridMoveDesc(unique.length) });
         const label = form.createEl('label', { cls: 'heic-grid-field-label', text: msg.gridMoveTitle });
         const input = form.createEl('input', {
@@ -3148,7 +3223,7 @@ export class GalleryGridOverlay {
         });
         const confirmBtn = actionsRow.createEl('button', {
             cls: 'heic-grid-modal-btn is-primary',
-            attr: { type: 'submit' },
+            attr: { type: 'submit', form: 'heic-grid-move-form' },
             text: msg.gridMoveConfirm
         });
         cancelBtn.addEventListener('click', event => {
@@ -3468,6 +3543,8 @@ export class GalleryGridOverlay {
         const token = ++this.peekToken;
 
         // Clear the previous image before releasing any grid-owned URL.
+        st.img.onload = null;
+        st.img.onerror = null;
         st.img.removeAttribute('src');
         st.img.addClass('is-hidden');
         this.releasePeekOwned();
@@ -3485,6 +3562,7 @@ export class GalleryGridOverlay {
             st.img.alt = item.name;
             st.img.removeClass('is-hidden');
             st.el.removeClass('is-loading');
+            st.loader.addClass('is-hidden');
         }
 
         const actions = this.actions;
@@ -3516,16 +3594,52 @@ export class GalleryGridOverlay {
                 return;
             }
             if (res.ownedByGrid) this.peekOwnedUrl = res.url;
+            const fallbackSrc = st.img.getAttribute('src');
+            const stillCurrent = () => Boolean(this.peekState === st && token === this.peekToken && st.index === origIndex);
+            const markLoaded = () => {
+                if (!stillCurrent()) return;
+                st.img.removeClass('is-hidden');
+                st.el.removeClass('is-loading');
+                st.el.removeClass('is-error');
+                st.loader.addClass('is-hidden');
+            };
+            st.img.onload = markLoaded;
+            st.img.onerror = () => {
+                if (!stillCurrent()) return;
+                st.img.onload = null;
+                st.img.onerror = null;
+                // Decode/URL failure: fall back to an already-shown thumbnail if any,
+                // otherwise surface an error state instead of a blank image.
+                if (fallbackSrc && st.img.getAttribute('src') !== fallbackSrc) {
+                    st.img.src = fallbackSrc;
+                    st.img.removeClass('is-hidden');
+                    st.el.removeClass('is-loading');
+                    st.el.removeClass('is-error');
+                    st.loader.addClass('is-hidden');
+                    return;
+                }
+                st.img.removeAttribute('src');
+                st.img.addClass('is-hidden');
+                st.el.removeClass('is-loading');
+                st.el.addClass('is-error');
+                st.loader.setText(msg.gridPeekPreviewError);
+                st.loader.removeClass('is-hidden');
+            };
+            if (!fallbackSrc || fallbackSrc !== res.url) {
+                if (!fallbackSrc) {
+                    st.el.addClass('is-loading');
+                    st.loader.setText(msg.gridPeekLoading);
+                    st.loader.removeClass('is-hidden');
+                }
+            }
             st.img.src = res.url;
             st.img.alt = item.name;
-            st.img.removeClass('is-hidden');
-            st.el.removeClass('is-loading');
-            st.el.removeClass('is-error');
-            st.loader.addClass('is-hidden');
+            if (st.img.complete && st.img.naturalWidth > 0) markLoaded();
         }).catch(() => {
             if (!this.peekState || token !== this.peekToken || this.peekState.index !== origIndex) return;
             st.el.removeClass('is-loading');
             if (st.img.getAttribute('src')) {
+                st.el.removeClass('is-error');
                 st.loader.addClass('is-hidden');
                 return;
             }
@@ -3541,6 +3655,8 @@ export class GalleryGridOverlay {
         this.peekState = null;
         this.peekToken++;
         this.abortPeek();
+        st.img.onload = null;
+        st.img.onerror = null;
         st.img.removeAttribute('src');
         st.el.remove();
         this.releasePeekOwned();

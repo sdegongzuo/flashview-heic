@@ -3347,10 +3347,15 @@ export default class FlashViewHeicPlugin extends Plugin {
             embeds.sort((a, b) => a.position.start.offset - b.position.start.offset);
 
             const noteItems: LightboxItem[] = [];
+            const seenNotePaths = new Set<string>();
             let noteSeq = 0;
             for (const emb of embeds) {
                 const resolved = this.app.metadataCache.getFirstLinkpathDest(emb.link, mdFile.path);
                 if (!(resolved instanceof TFile) || !this.isAnyImagePath(resolved.path)) continue;
+                // Multiple embeds of the same physical file share one logical tile; all
+                // rename/move/trash operations act on the file and update every reference.
+                if (seenNotePaths.has(resolved.path)) continue;
+                seenNotePaths.add(resolved.path);
                 if (this.isHeicPath(resolved.path)) {
                     noteItems.push(this.buildHeicLightboxItem(resolved, `note-${noteSeq++}-${resolved.path}`));
                 } else {

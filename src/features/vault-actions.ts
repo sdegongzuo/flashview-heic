@@ -95,13 +95,45 @@ function normalizeVaultRelPath(raw: string): string {
     return cleaned.toLowerCase();
 }
 
-function targetMatchesFile(rawTarget: string, file: TFile): boolean {
+export interface EmbedRemovalOptions {
+    /** Path of the note whose content is being edited. Required for link resolution. */
+    sourcePath?: string;
+    /** Obsidian's metadataCache.getFirstLinkpathDest (bound). Without it only exact vault paths match. */
+    resolveLinkpathDest?: (linkpath: string, sourcePath: string) => TFile | null | undefined;
+}
+
+function cleanLinkpath(decoded: string): string {
+    let cleaned = decoded.trim().replace(/\\/g, '/');
+    if (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
+    if (cleaned.startsWith('/')) cleaned = cleaned.slice(1);
+    return cleaned;
+}
+
+/**
+ * Determines whether an embed target refers to `file`. Only an exact vault path
+ * match or Obsidian's own linkpath resolution (relative to the source note) is
+ * accepted; bare basenames are never guessed.
+ */
+function targetMatchesFile(rawTarget: string, file: TFile, opts?: EmbedRemovalOptions): boolean {
     const withoutAnchor = rawTarget.split('#')[0] ?? rawTarget;
-    const decoded = normalizeVaultRelPath(safeDecode(withoutAnchor));
+    const decoded = cleanLinkpath(safeDecode(withoutAnchor));
     if (!decoded) return false;
     const pathLower = file.path.toLowerCase();
-    const nameLower = file.name.toLowerCase();
-    return decoded === pathLower || decoded === nameLower;
+    if (normalizeVaultRelPath(decoded) === pathLower) return true;
+    // Without resolution context this is the pure legacy text helper: keep its
+    // basename behavior. Once opts are passed (trash flow), never guess by basename.
+    if (!opts) {
+        return decoded.toLowerCase() === file.name.toLowerCase();
+    }
+    const resolve = opts.resolveLinkpathDest;
+    const sourcePath = opts.sourcePath;
+    if (!resolve || !sourcePath) return false;
+    try {
+        const resolved = resolve(decoded, sourcePath);
+        return Boolean(resolved && typeof resolved.path === 'string' && resolved.path.toLowerCase() === pathLower);
+    } catch {
+        return false;
+    }
 }
 
 function extractMarkdownImagePath(dest: string): string {
@@ -118,7 +150,8 @@ function stripEmbedsFromLine(
     line: string,
     lineOffset: number,
     excluded: ReadonlyArray<[number, number]>,
-    file: TFile
+    file: TFile,
+    opts?: EmbedRemovalOptions
 ): { text: string; count: number } {
     const matches = scanLineEmbedsBalanced(line);
     if (matches.length === 0) return { text: line, count: 0 };
@@ -132,10 +165,10 @@ function stripEmbedsFromLine(
         if (m.kind === 'wiki') {
             const pipe = m.innerOrAlt.indexOf('|');
             const target = pipe >= 0 ? m.innerOrAlt.slice(0, pipe) : m.innerOrAlt;
-            hit = targetMatchesFile(target, file);
+            hit = targetMatchesFile(target, file, opts);
         } else {
             const imgPath = extractMarkdownImagePath(m.destRaw);
-            hit = targetMatchesFile(imgPath, file);
+            hit = targetMatchesFile(imgPath, file, opts);
         }
         if (!hit) continue;
         out += line.slice(cursor, m.start);
@@ -148,13 +181,16 @@ function stripEmbedsFromLine(
 }
 
 /**
- * Removes wikilink (`![[...]]`) and Markdown (`![...](...)`) embeds referencing
- * `file.name` or `file.path` from note content, skipping frontmatter, code
- * blocks, inline code spans, and comments.
+ * Removes wikilink (`![[...]]`) and Markdown (`![...](...)`) embeds that resolve
+ * to `file` from note content, skipping frontmatter, code blocks, inline code
+ * spans, and comments. Pass `opts.sourcePath` and `opts.resolveLinkpathDest`
+ * (Obsidian's metadataCache.getFirstLinkpathDest) so wiki links are matched by
+ * their actual resolution in the source note, not by bare basename.
  */
 export function removeImageEmbedsFromContent(
     content: string,
-    file: TFile
+    file: TFile,
+    opts?: EmbedRemovalOptions
 ): { content: string; removedCount: number } {
     const eol = content.includes('\r\n') ? '\r\n' : '\n';
     const excluded = computeMarkdownExcludedRanges(content);
@@ -168,7 +204,7 @@ export function removeImageEmbedsFromContent(
         let textEnd = nl;
         if (textEnd > pos && content[textEnd - 1] === '\r') textEnd--;
         const line = content.slice(pos, textEnd);
-        const res = stripEmbedsFromLine(line, pos, excluded, file);
+        const res = stripEmbedsFromLine(line, pos, excluded, file, opts);
         if (res.count === 0) {
             kept.push(line);
         } else {
@@ -187,15 +223,88 @@ export function removeImageEmbedsFromContent(
     };
 }
 
+export interface FrozenTrashNote {
+    note: TFile;
+    path: string;
+}
+
+export interface FrozenTrashTarget {
+    file: TFile;
+    path: string;
+    note: FrozenTrashNote | null;
+}
+
 /**
- * Safely moves a vault image to trash and optionally strips matching embeds
- * from the currently active Markdown note.
+ * Captures the active Markdown note whose embeds should be removed at the
+ * moment the user confirms a trash action. Returns null when embed cleanup was
+ * not requested or no active Markdown note exists. Subsequent active-note
+ * changes never redirect the cleanup to another note.
  */
-export async function trashVaultImage(
+export function freezeTrashNote(app: App, removeEmbeds: boolean): FrozenTrashNote | null {
+    if (!removeEmbeds) return null;
+    let active: TFile | null = null;
+    try {
+        active = app.workspace.getActiveFile();
+    } catch {
+        return null;
+    }
+    if (!active || active.extension.toLowerCase() !== 'md' || !active.path) return null;
+    if (app.vault.getAbstractFileByPath(active.path) !== active) return null;
+    return { note: active, path: active.path };
+}
+
+/**
+ * Freezes a target image's identity (TFile reference + vault path) at
+ * confirmation time. Returns null if the vault entry at that path is already a
+ * different file or missing, so callers skip it instead of trashing a replacement.
+ */
+export function freezeTrashTarget(app: App, file: TFile | undefined, note: FrozenTrashNote | null): FrozenTrashTarget | null {
+    if (!file || !file.path) return null;
+    if (app.vault.getAbstractFileByPath(file.path) !== file) return null;
+    return { file, path: file.path, note };
+}
+
+/**
+ * Safely moves a frozen vault image to trash. The target is re-verified right
+ * before deletion; if it was deleted or replaced, nothing happens. Embed
+ * references are resolved (via Obsidian's linkpath resolution in the frozen
+ * source note) before the image is trashed, then removed only after trashing
+ * succeeded. If the note changed concurrently, only exact vault-path matches
+ * are removed so unrelated images are never touched.
+ */
+export async function trashFrozenVaultImage(
     app: App,
-    file: TFile,
-    removeActiveNoteEmbeds: boolean
+    target: FrozenTrashTarget
 ): Promise<{ trashed: boolean; removedEmbeds: number }> {
+    const { file, path, note } = target;
+    const current = app.vault.getAbstractFileByPath(path);
+    if (!current || current !== file || file.path !== path) {
+        return { trashed: false, removedEmbeds: 0 };
+    }
+
+    const cache = app.metadataCache as { getFirstLinkpathDest?: (linkpath: string, sourcePath: string) => TFile | null } | undefined;
+    const resolve = typeof cache?.getFirstLinkpathDest === 'function'
+        ? (linkpath: string, sourcePath: string) => cache.getFirstLinkpathDest!(linkpath, sourcePath)
+        : undefined;
+    let planned: { note: TFile; original: string; content: string; count: number } | null = null;
+    if (note) {
+        const noteCurrent = app.vault.getAbstractFileByPath(note.path);
+        if (noteCurrent === note.note && note.note.path === note.path) {
+            try {
+                const original = await app.vault.read(note.note);
+                const res = removeImageEmbedsFromContent(original, file, {
+                    sourcePath: note.path,
+                    resolveLinkpathDest: resolve
+                });
+                if (res.removedCount > 0) {
+                    planned = { note: note.note, original, content: res.content, count: res.removedCount };
+                }
+            } catch {
+                // Unable to read/resolve the note: keep its references untouched.
+            }
+        }
+    }
+
     try {
         await app.fileManager.trashFile(file);
     } catch {
@@ -203,12 +312,23 @@ export async function trashVaultImage(
     }
 
     let removedEmbeds = 0;
-    if (removeActiveNoteEmbeds) {
-        const activeFile = app.workspace.getActiveFile();
-        if (activeFile && activeFile.extension.toLowerCase() === 'md') {
+    if (planned) {
+        const plan = planned;
+        const noteCurrent = app.vault.getAbstractFileByPath(plan.note.path);
+        if (noteCurrent === plan.note) {
             try {
-                await app.vault.process(activeFile, (content: string) => {
-                    const res = removeImageEmbedsFromContent(content, file);
+                await app.vault.process(plan.note, (content: string) => {
+                    if (content === plan.original) {
+                        removedEmbeds = plan.count;
+                        return plan.content;
+                    }
+                    // The note changed while the image was being trashed: resolve links
+                    // strictly (or exact path only if link resolution is unavailable),
+                    // never bare basenames.
+                    const res = removeImageEmbedsFromContent(content, file, {
+                        sourcePath: plan.note.path,
+                        resolveLinkpathDest: resolve
+                    });
                     removedEmbeds = res.removedCount;
                     return res.content;
                 });
@@ -219,6 +339,23 @@ export async function trashVaultImage(
     }
 
     return { trashed: true, removedEmbeds };
+}
+
+/**
+ * Convenience wrapper: freezes the active note and the target file, then
+ * performs the frozen trash. Prefer freezeTrashNote + freezeTrashTarget +
+ * trashFrozenVaultImage for batch operations so one source note and all target
+ * identities are captured together at confirmation time.
+ */
+export async function trashVaultImage(
+    app: App,
+    file: TFile,
+    removeActiveNoteEmbeds: boolean
+): Promise<{ trashed: boolean; removedEmbeds: number }> {
+    const note = freezeTrashNote(app, removeActiveNoteEmbeds);
+    const target = freezeTrashTarget(app, file, note);
+    if (!target) return { trashed: false, removedEmbeds: 0 };
+    return trashFrozenVaultImage(app, target);
 }
 
 /**

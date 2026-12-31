@@ -449,6 +449,62 @@ export function computeZoomScrollTop(
     return Math.max(0, Math.min(Math.max(0, maxScrollTop), next));
 }
 
+/** Drops selected items (and anchor) that are no longer in the filtered visible list. */
+export function pruneHiddenSelection(
+    selected: ReadonlySet<number>,
+    visibleItems: readonly GridSourceItem[],
+    anchor: number | null
+): { selected: Set<number>; anchor: number | null } {
+    const visible = new Set(visibleItems.map(item => item.originalIndex));
+    const next = new Set<number>();
+    for (const idx of selected) {
+        if (visible.has(idx)) next.add(idx);
+    }
+    return { selected: next, anchor: anchor !== null && visible.has(anchor) ? anchor : null };
+}
+
+/** Initial synchronous render stays at one page even when the active item sits far down. */
+export function computeInitialRenderCount(totalTiles: number, pageSize: number): number {
+    return Math.max(0, Math.min(totalTiles, Math.max(1, pageSize)));
+}
+
+/**
+ * Next cumulative tile count for progressively filling toward a far-away active
+ * item across frames. Returns current count (no-op) once the active item has been
+ * rendered so callers can stop the frame loop and scroll to it.
+ */
+export function nextInitialFillCount(
+    currentRendered: number,
+    totalTiles: number,
+    activePos: number,
+    pageSize: number
+): number {
+    if (activePos < 0 || activePos < currentRendered) return currentRendered;
+    return Math.min(totalTiles, currentRendered + Math.max(1, pageSize) * 2);
+}
+
+export function sameOriginalOrder(
+    a: readonly GridSourceItem[],
+    b: readonly GridSourceItem[]
+): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i].originalIndex !== b[i].originalIndex) return false;
+    }
+    return true;
+}
+
+export function sameGroupKeys(
+    a: readonly GridDateGroup[] | null,
+    b: readonly GridDateGroup[] | null
+): boolean {
+    if (!a || !b || a.length !== b.length) return a === b || (!a?.length && !b?.length);
+    for (let i = 0; i < a.length; i++) {
+        if (a[i].key !== b[i].key || a[i].items.length !== b[i].items.length) return false;
+    }
+    return true;
+}
+
 export function reconcileStateAfterRefresh(
     prevState: GridRefreshState,
     newItems: readonly GridSourceItem[],
