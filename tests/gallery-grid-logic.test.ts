@@ -3,7 +3,9 @@ import {
     clampTileSize,
     collectAvailableExts,
     computeGridNavTarget,
+    computeGridThumbEdge,
     computeRangeSelection,
+    computeThumbDrawPlan,
     computeVisibleItems,
     computeWheelZoomSize,
     computeZoomScrollTop,
@@ -348,5 +350,62 @@ describe('reconcileStateAfterRefresh', () => {
         });
         expect(empty.activeOriginalIndex).toBeNull();
         expect(empty.multiSelect).toBe(false);
+    });
+});
+
+describe('computeGridThumbEdge', () => {
+    it('rounds CSS size times DPR up to a bounded bucket', () => {
+        expect(computeGridThumbEdge(148, 1)).toBe(192);
+        expect(computeGridThumbEdge(148, 2)).toBe(384);
+        expect(computeGridThumbEdge(220, 2)).toBe(512);
+        expect(computeGridThumbEdge(360, 3)).toBe(768);
+        // Filmstrip default 48px and small slider steps stay in the 192px bucket at DPR 2.
+        expect(computeGridThumbEdge(48, 2)).toBe(192);
+        expect(computeGridThumbEdge(96, 2)).toBe(192);
+        expect(computeGridThumbEdge(128, 2)).toBe(256);
+        expect(computeGridThumbEdge(192, 2)).toBe(384);
+    });
+
+    it('keeps small zoom steps inside the same bucket and clamps max edge', () => {
+        expect(computeGridThumbEdge(124, 1)).toBe(192);
+        expect(computeGridThumbEdge(1000, 3)).toBe(768);
+        expect(computeGridThumbEdge(Number.NaN, 2)).toBe(384);
+        expect(computeGridThumbEdge(148, 0)).toBe(192);
+    });
+});
+
+describe('computeThumbDrawPlan', () => {
+    it('crops a full-width square from a long portrait screenshot for cover', () => {
+        const plan = computeThumbDrawPlan(1080, 6000, 'cover', 384);
+        expect(plan).toEqual({ sx: 0, sy: 2460, sw: 1080, sh: 1080, tw: 384, th: 384 });
+        // Regression guard: cover source width stays 1080px, not the 46px of a 256px-bounded strip.
+        expect(plan.sw).toBe(1080);
+        expect(plan.sw).toBe(plan.sh);
+    });
+
+    it('keeps source pixels full-width even for extreme scrolling screenshots', () => {
+        const plan = computeThumbDrawPlan(1080, 20000, 'cover', 384);
+        expect(plan.sw).toBe(1080);
+        expect(plan.sh).toBe(1080);
+        expect(plan.sy).toBe(Math.round((20000 - 1080) / 2));
+        expect(plan.tw).toBe(384);
+        expect(plan.th).toBe(384);
+    });
+
+    it('crops center square for landscape images in cover mode', () => {
+        expect(computeThumbDrawPlan(4000, 1000, 'cover', 256)).toEqual({
+            sx: 1500, sy: 0, sw: 1000, sh: 1000, tw: 256, th: 256
+        });
+    });
+
+    it('preserves full aspect ratio bounded by edge for contain mode', () => {
+        const plan = computeThumbDrawPlan(1080, 6000, 'contain', 384);
+        expect(plan.sx).toBe(0);
+        expect(plan.sy).toBe(0);
+        expect(plan.sw).toBe(1080);
+        expect(plan.sh).toBe(6000);
+        expect(plan.th).toBe(384);
+        expect(plan.tw).toBe(69);
+        expect(Math.max(plan.tw, plan.th)).toBeLessThanOrEqual(384);
     });
 });

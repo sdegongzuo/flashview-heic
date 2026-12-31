@@ -16,7 +16,7 @@ import {
     GridRenameResult,
     GridTrashResult
 } from './features/gallery-grid';
-import { extractExt } from './features/gallery-grid-logic';
+import { computeGridThumbEdge, extractExt, type GridFitMode } from './features/gallery-grid-logic';
 import { arrayBufferToBase64 } from './features/note-image-utils';
 import { LivePhotoController } from './features/live-photo';
 import { ZoomMinimap } from './features/minimap';
@@ -141,6 +141,8 @@ export interface LightboxHost {
     resolveHeicFull(file: TFile): Promise<string | null>;
     resolveHeicQuickThumb(file: TFile): Promise<string | null>;
     resolveStandardThumb?(file: TFile): Promise<string | null>;
+    resolveGridThumb?(file: TFile, fit: GridFitMode, edge: number): Promise<string | null>;
+    resolveFilmstripThumb?(file: TFile, edge: number): Promise<string | null>;
     resolveImageInfo(file: TFile): Promise<LightboxImageInfo | null>;
     collectGalleryForScope?: (file: TFile, scope: GalleryScope) => { items: LightboxItem[]; initialIndex: number };
     openExternalFile(file: TFile): void;
@@ -295,7 +297,7 @@ export class ImageLightbox {
     private fullRequestedIds = new Set<string>();
     private retriedEvictedIds = new Set<string>();
     private preloadedUrls = new Set<string>();
-    private thumbRequestedIds = new Set<string>();
+    private filmstripThumbEdges = new Map<string, number>();
     private ownedTempUrls = new Set<string>();
 
     private scale = 1;
@@ -981,6 +983,7 @@ export class ImageLightbox {
         this.closeTrashConfirm();
         this.updateChrome();
         this.updateActiveThumbnail();
+        this.populateNearbyHeicThumbnails();
         this.closeExportMenu();
         this.closeMoreMenu();
         this.closeScopeMenu();
@@ -1139,26 +1142,38 @@ export class ImageLightbox {
         }, 60);
     }
 
+    private currentFilmstripThumbEdge(): number {
+        const dpr = typeof activeWindow !== 'undefined' ? (activeWindow.devicePixelRatio || 1) : 1;
+        return computeGridThumbEdge(this.filmstripSize, dpr);
+    }
+
     private populateNearbyHeicThumbnails() {
-        const start = Math.max(0, this.currentIndex - 5);
-        const end = Math.min(this.items.length - 1, this.currentIndex + 5);
+        if (!this.filmstripVisible || this.closed) return;
+        const hasMounted = this.thumbEls.length > 0;
+        const start = hasMounted ? this.filmstripWindowStart : Math.max(0, this.currentIndex - 5);
+        const end = hasMounted ? this.filmstripWindowEnd : Math.min(this.items.length - 1, this.currentIndex + 5);
+        const edge = this.currentFilmstripThumbEdge();
         for (let i = start; i <= end; i++) {
             const item = this.items[i];
-            if (!item || item.thumbUrl || !item.file) continue;
-            if (item.kind === 'standard' && !this.host.resolveStandardThumb) continue;
-            if (this.thumbRequestedIds.has(item.id)) continue;
-            this.thumbRequestedIds.add(item.id);
-            const request = item.kind === 'heic'
-                ? this.host.resolveHeicQuickThumb(item.file)
-                : (this.host.resolveStandardThumb ? this.host.resolveStandardThumb(item.file) : Promise.resolve(null));
+            if (!item || !item.file) continue;
+            const canResolve = typeof this.host.resolveFilmstripThumb === 'function' || (item.kind === 'heic'
+                ? typeof this.host.resolveHeicQuickThumb === 'function'
+                : typeof this.host.resolveStandardThumb === 'function');
+            if (!canResolve) continue;
+            // Re-request only when the size bucket changed since our last request for this item.
+            if (this.filmstripThumbEdges.get(item.id) === edge) continue;
+            this.filmstripThumbEdges.set(item.id, edge);
+            const request = this.host.resolveFilmstripThumb
+                ? this.host.resolveFilmstripThumb(item.file, edge)
+                : (item.kind === 'heic'
+                    ? this.host.resolveHeicQuickThumb(item.file)
+                    : (this.host.resolveStandardThumb ? this.host.resolveStandardThumb(item.file) : Promise.resolve(null)));
             void request
                 .then(thumbUrl => {
-                    if (thumbUrl && !item.thumbUrl) {
-                        item.thumbUrl = thumbUrl;
-                        if (!this.closed) {
-                            this.updateThumbnailVisual(i, thumbUrl);
-                        }
-                    }
+                    if (!thumbUrl || this.closed || this.filmstripThumbEdges.get(item.id) !== edge) return;
+                    item.thumbUrl = thumbUrl;
+                    const liveIndex = this.items.findIndex(entry => entry.id === item.id);
+                    if (liveIndex >= 0) this.updateThumbnailVisual(liveIndex, thumbUrl);
                 })
                 .catch(() => {
                     // Ignore quick thumb error.
@@ -1822,6 +1837,7 @@ export class ImageLightbox {
             });
             this.thumbEls[idx] = tile;
         }
+        this.populateNearbyHeicThumbnails();
     }
 
     private mountThumbImage(tile: HTMLElement, src: string, alt: string) {
@@ -2967,8 +2983,8 @@ export class ImageLightbox {
             this.filmstripVisible = true;
             this.syncDockVisibility();
             this.syncFilmstripButtonState();
-            this.populateNearbyHeicThumbnails();
         }
+        this.populateNearbyHeicThumbnails();
 
         this.syncFilmstripMenuState();
         if (this.scale > 1.001) {
@@ -3763,8 +3779,20 @@ export class ImageLightbox {
             canCopyPath: Boolean(item.file || item.externalUrl),
             canCopyEmbed: Boolean(item.file?.path),
             canCopyBase64: Boolean(item.file),
-            initialThumbUrl: item.thumbUrl || (item.kind === 'standard' && item.file ? undefined : (item.url || item.previewUrl)),
-            resolveThumb: async () => {
+            initialThumbUrl: item.file && this.host.resolveGridThumb
+                ? undefined
+                : (item.thumbUrl || (item.kind === 'standard' && item.file ? undefined : (item.url || item.previewUrl))),
+            resolveThumb: async (fit: GridFitMode = 'cover', edge = 256) => {
+                if (item.file && this.host.resolveGridThumb) {
+                    try {
+                        // Grid thumbnails never overwrite item.thumbUrl (shared with filmstrip & hover).
+                        const gridThumb = await this.host.resolveGridThumb(item.file, fit, edge);
+                        if (gridThumb) return gridThumb;
+                    } catch {
+                        // Fall through to the existing thumbnail below.
+                    }
+                    return item.thumbUrl ?? item.previewUrl ?? (item.kind === 'standard' ? item.url : null) ?? null;
+                }
                 if (item.kind === 'standard') {
                     if (item.file && this.host.resolveStandardThumb) {
                         try {
@@ -3999,7 +4027,11 @@ export class ImageLightbox {
             };
             migrateSet(this.fullRequestedIds);
             migrateSet(this.retriedEvictedIds);
-            migrateSet(this.thumbRequestedIds);
+            if (this.filmstripThumbEdges.has(oldId)) {
+                const edge = this.filmstripThumbEdges.get(oldId)!;
+                this.filmstripThumbEdges.delete(oldId);
+                this.filmstripThumbEdges.set(newId, edge);
+            }
             migrateSet(this.preloadedUrls);
             if (this.itemRotations.has(oldId)) {
                 const rot = this.itemRotations.get(oldId) ?? 0;

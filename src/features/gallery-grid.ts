@@ -8,6 +8,7 @@ import {
     clampTileSize,
     collectAvailableExts,
     computeGridNavTarget,
+    computeGridThumbEdge,
     computeInitialRenderCount,
     computeRangeSelection,
     computeVisibleItems,
@@ -36,7 +37,7 @@ import {
 
 export interface GalleryGridItem extends GridSourceItem {
     initialThumbUrl?: string;
-    resolveThumb: () => Promise<string | null>;
+    resolveThumb: (fit?: GridFitMode, edge?: number) => Promise<string | null>;
 }
 
 export interface GalleryGridSelectOptions {
@@ -736,6 +737,30 @@ export class GalleryGridOverlay {
         return this.isMobile ? this.prefs.gridMobileTileSize : this.prefs.gridTileSize;
     }
 
+    private currentThumbEdge(box?: HTMLElement): number {
+        const cssSize = Math.max(this.currentTileSize(), box?.clientWidth || 0);
+        const dpr = typeof activeWindow !== 'undefined' ? (activeWindow.devicePixelRatio || 1) : 1;
+        return computeGridThumbEdge(cssSize, dpr);
+    }
+
+    /** Drops mounted thumbs and in-flight results when fit mode or size bucket changes. */
+    private reloadThumbsForVariantChange(): void {
+        if (!this.overlayEl) return;
+        this.thumbGeneration++;
+        this.loadingIndices.clear();
+        this.loadQueue = [];
+        // Reassign (not just clear) so late finally blocks from old jobs only touch the old Set.
+        this.activeThumbBoxes = new Set();
+        this.resolvedUrls.clear();
+        this.retriedBlobIds.clear();
+        for (const record of this.tileRecords.values()) {
+            if (!record.imgBox.isConnected || !this.isBoxNearViewport(record.imgBox)) continue;
+            record.imgBox.empty();
+            record.imgBox.createSpan({ cls: 'heic-grid-placeholder', text: this.formatPlaceholder(record.item.name) });
+            this.enqueueThumb(record.item, record.imgBox, this.openToken);
+        }
+    }
+
     private queueSettings(patch: Partial<GalleryGridPreferences>): void {
         Object.assign(this.pendingSettings, patch);
         if (this.settingsTimer !== null) window.clearTimeout(this.settingsTimer);
@@ -812,13 +837,20 @@ export class GalleryGridOverlay {
     }
 
     private updatePreference(patch: Partial<GalleryGridPreferences>, rerender = false): void {
+        const prevFit = this.prefs.gridFitMode;
+        const prevEdge = this.currentThumbEdge();
         Object.assign(this.prefs, patch);
         if ('gridTileSize' in patch) this.prefs.gridTileSize = clampTileSize(this.prefs.gridTileSize, false);
         if ('gridMobileTileSize' in patch) this.prefs.gridMobileTileSize = clampTileSize(this.prefs.gridMobileTileSize, true);
         this.queueSettings(patch);
         if ('gridGroupByDate' in patch) this.groupByDate = this.prefs.gridGroupByDate;
         this.applyPrefsToDom();
-        if ('gridFitMode' in patch) this.refreshAllTileRotations();
+        if ('gridFitMode' in patch) {
+            this.refreshAllTileRotations();
+            if (this.prefs.gridFitMode !== prevFit) this.reloadThumbsForVariantChange();
+        } else if (('gridTileSize' in patch || 'gridMobileTileSize' in patch) && this.currentThumbEdge() !== prevEdge) {
+            this.reloadThumbsForVariantChange();
+        }
         if (rerender) this.applyFilters({ scrollActive: false });
     }
 
@@ -1474,8 +1506,9 @@ export class GalleryGridOverlay {
             const jobGen = this.thumbGeneration;
             this.loadingIndices.set(origIndex, loadId);
             this.activeThumbBoxes.add(job.imgBox);
+            const activeBoxSet = this.activeThumbBoxes;
             this.activeLoads++;
-            void job.item.resolveThumb()
+            void job.item.resolveThumb(this.prefs.gridFitMode, this.currentThumbEdge(job.imgBox))
                 .then(url => {
                     // Only release our own lock token; never a newer task's lock.
                     if (this.loadingIndices.get(origIndex) === loadId) {
@@ -1498,7 +1531,7 @@ export class GalleryGridOverlay {
                     }
                 })
                 .finally(() => {
-                    this.activeThumbBoxes.delete(job.imgBox);
+                    activeBoxSet.delete(job.imgBox);
                     this.activeLoads--;
                     this.pumpThumbs();
                 });
@@ -1709,6 +1742,7 @@ export class GalleryGridOverlay {
             this.applyPrefsToDom();
             return;
         }
+        const prevEdge = this.currentThumbEdge();
         const anchorByState = opts?.anchorActive && this.activeOriginalIndex !== null
             ? this.tileEls.get(this.activeOriginalIndex) ?? null
             : null;
@@ -1731,6 +1765,7 @@ export class GalleryGridOverlay {
         }
         this.maybeAppendAfterResize();
         this.updateJumpButton();
+        if (this.currentThumbEdge() !== prevEdge) this.reloadThumbsForVariantChange();
     }
 
     private handleScrollerWheel(event: WheelEvent): void {

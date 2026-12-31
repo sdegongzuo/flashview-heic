@@ -43,6 +43,7 @@ import {
     VIEW_TYPE_IMAGE_LIBRARY
 } from './features/image-library';
 import { ImagePasteHandler } from './features/image-paste';
+import { computeThumbDrawPlan, type GridFitMode } from './features/gallery-grid-logic';
 import { confirmDialog, promptText } from './features/modals';
 import { arrayBufferToBase64 } from './features/note-image-utils';
 import { importNoteImages } from './features/note-images';
@@ -3775,6 +3776,8 @@ export default class FlashViewHeicPlugin extends Plugin {
             },
             resolveHeicQuickThumb: file => this.extractQuickHeicThumbUrl(file),
             resolveStandardThumb: file => this.resolveLibraryThumb(file),
+            resolveGridThumb: (file, fit, edge) => this.resolveGridThumb(file, fit, edge),
+            resolveFilmstripThumb: (file, edge) => this.resolveGridThumb(file, 'cover', edge),
             resolveImageInfo: file => this.resolveImageInfo(file),
             collectGalleryForScope: (file, scope) => this.buildGalleryForScope(file, scope),
             openExternalFile: file => this.openExternalFile(file),
@@ -4807,6 +4810,191 @@ export default class FlashViewHeicPlugin extends Plugin {
                 canvas.width = 0;
                 canvas.height = 0;
             }
+        }
+    }
+
+    private async loadGridThumbSource(sourceUrl: string): Promise<{
+        source: CanvasImageSource;
+        width: number;
+        height: number;
+        cleanup: () => void;
+    } | null> {
+        try {
+            const resp = await fetch(sourceUrl);
+            if (resp.ok && typeof createImageBitmap === 'function') {
+                const blob = await resp.blob();
+                // Decode without resizeWidth-only hints so EXIF orientation and aspect stay intact.
+                const bmp = await createImageBitmap(blob);
+                return { source: bmp, width: bmp.width, height: bmp.height, cleanup: () => bmp.close() };
+            }
+        } catch {
+            // Fall through to HTMLImageElement below.
+        }
+        const img = activeDocument.createElement('img');
+        try {
+            await new Promise<void>((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = () => reject(new Error('grid thumb load failed'));
+                img.src = sourceUrl;
+            });
+            return {
+                source: img,
+                width: img.naturalWidth || 1,
+                height: img.naturalHeight || 1,
+                cleanup: () => { img.src = ''; }
+            };
+        } catch {
+            img.src = '';
+            return null;
+        }
+    }
+
+    private async createGridThumbFromUrl(thumbKey: string, sourceUrl: string, fit: GridFitMode, edge: number): Promise<string | null> {
+        const hit = this.thumbCache.get(thumbKey);
+        if (hit) {
+            this.thumbCache.remember(thumbKey, hit);
+            return hit.url;
+        }
+        const loaded = await this.loadGridThumbSource(sourceUrl);
+        if (!loaded) return null;
+        const canvas = activeDocument.createElement('canvas');
+        try {
+            if (this.unloaded) return null;
+            const plan = computeThumbDrawPlan(loaded.width, loaded.height, fit, edge);
+            canvas.width = plan.tw;
+            canvas.height = plan.th;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(loaded.source, plan.sx, plan.sy, plan.sw, plan.sh, 0, 0, plan.tw, plan.th);
+            const blob = await new Promise<Blob | null>(resolve => {
+                canvas.toBlob(b => resolve(b), 'image/jpeg', 0.88);
+            });
+            if (!blob || blob.size === 0 || this.unloaded) return null;
+            const url = URL.createObjectURL(blob);
+            this.thumbCache.remember(thumbKey, {
+                url,
+                inlineBytes: estimateCachedEntryBytes(blob.size, plan.tw, plan.th)
+            });
+            return url;
+        } catch {
+            return null;
+        } finally {
+            loaded.cleanup();
+            resetCanvasSize(canvas);
+        }
+    }
+
+    /** Renders the embedded EXIF JPEG directly to the requested grid size, preserving orientation. */
+    private async createExifGridThumb(thumbKey: string, exif: ExifJpegPreview, fit: GridFitMode, edge: number): Promise<string | null> {
+        const hit = this.thumbCache.get(thumbKey);
+        if (hit) {
+            this.thumbCache.remember(thumbKey, hit);
+            return hit.url;
+        }
+        const tempUrl = URL.createObjectURL(new Blob([exif.jpeg], { type: 'image/jpeg' }));
+        const loaded = await this.loadGridThumbSource(tempUrl);
+        if (!loaded) {
+            URL.revokeObjectURL(tempUrl);
+            return null;
+        }
+        const canvas = activeDocument.createElement('canvas');
+        try {
+            if (this.unloaded) return null;
+            const srcW = exif.displayWidth > 0 ? exif.displayWidth : loaded.width;
+            const srcH = exif.displayHeight > 0 ? exif.displayHeight : loaded.height;
+            const primaryPortrait = srcH > srcW;
+            const thumbPortrait = loaded.height > loaded.width;
+            const needsPrimaryRot = exif.rotationCCW !== 0 && primaryPortrait !== thumbPortrait;
+            const effW = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270) ? loaded.height : loaded.width;
+            const effH = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270) ? loaded.width : loaded.height;
+            const plan = computeThumbDrawPlan(effW, effH, fit, edge);
+            canvas.width = plan.tw;
+            canvas.height = plan.th;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return null;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            const scale = fit === 'cover'
+                ? Math.max(plan.tw / effW, plan.th / effH)
+                : Math.min(plan.tw / effW, plan.th / effH);
+            ctx.save();
+            ctx.translate(plan.tw / 2, plan.th / 2);
+            if (exif.mirrorAxis === 0) ctx.scale(1, -1);
+            else if (exif.mirrorAxis === 1) ctx.scale(-1, 1);
+            if (needsPrimaryRot) ctx.rotate((-exif.rotationCCW * Math.PI) / 180);
+            ctx.drawImage(loaded.source, (-loaded.width * scale) / 2, (-loaded.height * scale) / 2, loaded.width * scale, loaded.height * scale);
+            ctx.restore();
+            const blob = await new Promise<Blob | null>(resolve => {
+                canvas.toBlob(b => resolve(b), 'image/jpeg', 0.88);
+            });
+            if (!blob || blob.size === 0 || this.unloaded) return null;
+            const url = URL.createObjectURL(blob);
+            this.thumbCache.remember(thumbKey, {
+                url,
+                inlineBytes: estimateCachedEntryBytes(blob.size, plan.tw, plan.th)
+            });
+            return url;
+        } catch {
+            return null;
+        } finally {
+            loaded.cleanup();
+            resetCanvasSize(canvas);
+            try { URL.revokeObjectURL(tempUrl); } catch { /* ignore */ }
+        }
+    }
+
+    /**
+     * Grid-specific thumbnail: cover emits a square crop cut from the source's full-res
+     * center window (never a stretched narrow strip), and contain keeps aspect ratio at
+     * the grid pixel target. Cached separately from filmstrip/library thumbs.
+     */
+    private async resolveGridThumb(file: TFile, fit: GridFitMode, edge: number): Promise<string | null> {
+        const normFit: GridFitMode = fit === 'contain' ? 'contain' : 'cover';
+        const normEdge = Math.min(1024, Math.max(96, Math.round(edge) || 256));
+        const key = this.cacheKey(file);
+        const thumbKey = `${key}|grid:${normFit}:${normEdge}`;
+        const hit = this.thumbCache.get(thumbKey);
+        if (hit) {
+            this.thumbCache.remember(thumbKey, hit);
+            return hit.url;
+        }
+
+        if (!this.isHeicPath(file.path)) {
+            let resourceUrl: string;
+            try {
+                resourceUrl = this.app.vault.getResourcePath(file);
+            } catch {
+                return null;
+            }
+            return this.createGridThumbFromUrl(thumbKey, resourceUrl, normFit, normEdge);
+        }
+
+        const cachedInline = this.cache.get(key);
+        if (cachedInline?.url) {
+            this.remember(key, cachedInline);
+            const thumb = await this.createGridThumbFromUrl(thumbKey, cachedInline.url, normFit, normEdge);
+            if (thumb) return thumb;
+        }
+
+        try {
+            const head = await this.readFileHeadOnce(file, 131072);
+            const exif = this.unloaded ? null : extractExifJpegThumbnail(head);
+            if (exif) {
+                const thumb = await this.createExifGridThumb(thumbKey, exif, normFit, normEdge);
+                if (thumb) return thumb;
+            }
+        } catch {
+            // Fall back to inline decode below.
+        }
+
+        try {
+            const entry = await this.decodeHeicForLightbox(file, false);
+            const thumb = await this.createGridThumbFromUrl(thumbKey, entry.url, normFit, normEdge);
+            return thumb ?? entry.url;
+        } catch {
+            return null;
         }
     }
 

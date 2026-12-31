@@ -90,6 +90,59 @@ export const MOBILE_TILE_SIZES = [72, 88, 104, 128, 160, 200, 240] as const;
 export const DESKTOP_DEFAULT_TILE_SIZE = 148;
 export const MOBILE_DEFAULT_TILE_SIZE = 104;
 
+// Pixel buckets keep wheel-zoom from minting a new cached thumbnail for every 4px step.
+export const GRID_THUMB_EDGE_BUCKETS = [192, 256, 384, 512, 768] as const;
+
+/** Target thumbnail pixel size for a CSS tile edge, rounded up into a small bucket set. */
+export function computeGridThumbEdge(cssSize: number, dpr = 1): number {
+    const css = Number.isFinite(cssSize) && cssSize > 0 ? cssSize : DESKTOP_DEFAULT_TILE_SIZE;
+    const ratio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const needed = css * ratio;
+    for (const bucket of GRID_THUMB_EDGE_BUCKETS) {
+        if (needed <= bucket) return bucket;
+    }
+    return GRID_THUMB_EDGE_BUCKETS[GRID_THUMB_EDGE_BUCKETS.length - 1];
+}
+
+export interface ThumbDrawPlan {
+    sx: number;
+    sy: number;
+    sw: number;
+    sh: number;
+    tw: number;
+    th: number;
+}
+
+/**
+ * Cover crops a square window out of the source before downscaling so the source
+ * region itself has full pixel density; contain preserves aspect ratio at `edge`.
+ */
+export function computeThumbDrawPlan(srcW: number, srcH: number, fit: GridFitMode, edge: number): ThumbDrawPlan {
+    const w = Number.isFinite(srcW) && srcW > 0 ? srcW : 1;
+    const h = Number.isFinite(srcH) && srcH > 0 ? srcH : 1;
+    const target = Math.max(1, Math.round(Number.isFinite(edge) && edge > 0 ? edge : DESKTOP_DEFAULT_TILE_SIZE));
+    if (fit === 'contain') {
+        const scale = target / Math.max(w, h);
+        return {
+            sx: 0,
+            sy: 0,
+            sw: w,
+            sh: h,
+            tw: Math.max(1, Math.round(w * scale)),
+            th: Math.max(1, Math.round(h * scale))
+        };
+    }
+    const side = Math.min(w, h);
+    return {
+        sx: Math.round((w - side) / 2),
+        sy: Math.round((h - side) / 2),
+        sw: side,
+        sh: side,
+        tw: target,
+        th: target
+    };
+}
+
 export function extractExt(name: string): string {
     const dot = name.lastIndexOf('.');
     if (dot <= 0 || dot === name.length - 1) return '';
